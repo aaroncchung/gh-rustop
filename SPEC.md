@@ -133,7 +133,7 @@ Record the exact specs in `bench/README.md`. Development happens on machine 1. M
 ### 5.1 Overview
 
 ```
-┌────────────────────────────── gh-rustop (single binary) ──────────────────────────────┐
+┌────────────────────────────── gh-rustop (single binary) ───────────────────────────────┐
 │  app            startup · single instance · URL dispatch · CLI subcommands             │
 │   │                                                                                    │
 │  ui  (gpui + gpui-component)   views, components, keymap, theme                        │
@@ -141,7 +141,7 @@ Record the exact specs in `bench/README.md`. Development happens on machine 1. M
 │  state          AppState, RepoState, Actions → reducers, operation queue per repo      │
 │   │                                                                                    │
 │  ├── git        read path: gix (in-process)   write path: git CLI (child process)      │
-│  ├── github     REST client (reqwest + rustls), device-flow OAuth, PR/check models      │
+│  ├── github     REST client (reqwest + rustls), device-flow OAuth, PR/check models     │
 │  ├── store      SQLite (rusqlite, bundled): repo list, caches, drafts, settings mirror │
 │  └── platform   URL scheme, keychain, IPC, editors/terminals, file manager, paths      │
 └────────────────────────────────────────────────────────────────────────────────────────┘
