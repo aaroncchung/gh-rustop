@@ -1,14 +1,14 @@
-# Kestrel — a native Rust Git client
+# gh-rustop — a native Rust Git client
 
 **Status:** Draft v0.2 · **Date:** 2026-12-03 · **Team:** one developer · **Primary platform:** Ubuntu
 
-> "Kestrel" is a working name and can change. The app must not be called "GitHub Desktop" or use GitHub's logos. GitHub Desktop is MIT-licensed: you may read and port its logic, but keep its copyright notice in `THIRD_PARTY_LICENSES` for anything you port.
+> The app must not be called "GitHub Desktop" or use GitHub's logos. GitHub Desktop is MIT-licensed: you may read and port its logic, but keep its copyright notice in `THIRD_PARTY_LICENSES` for anything you port.
 
 ---
 
 ## 1. Summary
 
-Kestrel rewrites the GitHub Desktop workflow as a native Rust app with a GPU-drawn UI. It doesn't use Electron, a webview or JavaScript. It runs on **Windows 11** and **Ubuntu**. It keeps GitHub Desktop's simple model: you pick changes with checkboxes, there's no visible staging area, and branches and history are edited by drag and drop. It also still handles GitHub.com's **"Open with GitHub Desktop"** links.
+gh-rustop rewrites the GitHub Desktop workflow as a native Rust app with a GPU-drawn UI. It doesn't use Electron, a webview or JavaScript. It runs on **Windows 11** and **Ubuntu**. It keeps GitHub Desktop's simple model: you pick changes with checkboxes, there's no visible staging area, and branches and history are edited by drag and drop. It also still handles GitHub.com's **"Open with GitHub Desktop"** links.
 
 The project succeeds or fails on its numbers. v1 must open faster and use far less memory than GitHub Desktop on the same machine, measured as described in §3.
 
@@ -34,7 +34,7 @@ The project succeeds or fails on its numbers. v1 must open faster and use far le
 |---|---|
 | macOS, Windows 10, other Linux distros | Other distros will probably work but aren't tested |
 | GitHub Enterprise Server, more than one account | The account model leaves room for these (§8) |
-| Git LFS UI | LFS files still work correctly if `git-lfs` is installed, because Kestrel runs the real `git` |
+| Git LFS UI | LFS files still work correctly if `git-lfs` is installed, because gh-rustop runs the real `git` |
 | Submodule UI | Changed submodules show as one entry with "Open submodule" |
 | Built-in three-way merge editor | v1 offers ours/theirs plus "open in editor", like Desktop |
 | Issue/@mention autocomplete in commit messages | Post-v1 |
@@ -73,7 +73,7 @@ Measured on the reference machines (§3.3) using the "medium" benchmark repo unl
 
 A `bench` crate (`cargo xtask bench`) drives all measurements so the numbers can be repeated.
 
-- **Ready signal.** Built with `--features bench`, Kestrel logs `KESTREL_READY <ms-since-process-start>` when it first draws a repo view that has data in it.
+- **Ready signal.** Built with `--features bench`, gh-rustop logs `GH_RUSTOP_READY <ms-since-process-start>` when it first draws a repo view that has data in it.
   - GitHub Desktop has no such signal. Time it from a 60 fps screen recording: from the launch click to the first frame where the repo view is filled in. Take the median of 5 runs.
 - **Memory is counted across the whole process tree,** including child processes such as `git` that are alive when the sample is taken.
   - **Windows:** sum of *Private Working Set* for every process in the tree (via `NtQuerySystemInformation` or PDH). Also report *Commit size*.
@@ -120,20 +120,20 @@ Record the exact specs in `bench/README.md`. Development happens on machine 1. M
 
 **Ubuntu specifics:**
 
-- **Window decorations.** GNOME on Wayland doesn't draw title bars for apps, so Kestrel draws its own (gpui-component's `TitleBar`): window buttons, drag to move, double-click to maximise, resize edges and a right-click window menu. On X11 the system title bar is used.
+- **Window decorations.** GNOME on Wayland doesn't draw title bars for apps, so gh-rustop draws its own (gpui-component's `TitleBar`): window buttons, drag to move, double-click to maximise, resize edges and a right-click window menu. On X11 the system title bar is used.
 - **File and folder pickers** use the XDG desktop portal (`ashpd`), so they're the native GNOME dialogs. Portal "Open URI" and "Open directory" also handle the file manager and links.
 - **Text input:** IBus input methods (CJK, emoji picker) must work in every text field, on Wayland (`text-input-v3`) and on X11 (XIM).
-- **Snap browsers.** Firefox and Chromium are snaps on Ubuntu. They pass custom URL schemes to the desktop through the portal, which then launches Kestrel's `.desktop` handler. This path must be tested (§7.4).
+- **Snap browsers.** Firefox and Chromium are snaps on Ubuntu. They pass custom URL schemes to the desktop through the portal, which then launches gh-rustop's `.desktop` handler. This path must be tested (§7.4).
 - **GPU drivers.** Ubuntu desktop installs Mesa's Vulkan drivers by default. The supported matrix is Intel and AMD on Mesa, NVIDIA on the proprietary driver (Wayland and X11), and VMs using `lavapipe`.
 
-**Why Git 2.43 or later:** Kestrel relies on `merge-tree --write-tree` (to preview merges), `rebase --update-refs`, and `status --porcelain=v2` being stable. At startup it checks `git --version` and shows a blocking setup screen if Git is missing or too old.
+**Why Git 2.43 or later:** gh-rustop relies on `merge-tree --write-tree` (to preview merges), `rebase --update-refs`, and `status --porcelain=v2` being stable. At startup it checks `git --version` and shows a blocking setup screen if Git is missing or too old.
 
 ## 5. Architecture
 
 ### 5.1 Overview
 
 ```
-┌─────────────────────────────── kestrel (single binary) ───────────────────────────────┐
+┌────────────────────────────── gh-rustop (single binary) ──────────────────────────────┐
 │  app            startup · single instance · URL dispatch · CLI subcommands             │
 │   │                                                                                    │
 │  ui  (gpui + gpui-component)   views, components, keymap, theme                        │
@@ -205,7 +205,7 @@ gpui passes if those screens meet P3, P9 and P10 on the reference machines and s
 - **Environment for every call:**
   - `GIT_TERMINAL_PROMPT=0`
   - `LANGUAGE=C`, `LC_MESSAGES=C` (so error messages can be parsed)
-  - `GIT_ASKPASS` and `SSH_ASKPASS` set to `kestrel askpass` (§8.3), plus `SSH_ASKPASS_REQUIRE=force`
+  - `GIT_ASKPASS` and `SSH_ASKPASS` set to `gh-rustop askpass` (§8.3), plus `SSH_ASKPASS_REQUIRE=force`
   - `-c core.quotepath=false`
 - **Windows:** start processes with `CREATE_NO_WINDOW` so no console flashes up.
 - **Arguments:** always put `--` before paths. Any user-supplied value that starts with `-` is rejected or escaped.
@@ -225,20 +225,20 @@ gpui passes if those screens meet P3, P9 and P10 on the reference machines and s
 
 ### 5.5 How changes become a commit
 
-As in Desktop, the index (staging area) is an internal detail. The user chooses changes with checkboxes, whole files or individual lines. On commit, Kestrel:
+As in Desktop, the index (staging area) is an internal detail. The user chooses changes with checkboxes, whole files or individual lines. On commit, gh-rustop:
 
 1. Resets the index for the affected paths to HEAD (`git reset -q HEAD -- <paths>`; on a branch with no commits yet, `git rm --cached -r -q -- <paths>`).
 2. Runs `git add -- <fully selected files>`.
 3. For partly selected files, builds a patch from the selected lines and applies it with `git apply --cached --unidiff-zero --whitespace=nowarn -`.
 4. Runs `git commit -F -`, adding `--amend` or `Co-authored-by:` trailers when needed.
 
-If the user staged things in another tool, Kestrel warns them once per repo: "Kestrel ignores the staging area; your staged changes are included based on the checkboxes."
+If the user staged things in another tool, gh-rustop warns them once per repo: "gh-rustop ignores the staging area; your staged changes are included based on the checkboxes."
 
 ### 5.6 Refreshing and watching for changes
 
 - **What triggers a status refresh:**
   - the window gains focus
-  - one of Kestrel's own operations finishes
+  - one of gh-rustop's own operations finishes
   - a change under `.git/` (HEAD, index, refs, `MERGE_HEAD`, `rebase-*`)
 - **Watching:** use `notify` on `.git/` **only**. The working tree is never watched recursively, which avoids running out of inotify watches on large repos.
   - Watching runs only while the window is focused.
@@ -266,10 +266,10 @@ If the user staged things in another tool, Kestrel warns them once per repo: "Ke
 ### 5.8 Storing data
 
 - **Locations** (from the `directories` crate):
-  - Windows: config in `%APPDATA%\Kestrel`; data, cache and logs in `%LOCALAPPDATA%\Kestrel`
-  - Ubuntu: `~/.config/kestrel`, `~/.local/share/kestrel`, `~/.cache/kestrel`
+  - Windows: config in `%APPDATA%\gh-rustop`; data, cache and logs in `%LOCALAPPDATA%\gh-rustop`
+  - Ubuntu: `~/.config/gh-rustop`, `~/.local/share/gh-rustop`, `~/.cache/gh-rustop`
 - `settings.toml`: user settings, readable and hand-editable.
-- `kestrel.db` (SQLite, WAL mode) holds:
+- `gh-rustop.db` (SQLite, WAL mode) holds:
   - the repo list and its groups
   - repo summaries (for instant start, P1 and P6)
   - commit message drafts per repo and branch
@@ -353,7 +353,7 @@ Each feature has acceptance criteria (AC). A feature is done when its ACs pass o
   - Recent, Local and Remote sections
   - fuzzy search
   - create, rename, delete (with an option to also delete the remote branch)
-- **Switching with uncommitted changes:** choose "Leave my changes on <current>" (automatic stash with marker `!!kestrel<branch>`) or "Bring my changes to <new>". Kestrel also recognises stashes made by GitHub Desktop (`!!GitHub_Desktop<branch>`) so the two apps work together.
+- **Switching with uncommitted changes:** choose "Leave my changes on <current>" (automatic stash with marker `!!gh-rustop<branch>`) or "Bring my changes to <new>". gh-rustop also recognises stashes made by GitHub Desktop (`!!GitHub_Desktop<branch>`) so the two apps work together.
 - **Sync button:** Fetch, Pull or Push depending on the state, with ahead/behind counts.
   - "Publish branch" sets the upstream.
   - Force push is only offered after a history rewrite. It uses `--force-with-lease=<branch>:<expected-oid>` and asks for confirmation.
@@ -367,16 +367,16 @@ Each feature has acceptance criteria (AC). A feature is done when its ACs pass o
 
 ### F5. Conflicts, merge, rebase and cherry-pick
 
-- **Detecting state:** read `MERGE_HEAD`, `rebase-merge/`, `rebase-apply/`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`, plus unmerged entries in status. This works whether the operation was started in Kestrel or outside it.
+- **Detecting state:** read `MERGE_HEAD`, `rebase-merge/`, `rebase-apply/`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`, plus unmerged entries in status. This works whether the operation was started in gh-rustop or outside it.
 - **Conflict banner:** shows what is in progress (merge, rebase step k of n, cherry-pick or revert) with **Continue**, **Abort** and, during a rebase, **Skip**.
 - **Conflicted files list:** each file offers:
   - "Use mine (ours)"
   - "Use theirs"
   - "Open in editor"
   - "Open in merge tool" (only if `merge.tool` is set)
-- A file is marked resolved automatically when it no longer contains conflict markers. Kestrel scans for them in the background and re-scans when the file changes on disk while the window is focused. Deleted/modified conflicts offer "Keep file" or "Delete file".
+- A file is marked resolved automatically when it no longer contains conflict markers. gh-rustop scans for them in the background and re-scans when the file changes on disk while the window is focused. Deleted/modified conflicts offer "Keep file" or "Delete file".
 - **Continue** is disabled while any conflicts are unresolved. Its tooltip names the files.
-- Rebase and cherry-pick open their commit-message editing inside Kestrel (`GIT_EDITOR=kestrel editor`, §8.3), never in a terminal editor.
+- Rebase and cherry-pick open their commit-message editing inside gh-rustop (`GIT_EDITOR=gh-rustop editor`, §8.3), never in a terminal editor.
 - **AC:** the "conflict" fixture (200 files) can be resolved and continued. Aborting at any step returns exactly to the state before the operation (test checks HEAD, refs and working tree).
 
 ### F6. History editing
@@ -389,12 +389,12 @@ All of these work only on commits that aren't merge commits, on the current bran
 | Undo last commit | Button on the latest commit / after-commit banner | `git reset --soft HEAD~1` and the message goes back into the box |
 | Reword | Context menu → "Edit message…" | Rebase plan with `reword` (message supplied via `GIT_EDITOR`) |
 | Reorder | Drag a commit to a new position | Rebase plan, reordered |
-| Squash | Drag commit A onto commit B, or multi-select → "Squash…" | Rebase plan using `fixup -C`/`squash`; Kestrel shows a combined message to edit |
+| Squash | Drag commit A onto commit B, or multi-select → "Squash…" | Rebase plan using `fixup -C`/`squash`; gh-rustop shows a combined message to edit |
 | Cherry-pick onto another branch | Drag commit(s) onto a branch in the picker | `git cherry-pick <oids>` on the target branch |
 | Reset to here | Context menu | `git reset --soft`/`--mixed` (you choose; `--hard` is never offered) |
 | Revert | Context menu | `git revert --no-edit <oid>` |
 
-- **How rebases run:** Kestrel writes the rebase plan and runs `GIT_SEQUENCE_EDITOR="kestrel sequence-editor <plan-file>" git rebase -i --update-refs <base>`. The `sequence-editor` subcommand replaces git's plan with Kestrel's.
+- **How rebases run:** gh-rustop writes the rebase plan and runs `GIT_SEQUENCE_EDITOR="gh-rustop sequence-editor <plan-file>" git rebase -i --update-refs <base>`. The `sequence-editor` subcommand replaces git's plan with gh-rustop's.
 - **Already-pushed commits:** if a rewrite touches commits that are already on the upstream, a warning says a force push will be needed. You can tick "Don't warn for this repo" to skip it.
 - **AC:**
   - Every action can be undone with one click while the backup exists.
@@ -409,7 +409,7 @@ All of these work only on commits that aren't merge commits, on the current bran
   - updated when the tab opens and every 5 min while it's visible; ETag caching
 - **Check out a PR:**
   - PRs from the same repo track `origin/<head>`.
-  - PRs from a fork add the remote `kestrel-fork-<owner>`, fetch it and track it, so a maintainer can push back if the fork allows edits.
+  - PRs from a fork add the remote `gh-rustop-fork-<owner>`, fetch it and track it, so a maintainer can push back if the fork allows edits.
   - Unused fork remotes are removed after 30 days.
 - **Branch header:** shows the PR number and title, plus CI status from the check runs and commit statuses APIs.
   - A popover lists each check with its result and duration, links to its logs, and has **Re-run failed checks** (`POST /check-suites/{id}/rerequest` where the token has permission; otherwise the button is hidden).
@@ -459,7 +459,7 @@ Settings has these sections:
 
 ## 7. "Open in GitHub Desktop" links
 
-### 7.1 URLs Kestrel accepts
+### 7.1 URLs gh-rustop accepts
 
 Before implementing, check the exact query parameters against Desktop's `app/src/lib/parse-app-url.ts` (MIT) and against real links copied from GitHub.com in M1.
 
@@ -468,7 +468,7 @@ x-github-client://openRepo/<https-remote-url>[?branch=<b>][&pr=<n>][&filepath=<p
 x-github-client://openLocalRepo/<url-encoded-absolute-path>
 ```
 
-| Action | What Kestrel does |
+| Action | What gh-rustop does |
 |---|---|
 | `openRepo`, repo already in the list (matched by normalised remote URL across all remotes) | Bring the window to the front, select the repo, then if a branch is given: check it out (asking about uncommitted changes as in F4) or fetch it and track `origin/<b>`. If a PR is given: run F7's PR checkout. If a file path is given: select it in Changes if it has changes, otherwise open it in the editor |
 | `openRepo`, not in the list but found on disk | Look in the default clone folder for a matching remote; if found, offer to add it |
@@ -491,38 +491,38 @@ x-github-client://openLocalRepo/<url-encoded-absolute-path>
 
 | | Windows 11 | Ubuntu |
 |---|---|---|
-| Where it's registered | `HKCU\Software\Classes\x-github-client` with `URL Protocol` = `""`, `DefaultIcon`, and `shell\open\command` = `"<exe>" "%1"` | `kestrel.desktop` with `MimeType=x-scheme-handler/x-github-client;` and `Exec=kestrel %u`, then `xdg-mime default kestrel.desktop x-scheme-handler/x-github-client` |
+| Where it's registered | `HKCU\Software\Classes\x-github-client` with `URL Protocol` = `""`, `DefaultIcon`, and `shell\open\command` = `"<exe>" "%1"` | `gh-rustop.desktop` with `MimeType=x-scheme-handler/x-github-client;` and `Exec=gh-rustop %u`, then `xdg-mime default gh-rustop.desktop x-scheme-handler/x-github-client` |
 | Who registers it | The installer (per user), and again on start if the toggle is on and the entry is missing or points elsewhere | The `.deb` postinst installs the `.desktop` file; the per-user default is set on first run when the toggle is on |
 | How the URL arrives | `argv[1]` | `argv[1]` |
 
 **When GitHub Desktop is also installed:**
 
-- Only one app can own the scheme. On start, if the toggle is on and another app owns it, Kestrel shows a notice once: "GitHub Desktop is currently handling 'Open in Desktop' links. [Use Kestrel] [Keep GitHub Desktop]".
-- Kestrel never takes the scheme silently after the user has chosen.
-- Turning the toggle off removes Kestrel's registration. It doesn't restore Desktop's; Desktop re-registers itself when it next starts.
+- Only one app can own the scheme. On start, if the toggle is on and another app owns it, gh-rustop shows a notice once: "GitHub Desktop is currently handling 'Open in Desktop' links. [Use gh-rustop] [Keep GitHub Desktop]".
+- gh-rustop never takes the scheme silently after the user has chosen.
+- Turning the toggle off removes gh-rustop's registration. It doesn't restore Desktop's; Desktop re-registers itself when it next starts.
 
 **Not handled:**
 
-- `x-github-desktop-auth://` (Desktop's sign-in callback) is never registered. Kestrel signs in a different way (§8.1).
+- `x-github-desktop-auth://` (Desktop's sign-in callback) is never registered. gh-rustop signs in a different way (§8.1).
 - Open question: on Ubuntu, GitHub.com may not show the "Open with GitHub Desktop" button, because GitHub doesn't ship Desktop for Linux. Check this in M1 (OQ-3). If the button is hidden, use the fallbacks below.
 
 **Fallbacks on both OSes:**
 
-- `kestrel open <github-url>` from the command line.
+- `gh-rustop open <github-url>` from the command line.
 - "Open from URL…" (`Ctrl+Shift+O`), which accepts github.com repo, tree, blob or pull URLs.
 
 ### 7.4 Running as a single instance
 
 1. **The first instance** creates an IPC endpoint:
-   - Windows: named pipe `\\.\pipe\kestrel-<user-SID>`
-   - Ubuntu: Unix socket `$XDG_RUNTIME_DIR/kestrel.sock`, mode `0600`
+   - Windows: named pipe `\\.\pipe\gh-rustop-<user-SID>`
+   - Ubuntu: Unix socket `$XDG_RUNTIME_DIR/gh-rustop.sock`, mode `0600`
    - (the `interprocess` crate covers both)
 2. **A later instance** connects, sends `{argv, cwd, activation_token}` as length-prefixed JSON and exits within 100 ms. It must never start a UI. If the socket file exists but nothing answers, delete it and become the first instance.
 3. **Bringing the window to the front:**
    - **Windows:** the later instance calls `AllowSetForegroundWindow(<pid of first instance>)` before sending, so the first instance is allowed to come to the front.
    - **Ubuntu (Wayland):** the later instance forwards `XDG_ACTIVATION_TOKEN`, and the first instance uses it with `xdg_activation_v1`.
    - **Ubuntu (X11):** `_NET_ACTIVE_WINDOW`.
-4. **AC:** clicking the button on GitHub.com while Kestrel is running brings the existing window to the front with the right repo selected in ≤ 300 ms. Also test with Kestrel closed (it must start and open the link).
+4. **AC:** clicking the button on GitHub.com while gh-rustop is running brings the existing window to the front with the right repo selected in ≤ 300 ms. Also test with gh-rustop closed (it must start and open the link).
    - **Ubuntu:** Firefox (snap, the default), Chromium (snap) and Google Chrome (.deb), on Wayland and X11.
    - **Windows:** Edge, Chrome, Firefox.
 
@@ -531,8 +531,8 @@ x-github-client://openLocalRepo/<url-encoded-absolute-path>
 ### 8.1 Signing in to GitHub
 
 - **Primary method: GitHub OAuth Device Flow.**
-  - Kestrel uses its own OAuth App, with Device Flow enabled.
-  - Kestrel shows the user code, opens `https://github.com/login/device` and polls for completion.
+  - gh-rustop uses its own OAuth App, with Device Flow enabled.
+  - gh-rustop shows the user code, opens `https://github.com/login/device` and polls for completion.
   - No client secret ships with the app and no callback scheme is needed.
 - **Fallback:** paste a fine-grained or classic personal access token, checked with `GET /user`.
 - **Scopes:** `repo`, `read:org`, `workflow` (needed to push changes to workflow files). These are the same scopes Desktop requests.
@@ -548,14 +548,14 @@ x-github-client://openLocalRepo/<url-encoded-absolute-path>
 
 ### 8.3 Credentials for Git operations
 
-`kestrel` doubles as a small helper program for Git, through hidden subcommands that never start the UI:
+`gh-rustop` doubles as a small helper program for Git, through hidden subcommands that never start the UI:
 
 | Subcommand | Set by | Does |
 |---|---|---|
-| `kestrel credential <get/store/erase>` | `-c credential.https://github.com.helper=` (clears the list) then `-c credential.https://github.com.helper="!'<exe>' credential"` on network calls | Supplies the signed-in account's token for github.com. Any other host falls through to the user's own helpers (for example Git Credential Manager) |
-| `kestrel askpass <prompt>` | `GIT_ASKPASS`, `SSH_ASKPASS` | Sends the prompt to the running UI over IPC and returns what the user typed. Used for SSH key passphrases, unknown SSH host keys and non-GitHub HTTPS logins |
-| `kestrel sequence-editor <plan>` | `GIT_SEQUENCE_EDITOR` | Replaces git's rebase plan with Kestrel's (F6) |
-| `kestrel editor <file>` | `GIT_EDITOR` | Gets a commit message from the UI over IPC (F5, F6) |
+| `gh-rustop credential <get/store/erase>` | `-c credential.https://github.com.helper=` (clears the list) then `-c credential.https://github.com.helper="!'<exe>' credential"` on network calls | Supplies the signed-in account's token for github.com. Any other host falls through to the user's own helpers (for example Git Credential Manager) |
+| `gh-rustop askpass <prompt>` | `GIT_ASKPASS`, `SSH_ASKPASS` | Sends the prompt to the running UI over IPC and returns what the user typed. Used for SSH key passphrases, unknown SSH host keys and non-GitHub HTTPS logins |
+| `gh-rustop sequence-editor <plan>` | `GIT_SEQUENCE_EDITOR` | Replaces git's rebase plan with gh-rustop's (F6) |
+| `gh-rustop editor <file>` | `GIT_EDITOR` | Gets a commit message from the UI over IPC (F5, F6) |
 
 - These subcommands talk to the main instance with a one-time token passed in an environment variable, so other processes can't drive them.
 - **If authentication fails** on push or fetch: show "Sign in again" for github.com, or show the Git output for other hosts.
@@ -565,7 +565,7 @@ x-github-client://openLocalRepo/<url-encoded-absolute-path>
 ### 9.1 Running Git safely
 
 - The URL rules (§7.2) and argument rules (§5.4) apply everywhere.
-- Kestrel never runs `git clone` or `git submodule update` without the user confirming.
+- gh-rustop never runs `git clone` or `git submodule update` without the user confirming.
 - **"Dubious ownership" errors** (common on Ubuntu with repos on shared drives) show the path and an **"Trust this folder"** button. That runs `git config --global --add safe.directory <path>` after the user confirms.
 - Opening a repo runs no repo-defined code apart from what Git itself runs on `status` (for example a configured `core.fsmonitor`). This matches the Git CLI and is documented in the help.
 
@@ -577,7 +577,7 @@ x-github-client://openLocalRepo/<url-encoded-absolute-path>
 ### 9.3 Backups before destructive operations
 
 - **Before discarding changes:** save the files' current contents to `<data>/discarded/<repo-id>/<timestamp>/`. Keep them for 14 days and expose them in Settings › Advanced › "Recover discarded changes".
-- **Before history rewrites** (F6), resets, and force pushes: create `refs/kestrel/backup/<timestamp>` pointing at the old HEAD.
+- **Before history rewrites** (F6), resets, and force pushes: create `refs/gh-rustop/backup/<timestamp>` pointing at the old HEAD.
   - Backups are listed in the History tab menu with "Restore".
   - They're pruned after 30 days or once there are more than 50 per repo.
   - They're never pushed: they live outside `refs/heads` and `refs/tags`, so normal pushes ignore them.
@@ -585,16 +585,16 @@ x-github-client://openLocalRepo/<url-encoded-absolute-path>
 ## 10. Errors, logging and diagnostics
 
 - **Logging:** `tracing` with a rolling file appender in `<data>/logs/`, 5 files of 5 MB. The default level is `info`; Git command lines are logged at `debug`, with redaction.
-- **Crashes:** a panic hook writes a crash report (backtrace, version, OS, last 200 log lines) to `<data>/crashes/`. On the next start Kestrel offers "Copy report" and "Open issue" (a pre-filled GitHub issue URL). Nothing is sent automatically.
+- **Crashes:** a panic hook writes a crash report (backtrace, version, OS, last 200 log lines) to `<data>/crashes/`. On the next start gh-rustop offers "Copy report" and "Open issue" (a pre-filled GitHub issue URL). Nothing is sent automatically.
 - **Error display:** every operation error appears as a dialog or banner with a plain explanation, the suggested fix (as buttons where possible), and an expandable "Git output" section.
-- **"Copy diagnostics":** copies the versions of Kestrel, Git, OS and GPU adapter, the settings (with secrets removed) and the last 500 log lines.
+- **"Copy diagnostics":** copies the versions of gh-rustop, Git, OS and GPU adapter, the settings (with secrets removed) and the last 500 log lines.
 
 ## 11. Packaging, installing and updates
 
 ### 11.1 Windows 11
 
 - **Installer:** a per-user installer, so no admin rights are needed. Use WiX v4 (via `cargo-wix`) or Inno Setup; decide in M1.
-  - Installs to `%LOCALAPPDATA%\Programs\Kestrel`.
+  - Installs to `%LOCALAPPDATA%\Programs\gh-rustop`.
   - Adds a Start menu shortcut.
   - Registers the URL scheme in HKCU.
   - Registers an uninstall entry; uninstalling removes the scheme registration.
@@ -606,17 +606,17 @@ x-github-client://openLocalRepo/<url-encoded-absolute-path>
 
 - **Package:** a `.deb` built with `cargo-deb`.
   - Depends on: `git (>= 1:2.43)`, `libvulkan1`, `mesa-vulkan-drivers`, `libxkbcommon0`, `libwayland-client0`, `libxkbcommon-x11-0`, `libx11-xcb1`, `libfontconfig1`. Confirm the full list with `ldd` in M8.
-  - Installs `/usr/bin/kestrel`, the `.desktop` file, icons in the hicolor theme, and an AppStream metainfo file.
+  - Installs `/usr/bin/gh-rustop`, the `.desktop` file, icons in the hicolor theme, and an AppStream metainfo file.
 - **Distribution: a signed apt repository** (built with `aptly` or `reprepro`, hosted on GitHub Pages). It's part of v1 because it's the most natural way to install and update on Ubuntu: users add the repo once and get updates through `apt upgrade` and the Software Updater, so the self-updater isn't needed on Ubuntu.
-  - The install instructions add a `deb [signed-by=/usr/share/keyrings/kestrel.gpg] …` source; the repo signing key lives only in a GitHub Actions secret.
+  - The install instructions add a `deb [signed-by=/usr/share/keyrings/gh-rustop.gpg] …` source; the repo signing key lives only in a GitHub Actions secret.
   - Each release's `.deb` is also attached to GitHub Releases for manual installs.
 - **Optional AppImage** for other distros. It won't be tested.
 
 ### 11.3 Updates
 
-- On start, and every 24 hours, check `GET /repos/<owner>/kestrel/releases/latest` with an ETag, at most once a day. Settings can turn this off.
+- On start, and every 24 hours, check `GET /repos/<owner>/gh-rustop/releases/latest` with an ETag, at most once a day. Settings can turn this off.
 - If a newer version exists, show a quiet "Update available" item that opens the release page. Automatic self-update is post-v1.
-- **Ubuntu:** if Kestrel was installed from the apt repo, it doesn't check; apt handles updates. (It detects this by checking for `/etc/apt/sources.list.d/kestrel.sources`.)
+- **Ubuntu:** if gh-rustop was installed from the apt repo, it doesn't check; apt handles updates. (It detects this by checking for `/etc/apt/sources.list.d/gh-rustop.sources`.)
 
 ### 11.4 Builds
 
@@ -672,15 +672,15 @@ M2 is placed early on purpose. If the performance targets can't be met there, st
 
 | ID | Question | Needed by |
 |---|---|---|
-| OQ-1 | Final product name, and whether to check trademarks | M8 |
 | OQ-2 | Pay for Windows code signing (Azure Trusted Signing, about $10/month)? | M8 |
 | OQ-3 | Does GitHub.com show "Open with GitHub Desktop" to Ubuntu browsers? If not, is a tiny browser extension or userscript that rewrites the button worth doing post-v1? | M1 (to check) |
 | OQ-4 | Bundle MinGit on Windows (+~35 MB, matches Desktop) or keep requiring Git for Windows? | M8 |
 | OQ-5 | Windows arm64 build in v1.x? | After v1 |
-| OQ-6 | Licence for Kestrel itself (MIT to match Desktop is the simplest choice) | M1 |
+| OQ-6 | Licence for gh-rustop itself (MIT to match Desktop is the simplest choice) | M1 |
 
 **Resolved:**
 
+- *Name:* gh-rustop (2026-12-03).
 - *Screen-reader support:* not needed (2026-12-03). The UI toolkit is now fixed as gpui, chosen for Ubuntu (§5.2).
 
 ---
@@ -704,7 +704,7 @@ M2 is placed early on purpose. If the performance targets can't be met there, st
 
 ## Appendix B — Comparison with GitHub Desktop's architecture
 
-| Concern | GitHub Desktop | Kestrel |
+| Concern | GitHub Desktop | gh-rustop |
 |---|---|---|
 | Runtime | Electron (Chromium + Node), several processes | One native process; Git runs as short-lived child processes |
 | UI | React + DOM, CodeMirror for diffs | gpui, GPU-drawn, virtualised everywhere |
