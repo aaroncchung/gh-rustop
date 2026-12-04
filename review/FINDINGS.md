@@ -35,7 +35,28 @@ Failing tests: see "Tests added" below. Each is `#[ignore = "review R-<n>: …"]
 10. **R-17** A `remote:` line can make the app offer "Trust this folder" for `*`, which runs `git config --global --add safe.directory *`.
 
 ### Tests added
-(filled in as tests land; see the end of this file)
+12 tests, all `#[ignore]`d, all fail on the current code as expected (the normal suites stay
+green: git 32+16+11, platform 16, state 5+13). The two timing-based controller tests (R-8,
+R-9) failed the same way in 3 out of 3 runs.
+
+| Test | R-id | Location | Failure observed |
+|---|---|---|---|
+| `undo_detached_root_commit_keeps_head` | R-1 | crates/git/tests/commit.rs | ".git/HEAD was deleted" |
+| `discard_of_file_replaced_by_directory_keeps_untracked_contents` | R-2 | crates/state/tests/controller.rs | "f/notes.txt is gone and no backup holds it" |
+| `stash_abort_keeps_symlink_target` | R-3 | crates/state/tests/controller.rs | `notes.txt` read back empty (deleted) |
+| `failed_switch_rollback_keeps_staged_content` | R-5 | crates/state/tests/controller.rs | `:a.txt` is HEAD's content, not "staged version" |
+| `reselecting_repo_during_commit_keeps_temp_index` | R-8 | crates/state/tests/controller.rs | HEAD tree is empty (`ls-tree` → "") |
+| `commit_completion_does_not_touch_other_repo` | R-9 | crates/state/tests/controller.rs | B shows `Undo { summary: "In A" }` |
+| `undo_in_shallow_clone_keeps_branch` | R-10 | crates/git/tests/commit.rs | `refs/heads/main` deleted (None) |
+| `rename_selection_does_not_commit_recreated_old_path` | R-11 | crates/git/tests/commit.rs | HEAD contains unselected `old.txt` |
+| `discard_prompt_does_not_follow_repo_switch` | R-16 | crates/state/tests/controller.rs | B's `notes.txt` reset to "B committed" |
+| `dubious_ownership_ignores_remote_lines` | R-17 | crates/git/src/errors.rs (unit) | `DubiousOwnership Some("*")` |
+| `resolve_inside_rejects_missing_file_under_symlink` | R-18 | crates/platform/src/url.rs (unit, unix) | resolved to `<tmp>/link/new.desktop` |
+| `redacts_userinfo_with_quote` | R-19 | crates/platform/src/redact.rs (unit) | `https://u:pa'ss@host…` unchanged |
+
+Run: `cargo test -p gh-rustop-git --test commit -- --ignored`,
+`cargo test -p gh-rustop-state --test controller -- --ignored`,
+`cargo test -p gh-rustop-git --lib -- --ignored`, `cargo test -p gh-rustop-platform --lib -- --ignored`.
 
 ---
 

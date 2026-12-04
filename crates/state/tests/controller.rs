@@ -376,3 +376,192 @@ fn history_pages_and_search() {
     e.ctrl.send(Action::SelectCommit(Some(first)));
     e.wait("detail", |s| s.repo.as_ref().and_then(|r| r.history.as_ref()).and_then(|h| h.detail.as_ref()).map(|d| d.diff.is_some()).unwrap_or(false));
 }
+
+// ------------------------------------------------------------------
+// Phase 3 review: failing tests that prove confirmed defects. They are
+// ignored so the normal suite stays green; run with `-- --ignored`.
+
+impl Env {
+    /// A second repo with one commit, not yet added.
+    fn other_repo(&self, files: &[(&str, &str)]) -> PathBuf {
+        let other = self._home.path().join("other");
+        std::fs::create_dir_all(&other).unwrap();
+        git(&self.env, &other, &["init", "-q", "-b", "main"]);
+        for (p, c) in files {
+            std::fs::write(other.join(p), c).unwrap();
+        }
+        git(&self.env, &other, &["add", "-A"]);
+        git(&self.env, &other, &["commit", "-q", "--allow-empty", "-m", "other first"]);
+        std::fs::canonicalize(&other).unwrap()
+    }
+    fn select_path(&self, p: &Path) {
+        let s = self.ctrl.snapshot();
+        let id = s.repos.iter().find(|r| std::fs::canonicalize(&r.record.path).ok().as_deref() == Some(p)).expect("repo listed").record.id;
+        self.ctrl.send(Action::SelectRepo(id));
+        let p2 = p.to_path_buf();
+        self.wait("repo selected", move |s| s.repo.as_ref().map(|r| r.paths.workdir == p2 && r.status_loaded).unwrap_or(false));
+    }
+    fn add_and_select(&self, p: &Path) {
+        self.ctrl.send(Action::AddLocalRepo(p.to_path_buf()));
+        let p2 = p.to_path_buf();
+        self.wait("repo added and selected", move |s| s.repo.as_ref().map(|r| r.paths.workdir == p2 && r.status_loaded).unwrap_or(false));
+    }
+    fn slow_pre_commit_hook(&self, secs: u32) {
+        let hook = self.repo.join(".git/hooks/pre-commit");
+        std::fs::write(&hook, format!("#!/bin/sh\nsleep {secs}\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+    }
+    fn wait_for_commit(&self, summary: &str) {
+        let start = std::time::Instant::now();
+        while start.elapsed() < T {
+            if self.git(&["log", "-1", "--format=%s"]).trim() == summary {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        }
+        panic!("commit {summary:?} never landed");
+    }
+}
+
+fn files_containing(dir: &Path, needle: &str) -> bool {
+    let Ok(rd) = std::fs::read_dir(dir) else { return false };
+    rd.flatten().any(|e| {
+        let p = e.path();
+        if p.is_dir() { files_containing(&p, needle) } else { std::fs::read_to_string(&p).map(|s| s.contains(needle)).unwrap_or(false) }
+    })
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "review R-2: discarding a file replaced by a directory deletes the untracked files in it, unbacked"]
+fn discard_of_file_replaced_by_directory_keeps_untracked_contents() {
+    let e = setup(Settings::default());
+    e.write("f", "tracked\n");
+    e.git(&["add", "f"]);
+    e.git(&["commit", "-q", "-m", "add f"]);
+    e.open();
+    std::fs::remove_file(e.repo.join("f")).unwrap();
+    std::fs::create_dir(e.repo.join("f")).unwrap();
+    e.write("f/notes.txt", "precious untracked notes\n");
+    e.refresh();
+    e.ctrl.send(Action::DiscardFiles(vec!["f".into()]));
+    e.idle();
+    let in_worktree = e.read("f/notes.txt").contains("precious");
+    let in_backup = files_containing(&e._home.path().join("data"), "precious untracked notes");
+    assert!(in_worktree || in_backup, "f/notes.txt is gone and no backup holds it");
+}
+
+#[test]
+#[ignore = "review R-5: a failed 'leave changes' switch loses the staged version"]
+fn failed_switch_rollback_keeps_staged_content() {
+    let e = setup(Settings::default());
+    e.open();
+    e.git(&["branch", "other"]);
+    // `other` is checked out in another worktree, so switching to it fails.
+    let wt = e._home.path().join("wt");
+    e.git(&["worktree", "add", "-q", wt.to_str().unwrap(), "other"]);
+    e.write("a.txt", "staged version\n");
+    e.git(&["add", "a.txt"]);
+    e.write("a.txt", "worktree version\n");
+    e.refresh();
+    e.ctrl.send(Action::SwitchTo { target: SwitchTarget::Branch("other".into()), bring_changes: false });
+    e.wait("switch failed", |s| s.errors.iter().any(|x| x.title.contains("Couldn't switch")));
+    e.idle();
+    assert_eq!(e.read("a.txt"), "worktree version\n");
+    assert_eq!(e.git(&["show", ":a.txt"]), "staged version\n", "the staged version was lost");
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "review R-3: aborting a conflicted stash restore deletes a restored symlink's target"]
+fn stash_abort_keeps_symlink_target() {
+    let e = setup(Settings::default());
+    e.write(".gitignore", "notes.txt\n");
+    e.git(&["add", ".gitignore"]);
+    e.git(&["commit", "-q", "-m", "ignore notes"]);
+    e.open();
+    e.write("notes.txt", "my private notes\n");
+    std::os::unix::fs::symlink("notes.txt", e.repo.join("link")).unwrap();
+    e.write("a.txt", "stashed\n");
+    e.refresh();
+    e.ctrl.send(Action::StashAll);
+    e.idle();
+    e.write("a.txt", "committed meanwhile\n");
+    e.git(&["commit", "-q", "-am", "meanwhile"]);
+    e.refresh();
+    e.ctrl.send(Action::RestoreBranchStash);
+    e.wait("conflict", |s| s.repo.as_ref().and_then(|r| r.conflicts.as_ref()).is_some());
+    e.idle();
+    e.ctrl.send(Action::AbortOperation);
+    e.wait("aborted", |s| s.repo.as_ref().map(|r| r.conflicts.is_none() && r.busy.is_none()).unwrap_or(false));
+    e.idle();
+    assert_eq!(e.read("notes.txt"), "my private notes\n", "the symlink's target was deleted");
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "review R-8: re-selecting a repo during a commit deletes its temp index and commits an empty tree"]
+fn reselecting_repo_during_commit_keeps_temp_index() {
+    let e = setup(Settings::default());
+    e.write("keep.txt", "keep me\n");
+    e.git(&["add", "keep.txt"]);
+    e.git(&["commit", "-q", "-m", "add keep"]);
+    let other = e.other_repo(&[("o.txt", "o\n")]);
+    e.open();
+    e.slow_pre_commit_hook(3);
+    e.write("a.txt", "one\ntwo\nthree\nfour\n");
+    e.refresh();
+    e.ctrl.send(Action::Commit { summary: "Add four".into(), description: "".into(), amend: false, co_authors: vec![] });
+    std::thread::sleep(Duration::from_millis(700)); // inside the hook
+    e.add_and_select(&other);
+    e.select_path(&e.repo);
+    e.wait_for_commit("Add four");
+    let tree = e.git(&["ls-tree", "--name-only", "HEAD"]);
+    assert!(tree.contains("keep.txt") && tree.contains("a.txt"), "commit dropped tracked files: {tree:?}");
+}
+
+#[cfg(unix)]
+#[test]
+#[ignore = "review R-9: a commit's completion acts on the repo selected when it finishes"]
+fn commit_completion_does_not_touch_other_repo() {
+    let e = setup(Settings::default());
+    let other = e.other_repo(&[("o.txt", "o\n")]);
+    e.open();
+    e.slow_pre_commit_hook(2);
+    e.write("a.txt", "changed\n");
+    e.refresh();
+    e.ctrl.send(Action::Commit { summary: "In A".into(), description: "".into(), amend: false, co_authors: vec![] });
+    std::thread::sleep(Duration::from_millis(500));
+    e.add_and_select(&other);
+    e.wait_for_commit("In A");
+    std::thread::sleep(Duration::from_millis(300));
+    e._rt.block_on(e.ctrl.flush());
+    let s = e.ctrl.snapshot();
+    let r = s.repo.as_ref().unwrap();
+    assert_eq!(r.paths.workdir, other, "still on B");
+    assert!(r.undo.is_none(), "A's Undo banner was attached to B: {:?}", r.undo);
+}
+
+#[test]
+#[ignore = "review R-16: confirming 'discard without backup' after a repo switch discards in the new repo"]
+fn discard_prompt_does_not_follow_repo_switch() {
+    let e = setup(Settings::default());
+    let other = e.other_repo(&[("notes.txt", "B committed\n")]);
+    std::fs::write(other.join("notes.txt"), "B precious edit\n").unwrap();
+    e.open();
+    // A large untracked file in A triggers the no-backup prompt.
+    let big = std::fs::File::create(e.repo.join("notes.txt")).unwrap();
+    big.set_len(101 * 1024 * 1024).unwrap();
+    drop(big);
+    e.refresh();
+    e.ctrl.send(Action::DiscardFiles(vec!["notes.txt".into()]));
+    e.wait("no-backup prompt", |s| matches!(s.prompt, Some(Prompt::DiscardWithoutBackup { .. })));
+    e.add_and_select(&other);
+    e.ctrl.send(Action::ConfirmPrompt { dont_ask_again: false });
+    e.idle();
+    assert_eq!(std::fs::read_to_string(other.join("notes.txt")).unwrap(), "B precious edit\n", "B's file was discarded without backup");
+}
