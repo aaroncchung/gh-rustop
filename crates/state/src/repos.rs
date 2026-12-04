@@ -573,6 +573,7 @@ impl Engine {
         head: Option<Head>,
     ) {
         let staged_elsewhere = status.has_staged() && op.is_none();
+        let nothing_in_progress = op.is_none();
         let Some(r) = self.state.repo.as_deref_mut() else { return };
         let head_changed = head.as_ref().and_then(|h| h.oid()) != r.head.as_ref().and_then(|h| h.oid())
             || head.as_ref().and_then(|h| h.branch()) != r.head.as_ref().and_then(|h| h.branch());
@@ -637,6 +638,30 @@ impl Engine {
         }
         self.update_selected_summary();
         self.update_conflict_watch();
+        self.update_undo_moved();
+        if nothing_in_progress {
+            self.reconcile_pending_metadata(repo_id);
+        }
+    }
+
+    /// Nothing is in progress, yet a paused operation's metadata is still
+    /// recorded: it finished or was aborted outside gh-rustop. Unless a write
+    /// is queued or running (which may be that operation), reconcile it in a
+    /// silent queued write that re-checks the live state first (R-25/R-26).
+    fn reconcile_pending_metadata(&mut self, repo_id: RepoId) {
+        if !crate::changes::has_pending_metadata(&self.store, repo_id) {
+            return;
+        }
+        let Some(ctx) = self.op_ctx().filter(|c| c.repo_id == repo_id) else { return };
+        let key = QueueKey::Repo(ctx.paths.common_dir.clone());
+        if self.has_queued_write(&key) {
+            return;
+        }
+        self.enqueue_write(key, Some(repo_id), None, async move { crate::changes::reconcile_pending(&ctx).await }, move |e, ()| {
+            if e.is_current(repo_id) {
+                e.load_backups();
+            }
+        });
     }
 
     /// Branch switched: load its draft and look up the PR/protection.
@@ -751,6 +776,48 @@ impl Engine {
             self.refresh_unpushed();
         }
         self.update_selected_summary();
+        self.update_undo_moved();
+    }
+
+    /// R-87: Undo is disabled once a ref it would move has changed since
+    /// (another commit, a switch, an external tool). Refs whose value isn't
+    /// loaded (e.g. `refs/stash`) never disable it.
+    pub(crate) fn update_undo_moved(&mut self) {
+        let Some(r) = self.state.repo.as_deref_mut() else { return };
+        let head_oid = r.head.as_ref().and_then(|h| h.oid()).map(String::from);
+        let current_ref = r.head.as_ref().and_then(|h| h.branch()).map(|b| format!("refs/heads/{b}"));
+        let loaded = |name: &str| -> Option<Option<String>> {
+            if name == "HEAD" || current_ref.as_deref() == Some(name) {
+                return Some(head_oid.clone());
+            }
+            if name.starts_with("refs/heads/") || name.starts_with("refs/remotes/") {
+                return Some(r.branches.iter().find(|b| b.full_name == name).map(|b| b.oid.clone()));
+            }
+            if let Some(t) = name.strip_prefix("refs/tags/") {
+                return Some(r.tags.iter().find(|x| x.name == t).map(|x| x.oid.clone()));
+            }
+            None
+        };
+        let undo = match &r.undo {
+            // R-23/R-87: a switch to another branch (or detaching) at the
+            // same commit counts as moved too.
+            Some(UndoBanner::Commit { summary, oid, branch, .. }) => Some(UndoBanner::Commit {
+                summary: summary.clone(),
+                oid: oid.clone(),
+                branch: branch.clone(),
+                moved: head_oid.as_deref() != Some(oid.as_str()) || current_ref != *branch,
+            }),
+            Some(UndoBanner::Rewrite { backup_id, label, moved_ref }) => {
+                let moved_ref = match r.backups.iter().find(|b| &b.id == backup_id) {
+                    Some(b) => b.refs.iter().find(|br| loaded(&br.name).is_some_and(|now| now != br.new)).map(|br| display_ref(&br.name).to_string()),
+                    // Not loaded yet: keep what we had.
+                    None => moved_ref.clone(),
+                };
+                Some(UndoBanner::Rewrite { backup_id: backup_id.clone(), label: label.clone(), moved_ref })
+            }
+            None => None,
+        };
+        r.undo = undo;
     }
 
     /// Updates the selected repo's sidebar row from its current state.
@@ -1171,20 +1238,38 @@ impl Engine {
             move || -> Result<usize, String> {
                 let mut n = 0;
                 for f in &rec.files {
-                    let src = rec.folder.join(f);
-                    let Some(dst) = url::resolve_inside(&entry.record.path, f) else { continue };
-                    if !src.exists() {
-                        continue;
-                    }
+                    let src = url::join_lexical_inside(&rec.folder, f).ok_or_else(|| format!("Couldn't safely read the backup of '{f}'."))?;
+                    let dst =
+                        url::join_lexical_inside(&entry.record.path, f).ok_or_else(|| format!("Couldn't safely restore '{f}'. Check its parent folders."))?;
+                    let meta = std::fs::symlink_metadata(&src).map_err(|e| e.to_string())?;
                     if let Some(p) = dst.parent() {
                         std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
                     }
-                    if dst.exists() {
-                        let keep =
-                            dst.with_file_name(format!("{}.before-restore", dst.file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default()));
-                        std::fs::rename(&dst, &keep).map_err(|e| e.to_string())?;
+                    match std::fs::symlink_metadata(&dst) {
+                        Ok(_) => {
+                            let name = format!("{}.before-restore", dst.file_name().unwrap_or_default().to_string_lossy());
+                            let mut keep = dst.with_file_name(&name);
+                            let mut suffix = 1;
+                            loop {
+                                match std::fs::symlink_metadata(&keep) {
+                                    Ok(_) => {
+                                        keep = dst.with_file_name(format!("{name}.{suffix}"));
+                                        suffix += 1;
+                                    }
+                                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
+                                    Err(err) => return Err(err.to_string()),
+                                }
+                            }
+                            std::fs::rename(&dst, &keep).map_err(|e| e.to_string())?;
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                        Err(err) => return Err(err.to_string()),
                     }
-                    std::fs::copy(&src, &dst).map_err(|e| e.to_string())?;
+                    if url::is_link_or_reparse_point(&meta) {
+                        url::copy_symlink(&src, &dst).map_err(|e| e.to_string())?;
+                    } else {
+                        std::fs::copy(&src, &dst).map_err(|e| e.to_string())?;
+                    }
                     n += 1;
                 }
                 let _ = store.delete_discard(&rec.id);
@@ -1234,6 +1319,9 @@ impl Engine {
                 }
                 let Some(r) = e.repo_mut_if(id) else { return };
                 r.backups = Arc::new(kept);
+                if e.is_current(id) {
+                    e.update_undo_moved();
+                }
                 if pruned.is_empty() {
                     return;
                 }
@@ -1314,6 +1402,11 @@ fn scan(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
         }
         scan(&e.path(), depth + 1, out);
     }
+}
+
+/// A ref name as shown to the user.
+fn display_ref(name: &str) -> &str {
+    name.strip_prefix("refs/heads/").or_else(|| name.strip_prefix("refs/remotes/")).or_else(|| name.strip_prefix("refs/tags/")).unwrap_or(name)
 }
 
 #[cfg(test)]

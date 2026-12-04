@@ -227,7 +227,10 @@ pub fn ref_labels(paths: &RepoPaths) -> Result<RefLabels, GitError> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tag {
     pub name: String,
+    /// The commit (or other object) the tag finally points at.
     pub target: String,
+    /// The ref's own value: the tag object for annotated tags (R-87).
+    pub oid: String,
 }
 
 pub fn tags(paths: &RepoPaths) -> Result<Vec<Tag>, GitError> {
@@ -237,8 +240,10 @@ pub fn tags(paths: &RepoPaths) -> Result<Vec<Tag>, GitError> {
     for r in refs.tags().map_err(gerr)? {
         let Ok(mut r) = r else { continue };
         let name = r.name().shorten().to_str_lossy().into_owned();
+        let oid = r.try_id().map(|id| id.detach().to_string());
         if let Ok(id) = r.peel_to_id() {
-            v.push(Tag { name, target: id.detach().to_string() });
+            let target = id.detach().to_string();
+            v.push(Tag { name, oid: oid.unwrap_or_else(|| target.clone()), target });
         }
     }
     Ok(v)

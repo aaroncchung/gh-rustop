@@ -1,6 +1,7 @@
 //! Write and network operations through the `git` CLI (§5.4).
 
-use std::path::Path;
+use std::io::ErrorKind;
+use std::path::{Path, PathBuf};
 
 use crate::errors::{GitError, GitErrorKind};
 use crate::repo::RepoPaths;
@@ -91,13 +92,24 @@ pub async fn delete_branch(runner: &GitRunner, wd: &Path, name: &str, force: boo
     Ok(())
 }
 
-pub async fn delete_remote_branch(runner: &GitRunner, wd: &Path, remote: &str, branch: &str, config: &[(&str, &str)]) -> Result<(), GitError> {
+/// Deletes `refs/heads/<branch>` on `remote`, only while it's still at
+/// `expected` (`--force-with-lease`), so commits pushed since are never
+/// deleted unseen (R-31).
+pub async fn delete_remote_branch(runner: &GitRunner, wd: &Path, remote: &str, branch: &str, expected: &str, config: &[(&str, &str)]) -> Result<(), GitError> {
     reject_option_like(remote)?;
+    reject_option_like(branch)?;
+    reject_option_like(expected)?;
     let mut cmd = runner.cmd(wd);
     for (k, v) in config {
         cmd = cmd.config(k, v);
     }
-    cmd.args(["push", remote, "--delete"]).arg(format!("refs/heads/{branch}")).run().await?;
+    cmd.args(["push"])
+        .arg(format!("--force-with-lease=refs/heads/{branch}:{expected}"))
+        .arg("--delete")
+        .arg(remote)
+        .arg(format!("refs/heads/{branch}"))
+        .run()
+        .await?;
     Ok(())
 }
 
@@ -155,6 +167,85 @@ pub async fn remove_remote(runner: &GitRunner, wd: &Path, name: &str) -> Result<
     reject_option_like(name)?;
     runner.cmd(wd).args(["remote", "remove"]).arg(name).run().await?;
     Ok(())
+}
+
+/// Every worktree's path and the full ref of the branch it holds
+/// (`git worktree list --porcelain`). A detached worktree in the middle of a
+/// rebase holds the branch being rebased (`rebase-*/head-name`), so it's
+/// listed too (R-15); other detached and bare worktrees are skipped.
+pub async fn worktree_branches(runner: &GitRunner, wd: &Path) -> Result<Vec<(PathBuf, String)>, GitError> {
+    let out = runner.cmd(wd).args(["worktree", "list", "--porcelain", "-z"]).run().await?;
+    let mut v = Vec::new();
+    for (path, branch) in parse_worktree_entries(&out.stdout) {
+        match branch {
+            Some(b) => v.push((path, b)),
+            None => {
+                if let Some(b) = crate::repo::open(&path).ok().and_then(|p| rebase_head_name(&p.git_dir)) {
+                    v.push((path, b));
+                }
+            }
+        }
+    }
+    Ok(v)
+}
+
+/// The branch a rebase in progress in `git_dir` will update, if any.
+pub fn rebase_head_name(git_dir: &Path) -> Option<String> {
+    ["rebase-merge", "rebase-apply"].iter().find_map(|d| {
+        let s = std::fs::read_to_string(git_dir.join(d).join("head-name")).ok()?;
+        let s = s.trim();
+        s.starts_with("refs/").then(|| s.to_string())
+    })
+}
+
+/// Parses `git worktree list --porcelain -z` output: each non-bare
+/// worktree's path and its branch (None when detached).
+pub fn parse_worktree_entries(out: &[u8]) -> Vec<(PathBuf, Option<String>)> {
+    let mut v: Vec<(PathBuf, Option<String>)> = Vec::new();
+    let mut cur: Option<(PathBuf, Option<String>, bool)> = None;
+    let flush = |cur: &mut Option<(PathBuf, Option<String>, bool)>, v: &mut Vec<(PathBuf, Option<String>)>| {
+        if let Some((p, b, bare)) = cur.take() {
+            if !bare {
+                v.push((p, b));
+            }
+        }
+    };
+    for field in out.split(|b| *b == 0) {
+        let line = String::from_utf8_lossy(field);
+        if line.is_empty() {
+            flush(&mut cur, &mut v);
+        } else if let Some(p) = line.strip_prefix("worktree ") {
+            flush(&mut cur, &mut v);
+            cur = Some((PathBuf::from(p), None, false));
+        } else if let Some(b) = line.strip_prefix("branch ") {
+            if let Some(c) = cur.as_mut() {
+                c.1 = Some(b.to_string());
+            }
+        } else if line == "bare" {
+            if let Some(c) = cur.as_mut() {
+                c.2 = true;
+            }
+        }
+    }
+    flush(&mut cur, &mut v);
+    v
+}
+
+/// Parses `git worktree list --porcelain -z` output: the worktrees that
+/// have a branch checked out.
+pub fn parse_worktree_branches(out: &[u8]) -> Vec<(PathBuf, String)> {
+    parse_worktree_entries(out).into_iter().filter_map(|(p, b)| b.map(|b| (p, b))).collect()
+}
+
+/// The other worktree (not `wd`) that has `refname` checked out, if any.
+pub async fn checked_out_elsewhere(runner: &GitRunner, wd: &Path, refname: &str) -> Result<Option<PathBuf>, GitError> {
+    let here = std::fs::canonicalize(wd).unwrap_or_else(|_| wd.to_path_buf());
+    for (p, b) in worktree_branches(runner, wd).await? {
+        if b == refname && std::fs::canonicalize(&p).unwrap_or_else(|_| p.clone()) != here {
+            return Ok(Some(p));
+        }
+    }
+    Ok(None)
 }
 
 /// Moves a ref with an expected old value in one transaction.
@@ -216,6 +307,68 @@ pub async fn fetch(runner: &GitRunner, wd: &Path, remote: Option<&str>, progress
     Ok(())
 }
 
+/// Where [`fetch_ref_isolated`] puts what it fetches.
+pub const TEMP_FETCH_PREFIX: &str = "refs/gh-rustop/tmp/";
+
+/// One remote ref fetched by [`fetch_ref_isolated`]; delete `refname` with
+/// [`delete_temp_ref`] once `oid` is referenced elsewhere (or not needed).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FetchedRef {
+    pub oid: String,
+    pub refname: String,
+}
+
+/// Fetches exactly one remote ref (`src`, e.g. `refs/pull/<n>/head`) into a
+/// fresh private ref under [`TEMP_FETCH_PREFIX`]. `--refmap=` stops the
+/// configured `remote.<name>.fetch` mappings from updating anything else
+/// (a `+refs/pull/*/head:refs/heads/pr/*` mapping would otherwise overwrite
+/// a local `pr/<n>` before any check, R-13), `--no-tags` fetches no tags and
+/// `--no-write-fetch-head` leaves `FETCH_HEAD` alone, so concurrent fetches
+/// can't swap the result. Returns None when the remote has no such ref.
+pub async fn fetch_ref_isolated(
+    runner: &GitRunner,
+    wd: &Path,
+    remote: &str,
+    src: &str,
+    purpose: &str,
+    config: &[(String, String)],
+) -> Result<Option<FetchedRef>, GitError> {
+    use rand::RngExt;
+    reject_option_like(remote)?;
+    reject_option_like(src)?;
+    let suffix: u64 = rand::rng().random();
+    let refname = format!("{TEMP_FETCH_PREFIX}{purpose}-{suffix:016x}");
+    let r = with_config(runner.cmd(wd), config)
+        .args(["fetch", "--no-tags", "--refmap=", "--no-write-fetch-head", "--no-recurse-submodules", "--no-prune", remote])
+        .arg(format!("+{src}:{refname}"))
+        .run()
+        .await;
+    if let Err(e) = r {
+        let _ = delete_temp_ref(runner, wd, &refname).await;
+        let out = format!("{} {}", e.message, e.git_output().unwrap_or_default());
+        if out.contains("couldn't find remote ref") {
+            return Ok(None);
+        }
+        return Err(e);
+    }
+    match crate::commit::rev_parse_opt(runner, wd, &format!("{refname}^{{commit}}")).await? {
+        Some(oid) => Ok(Some(FetchedRef { oid, refname })),
+        None => {
+            let _ = delete_temp_ref(runner, wd, &refname).await;
+            Ok(None)
+        }
+    }
+}
+
+/// Deletes a temporary ref made by [`fetch_ref_isolated`].
+pub async fn delete_temp_ref(runner: &GitRunner, wd: &Path, refname: &str) -> Result<(), GitError> {
+    if !refname.starts_with(TEMP_FETCH_PREFIX) {
+        return Err(GitError::new(GitErrorKind::InvalidArgument, "not a temporary ref"));
+    }
+    runner.cmd(wd).args(["update-ref", "-d", refname]).run().await?;
+    Ok(())
+}
+
 /// Fetches one refspec (fork PR heads, `refs/pull/<n>/head`).
 pub async fn fetch_refspec(runner: &GitRunner, wd: &Path, remote: &str, refspec: &str, config: &[(String, String)]) -> Result<(), GitError> {
     reject_option_like(remote)?;
@@ -266,6 +419,9 @@ pub struct PushOptions {
     pub set_upstream: bool,
     /// `--force-with-lease=refs/heads/<upstream-branch>:<expected-oid>` (F4).
     pub force_with_lease: Option<String>,
+    /// Push this exact commit instead of `refs/heads/<local>`, so a
+    /// confirmation can't push a branch that moved since (R-30).
+    pub source_oid: Option<String>,
 }
 
 /// Push always names the remote and both branches in full (F4).
@@ -289,7 +445,14 @@ pub async fn push(
     if let Some(expected) = &opts.force_with_lease {
         cmd = cmd.arg(format!("--force-with-lease=refs/heads/{remote_branch}:{expected}"));
     }
-    cmd = cmd.arg(remote).arg(format!("refs/heads/{local}:refs/heads/{remote_branch}"));
+    let src = match &opts.source_oid {
+        Some(oid) => {
+            reject_option_like(oid)?;
+            oid.clone()
+        }
+        None => format!("refs/heads/{local}"),
+    };
+    cmd = cmd.arg(remote).arg(format!("{src}:refs/heads/{remote_branch}"));
     if let Some(p) = progress {
         cmd = cmd.progress(p);
     }
@@ -373,6 +536,12 @@ pub async fn stash_apply(runner: &GitRunner, wd: &Path, oid: &str) -> Result<(),
     reject_option_like(oid)?;
     runner.cmd(wd).args(["stash", "apply", oid]).run().await?;
     Ok(())
+}
+
+/// Applies the stash and restores its staged changes.
+pub async fn stash_apply_index(runner: &GitRunner, workdir: &Path, oid: &str) -> Result<GitOutput, GitError> {
+    reject_option_like(oid)?;
+    runner.cmd(workdir).args(["stash", "apply", "--index", oid]).run().await
 }
 
 /// Drops the entry whose commit is `oid`.
@@ -507,53 +676,200 @@ pub async fn unstage_paths(runner: &GitRunner, wd: &Path, paths: &[String]) -> R
     crate::commit::sync_index(runner, wd, paths).await
 }
 
+fn validate_local_relpath(p: &str) -> Option<String> {
+    if p.is_empty() || p.contains('\0') || p.starts_with('/') {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        if p.starts_with('\\') {
+            return None;
+        }
+        let bytes = p.as_bytes();
+        if bytes.len() >= 2 && bytes[1] == b':' {
+            return None;
+        }
+    }
+    let seps: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
+    let mut out = Vec::new();
+    for comp in p.split(seps) {
+        if comp.is_empty() || comp == "." || comp == ".." {
+            return None;
+        }
+        #[cfg(windows)]
+        if comp.contains(':') || comp.ends_with(['.', ' ']) {
+            return None;
+        }
+        if comp.trim_end_matches(['.', ' ']).eq_ignore_ascii_case(".git") {
+            return None;
+        }
+        out.push(comp);
+    }
+    Some(out.join("/"))
+}
+
+fn join_lexical_inside(root: &Path, rel: &str) -> Option<PathBuf> {
+    let rel = validate_local_relpath(rel)?;
+    let rel = Path::new(&rel);
+    let mut parent = root.to_path_buf();
+    for part in rel.parent()?.components() {
+        parent.push(part);
+        match std::fs::symlink_metadata(&parent) {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => break,
+            _ => return None,
+        }
+    }
+    Some(root.join(rel))
+}
+
+fn remove_file_or_link(path: &Path) -> std::io::Result<()> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    if meta.file_type().is_symlink() {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+            if meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0 {
+                return std::fs::remove_dir(path);
+            }
+        }
+        return std::fs::remove_file(path);
+    }
+    if meta.is_dir() {
+        return Err(std::io::Error::new(ErrorKind::IsADirectory, format!("'{}' is a directory", path.display())));
+    }
+    std::fs::remove_file(path)
+}
+
+/// Describes files or folders that would block restoring a tracked path.
+pub fn checkout_obstacle(wd: &Path, rel: &str) -> Option<String> {
+    checkout_obstacle_inner(wd, rel, false)
+}
+
+fn checkout_obstacle_inner(wd: &Path, rel: &str, is_submodule: bool) -> Option<String> {
+    let Some(norm) = validate_local_relpath(rel) else {
+        return Some(format!("'{rel}' is not a valid repository path."));
+    };
+    let path = Path::new(&norm);
+    let mut parent = wd.to_path_buf();
+    for part in path.parent()?.components() {
+        parent.push(part);
+        match std::fs::symlink_metadata(&parent) {
+            Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+            Ok(_) => return Some(format!("A file or link at '{}' blocks restoring '{rel}'. Move or discard it first.", parent.display())),
+            Err(err) if err.kind() == ErrorKind::NotFound => return None,
+            Err(err) => return Some(format!("Couldn't check '{}' before restoring '{rel}': {err}", parent.display())),
+        }
+    }
+    if is_submodule {
+        return None;
+    }
+    let full = wd.join(path);
+    match std::fs::symlink_metadata(&full) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => match std::fs::read_dir(&full) {
+            Ok(mut entries) => entries.next().map(|_| format!("'{rel}' is now a folder with files in it. Move or discard those first.")),
+            Err(err) => Some(format!("Couldn't check the folder '{rel}' before restoring it: {err}")),
+        },
+        Ok(_) => None,
+        Err(err) if err.kind() == ErrorKind::NotFound => None,
+        Err(err) => Some(format!("Couldn't check '{rel}' before restoring it: {err}")),
+    }
+}
+
+#[derive(Default)]
+struct DiscardPaths<'a> {
+    restore: Vec<(&'a str, bool)>,
+    remove_from_index: Vec<&'a str>,
+    delete: Vec<&'a str>,
+}
+
+impl<'a> DiscardPaths<'a> {
+    fn new(files: &'a [FileChange], has_head: bool) -> Self {
+        let mut paths = Self::default();
+        for f in files {
+            let path = f.path.as_str();
+            match f.kind {
+                ChangeKind::Untracked => paths.delete.push(path.strip_suffix('/').unwrap_or(path)),
+                ChangeKind::Added | ChangeKind::Copied | ChangeKind::IndexOnly => {
+                    paths.remove_from_index.push(path);
+                    paths.delete.push(path);
+                }
+                ChangeKind::Renamed => {
+                    paths.remove_from_index.push(path);
+                    paths.delete.push(path);
+                    if let Some(old) = &f.old_path {
+                        paths.restore.push((old, f.submodule));
+                    }
+                }
+                ChangeKind::Conflicted => {}
+                _ if !has_head => {
+                    paths.remove_from_index.push(path);
+                    paths.delete.push(path);
+                }
+                _ => paths.restore.push((path, f.submodule)),
+            }
+        }
+        paths
+    }
+
+    fn check(&self, wd: &Path) -> Result<(), GitError> {
+        for &(path, is_submodule) in &self.restore {
+            if let Some(msg) = checkout_obstacle_inner(wd, path, is_submodule) {
+                return Err(GitError::new(GitErrorKind::InvalidArgument, msg));
+            }
+        }
+        for path in &self.delete {
+            discard_target(wd, path)?;
+        }
+        Ok(())
+    }
+}
+
+fn discard_target(wd: &Path, path: &str) -> Result<PathBuf, GitError> {
+    let full = join_lexical_inside(wd, path)
+        .ok_or_else(|| GitError::new(GitErrorKind::InvalidArgument, format!("Couldn't safely discard '{path}'. Check its parent folders.")))?;
+    match std::fs::symlink_metadata(&full) {
+        Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
+            Err(GitError::new(GitErrorKind::InvalidArgument, format!("'{path}' is a folder. Move it or discard individual files inside it.")))
+        }
+        Ok(_) => Ok(full),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(full),
+        Err(err) => Err(err.into()),
+    }
+}
+
+/// Checks whether a discard can proceed before the caller makes a backup.
+pub fn check_discard_files(wd: &Path, files: &[FileChange], has_head: bool) -> Result<(), GitError> {
+    DiscardPaths::new(files, has_head).check(wd)
+}
+
 /// Discards working-tree changes of whole files (back to HEAD). The caller
 /// backs the files up first (§9.3).
 pub async fn discard_files(runner: &GitRunner, wd: &Path, files: &[FileChange], has_head: bool) -> Result<(), GitError> {
-    let mut restore = Vec::new();
-    let mut remove_from_index = Vec::new();
-    let mut delete = Vec::new();
-    for f in files {
-        match f.kind {
-            ChangeKind::Untracked => delete.push(f.path.clone()),
-            ChangeKind::Added | ChangeKind::Copied => {
-                remove_from_index.push(f.path.clone());
-                delete.push(f.path.clone());
-            }
-            ChangeKind::Renamed => {
-                remove_from_index.push(f.path.clone());
-                delete.push(f.path.clone());
-                if let Some(op) = &f.old_path {
-                    restore.push(op.clone());
-                }
-            }
-            ChangeKind::Conflicted => {}
-            _ if !has_head => {
-                remove_from_index.push(f.path.clone());
-                delete.push(f.path.clone());
-            }
-            _ => restore.push(f.path.clone()),
-        }
-    }
+    let paths = DiscardPaths::new(files, has_head);
+    paths.check(wd)?;
+    let DiscardPaths { restore, remove_from_index, delete } = paths;
     if !remove_from_index.is_empty() {
         runner.cmd(wd).args(["rm", "--cached", "-q", "-r", "--ignore-unmatch", "-f"]).pathspecs_stdin(&remove_from_index).run().await?;
     }
     if !restore.is_empty() {
-        runner.cmd(wd).args(["checkout", "-q", "HEAD"]).pathspecs_stdin(&restore).run().await?;
+        let restore_paths: Vec<&str> = restore.into_iter().map(|(p, _)| p).collect();
+        runner.cmd(wd).args(["checkout", "-q", "HEAD"]).pathspecs_stdin(&restore_paths).run().await?;
     }
     for p in delete {
-        let full = wd.join(&p);
-        if full.is_dir() {
-            let _ = std::fs::remove_dir_all(&full);
-        } else {
-            let _ = std::fs::remove_file(&full);
-        }
+        let full = discard_target(wd, p)?;
+        remove_file_or_link(&full)?;
         remove_empty_parents(wd, &full);
     }
     Ok(())
 }
 
-fn remove_empty_parents(root: &Path, file: &Path) {
+pub fn remove_empty_parents(root: &Path, file: &Path) {
     let mut dir = file.parent();
     while let Some(d) = dir {
         if d == root || !d.starts_with(root) {
@@ -673,6 +989,17 @@ mod tests {
         for bad in ["", "-x", "a..b", "a b", "a:b", "x.lock", ".hidden", "a/", "@", "a@{1}", "a~1"] {
             assert!(!branch_name_ok(bad), "{bad}");
         }
+    }
+
+    #[test]
+    fn worktree_porcelain() {
+        let out = b"worktree /r/main\0HEAD abc\0branch refs/heads/main\0\0worktree /r/wt\0HEAD def\0detached\0\0worktree /r/other dir\0HEAD 123\0branch refs/heads/feature\0\0";
+        assert_eq!(
+            parse_worktree_branches(out),
+            vec![(PathBuf::from("/r/main"), "refs/heads/main".to_string()), (PathBuf::from("/r/other dir"), "refs/heads/feature".to_string())]
+        );
+        let bare = b"worktree /r/bare\0bare\0\0worktree /r/wt\0HEAD def\0detached\0\0";
+        assert_eq!(parse_worktree_entries(bare), vec![(PathBuf::from("/r/wt"), None)]);
     }
 
     #[test]

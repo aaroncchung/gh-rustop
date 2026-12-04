@@ -10,9 +10,70 @@ use gh_rustop_platform::scheme::{self, SchemeOwner};
 use gh_rustop_platform::url::{self, OpenRepoRequest};
 use gh_rustop_store::RepoId;
 
+use gh_rustop_git::errors::{GitError, GitErrorKind};
+use gh_rustop_git::{commit, ops};
+
 use crate::Action;
-use crate::controller::Engine;
+use crate::changes::with_backup;
+use crate::controller::{Engine, OpCtx};
 use crate::model::*;
+
+/// Fetches `refs/pull/<n>/head` and points `refs/heads/<local>` at it
+/// without ever losing local commits (R-13): a missing branch is created,
+/// a branch behind the PR is fast-forwarded under a backup, and a branch
+/// with commits that aren't in the PR is left alone with an error.
+///
+/// The fetch goes into a private temporary ref with `--refmap=` (see
+/// [`ops::fetch_ref_isolated`]), so a configured mapping like
+/// `+refs/pull/*/head:refs/heads/pr/*` can't overwrite `pr/<n>` before
+/// these checks, and `FETCH_HEAD` races don't matter.
+pub(crate) async fn fetch_pull_head_into(ctx: &OpCtx, remote: &str, n: u64, local: &str, net: &[(String, String)]) -> Result<(), GitError> {
+    let wd = ctx.wd();
+    let Some(f) = ops::fetch_ref_isolated(&ctx.runner, wd, remote, &format!("refs/pull/{n}/head"), &format!("pr-fetch-{n}"), net).await? else {
+        return Err(GitError::other(format!("Pull request #{n} couldn't be fetched.")));
+    };
+    let r = point_branch_at_pull_head(ctx, n, local, &f.oid).await;
+    let _ = ops::delete_temp_ref(&ctx.runner, wd, &f.refname).await;
+    r
+}
+
+async fn point_branch_at_pull_head(ctx: &OpCtx, n: u64, local: &str, fetched: &str) -> Result<(), GitError> {
+    let wd = ctx.wd();
+    let fetched = fetched.to_string();
+    let refname = format!("refs/heads/{local}");
+    let Some(cur) = commit::rev_parse_opt(&ctx.runner, wd, &refname).await? else {
+        return ops::update_refs(&ctx.runner, wd, &[ops::RefUpdate { name: refname, new: Some(fetched), old: None }]).await;
+    };
+    if cur == fetched {
+        return Ok(());
+    }
+    let ff = ctx.runner.cmd(wd).args(["merge-base", "--is-ancestor", &cur, &fetched]).ok_codes(&[0, 1]).run().await?.exit_code == 0;
+    if !ff {
+        return Err(GitError::new(
+            GitErrorKind::InvalidArgument,
+            format!(
+                "{local} has commits that aren't in pull request #{n}, so it wasn't updated. Rename or delete {local} (or push its commits), then open the pull request again."
+            ),
+        ));
+    }
+    if let Some(wt) = ops::checked_out_elsewhere(&ctx.runner, wd, &refname).await? {
+        return Err(GitError::new(
+            GitErrorKind::InvalidArgument,
+            format!("{local} is checked out in another worktree ({}), so it wasn't updated.", wt.display()),
+        ));
+    }
+    let is_current = commit::head_symref(&ctx.runner, wd).await?.as_deref() == Some(refname.as_str());
+    with_backup(ctx, "Update pull request branch", vec![refname.clone()], || async {
+        if is_current {
+            ctx.runner.cmd(wd).args(["merge", "--ff-only", "-q", &fetched]).run().await?;
+            Ok(())
+        } else {
+            ops::update_refs(&ctx.runner, wd, &[ops::RefUpdate { name: refname.clone(), new: Some(fetched.clone()), old: Some(cur.clone()) }]).await
+        }
+    })
+    .await?;
+    Ok(())
+}
 
 /// What to do with launch arguments (also used by tests).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -169,7 +230,8 @@ impl Engine {
     }
 
     /// PR from a link when the PR list isn't loaded (signed out): fetch
-    /// `refs/pull/<n>/head` into `pr/<n>` (no upstream).
+    /// `refs/pull/<n>/head` into `pr/<n>` (no upstream), never overwriting
+    /// local commits on `pr/<n>` (R-13).
     fn checkout_pull_ref(&mut self, n: u64, remote: String) {
         let net = self.network_config();
         let local = format!("pr/{n}");
@@ -177,15 +239,15 @@ impl Engine {
         self.run_op(
             &format!("Fetching pull request #{n}"),
             gh_rustop_platform::ipc::HelperPermissions { credential: true, askpass: true, editor: false },
-            move |ctx| async move {
-                gh_rustop_git::ops::fetch_refspec(&ctx.runner, ctx.wd(), &remote, &format!("+refs/pull/{n}/head:refs/heads/{l2}"), &net).await
-            },
+            move |ctx| async move { fetch_pull_head_into(&ctx, &remote, n, &l2, &net).await },
             move |e, repo_id, r| match r {
                 Ok(()) => {
                     if e.is_current(repo_id) {
+                        e.load_backups();
                         e.switch_to(SwitchTarget::Branch(local), None);
                     }
                 }
+                Err(err) if err.kind == GitErrorKind::InvalidArgument => e.repo_error(repo_id, "Couldn't check out the pull request", &err),
                 Err(err) => e.network_error(repo_id, "Couldn't fetch the pull request", &err),
             },
         );
@@ -329,5 +391,88 @@ mod tests {
         }
         assert!(matches!(parse_launch(&a(&["open", "https://github.com/o/r/pull/5"]), &cwd, true), LaunchIntent::OpenRequest(r) if r.pr == Some(5)));
         assert!(matches!(parse_launch(&a(&["open", "/definitely/not/here"]), &cwd, true), LaunchIntent::Invalid(_)));
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(["-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    fn commit(dir: &Path, file: &str, msg: &str) -> String {
+        std::fs::write(dir.join(file), msg).unwrap();
+        git(dir, &["add", "-A"]);
+        git(dir, &["commit", "-q", "-m", msg]);
+        git(dir, &["rev-parse", "HEAD"])
+    }
+
+    // R-13: fetching a PR by number never overwrites local commits on
+    // `pr/<n>`; a branch that's only behind is fast-forwarded under a backup.
+    #[tokio::test]
+    async fn pull_fetch_never_overwrites_local_commits() {
+        let tmp = tempfile::tempdir().unwrap();
+        let remote = tmp.path().join("remote");
+        let wd = tmp.path().join("repo");
+        for d in [&remote, &wd] {
+            std::fs::create_dir_all(d).unwrap();
+            git(d, &["init", "-q", "-b", "main"]);
+        }
+        let base = commit(&remote, "a.txt", "base");
+        git(&remote, &["checkout", "-q", "-b", "pr"]);
+        let pr1 = commit(&remote, "b.txt", "pr one");
+        git(&remote, &["update-ref", "refs/pull/1/head", &pr1]);
+        git(&wd, &["remote", "add", "origin", remote.to_str().unwrap()]);
+        git(&wd, &["fetch", "-q", "origin", "main"]);
+        git(&wd, &["reset", "-q", "--hard", &base]);
+        // A common setup that maps PR heads straight onto local branches;
+        // it must never overwrite a diverged `pr/1` (R-13).
+        git(&wd, &["config", "--add", "remote.origin.fetch", "+refs/pull/*/head:refs/heads/pr/*"]);
+        std::fs::remove_file(wd.join(".git/FETCH_HEAD")).unwrap();
+
+        let store = std::sync::Arc::new(gh_rustop_store::Store::open_in_memory().unwrap());
+        let repo_id = store.add_repo(&wd, "repo", None, &[]).unwrap();
+        let runner = gh_rustop_git::GitRunner::new("git")
+            .with_env("GIT_CONFIG_NOSYSTEM", "1")
+            .with_env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .with_env("GIT_AUTHOR_NAME", "T")
+            .with_env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .with_env("GIT_COMMITTER_NAME", "T")
+            .with_env("GIT_COMMITTER_EMAIL", "t@example.com");
+        let paths = gh_rustop_git::repo::open(&wd).unwrap();
+        let ctx = OpCtx { runner, paths, store: store.clone(), repo_id, exe: PathBuf::from("gh-rustop") };
+
+        // Missing: created at the PR head.
+        fetch_pull_head_into(&ctx, "origin", 1, "pr/1", &[]).await.unwrap();
+        assert_eq!(git(&wd, &["rev-parse", "refs/heads/pr/1"]), pr1);
+
+        // Behind: fast-forwarded, with a backup of the old tip.
+        let pr1b = commit(&remote, "b.txt", "pr one, updated");
+        git(&remote, &["update-ref", "refs/pull/1/head", &pr1b]);
+        fetch_pull_head_into(&ctx, "origin", 1, "pr/1", &[]).await.unwrap();
+        assert_eq!(git(&wd, &["rev-parse", "refs/heads/pr/1"]), pr1b);
+        let backups = store.backups(repo_id).unwrap();
+        assert_eq!(backups.len(), 1);
+        assert!(backups[0].2.contains(&pr1), "backup should keep the old tip: {}", backups[0].2);
+
+        // Diverged: local commits on pr/1 are kept and the fetch is refused.
+        git(&wd, &["checkout", "-q", "pr/1"]);
+        let local = commit(&wd, "c.txt", "local work");
+        git(&wd, &["checkout", "-q", "main"]);
+        let pr1c = commit(&remote, "b.txt", "pr one, force pushed");
+        git(&remote, &["update-ref", "refs/pull/1/head", &pr1c]);
+        let err = fetch_pull_head_into(&ctx, "origin", 1, "pr/1", &[]).await.unwrap_err();
+        assert_eq!(err.kind, GitErrorKind::InvalidArgument);
+        assert!(err.message.contains("pr/1 has commits"), "{}", err.message);
+        assert_eq!(git(&wd, &["rev-parse", "refs/heads/pr/1"]), local);
+        assert_eq!(store.backups(repo_id).unwrap().len(), 1);
+        assert_eq!(git(&wd, &["for-each-ref", ops::TEMP_FETCH_PREFIX]), "", "temporary fetch refs must be removed");
+        assert!(!wd.join(".git/FETCH_HEAD").exists(), "FETCH_HEAD must not be used");
     }
 }

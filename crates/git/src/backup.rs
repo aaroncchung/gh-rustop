@@ -42,8 +42,10 @@ pub fn backup_ref_name(id: &str, refname: &str) -> String {
     format!("{BACKUP_PREFIX}{id}/{refname}")
 }
 
+/// The ref's own value, unpeeled: an annotated tag backs up (and compares
+/// by) its tag object, so its message, tagger and signature survive (R-28).
 async fn current(runner: &GitRunner, wd: &Path, refname: &str) -> Result<Option<String>, GitError> {
-    crate::commit::rev_parse_opt(runner, wd, &format!("{refname}^{{}}")).await.map(|o| o.filter(|s| !s.is_empty()))
+    crate::commit::rev_parse_opt(runner, wd, refname).await.map(|o| o.filter(|s| !s.is_empty()))
 }
 
 /// Records the current value of every ref the operation will change and
@@ -53,7 +55,7 @@ pub async fn create(runner: &GitRunner, wd: &Path, action: &str, refnames: &[Str
     let mut refs = Vec::new();
     let mut updates = Vec::new();
     for name in refnames {
-        let old = if name == "refs/stash" { crate::commit::rev_parse_opt(runner, wd, "refs/stash").await? } else { current(runner, wd, name).await? };
+        let old = current(runner, wd, name).await?;
         if let Some(o) = &old {
             updates.push(RefUpdate { name: backup_ref_name(&id, name), new: Some(o.clone()), old: None });
         }
@@ -80,9 +82,14 @@ pub async fn create_with_values(runner: &GitRunner, wd: &Path, action: &str, ref
 /// Fills in each ref's new OID once the operation has finished.
 pub async fn record_new(runner: &GitRunner, wd: &Path, backup: &mut Backup) -> Result<(), GitError> {
     for r in &mut backup.refs {
-        r.new = if r.name == "refs/stash" { crate::commit::rev_parse_opt(runner, wd, "refs/stash").await? } else { current(runner, wd, &r.name).await? };
+        r.new = current(runner, wd, &r.name).await?;
     }
     Ok(())
+}
+
+/// True if the operation changed none of the backed-up refs.
+pub fn is_noop(backup: &Backup) -> bool {
+    backup.refs.iter().all(|r| r.new == r.old)
 }
 
 /// The first ref that moved since the operation finished, if any. Undo is

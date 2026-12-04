@@ -48,7 +48,7 @@ async fn merge_conflict_resolve_and_continue() {
     // "Use the version from feature"
     ops::checkout_side(&f.runner, f.wd(), "a.txt", false).await.unwrap();
     assert_eq!(conflict::scan_conflicted_file(&f.runner, f.wd(), "a.txt").await.unwrap(), Resolution::MarkersGone);
-    conflict::continue_operation(&f.runner, f.wd(), &op, &["a.txt".into()]).await.unwrap();
+    conflict::continue_operation(&f.runner, f.wd(), &op, &["a.txt".into()], None).await.unwrap();
     assert_eq!(f.read("a.txt"), b"feature\n");
     assert_eq!(f.git(&["rev-list", "--parents", "-n1", "HEAD"]).await.split_whitespace().count(), 3);
 }
@@ -268,4 +268,194 @@ async fn diff_kinds() {
         assert_eq!(d.new_mode, 0o100755);
         assert_eq!(d.content, gh_rustop_git::diff::DiffContent::Empty);
     }
+}
+
+fn prepared_dirs(f: &Fixture) -> Vec<String> {
+    std::fs::read_dir(&f.paths.git_dir)
+        .unwrap()
+        .flatten()
+        .map(|e| e.file_name().to_string_lossy().into_owned())
+        .filter(|n| n.starts_with("gh-rustop-rebase-"))
+        .collect()
+}
+
+// R-28: an annotated tag is backed up as its tag object, so restoring it
+// brings back the message (not a lightweight tag at the commit).
+#[tokio::test]
+async fn annotated_tag_backup_restores_the_tag_object() {
+    let f = Fixture::new().await;
+    f.write("a.txt", "a\n");
+    let c = f.commit_all("init").await;
+    f.git(&["tag", "-a", "v1", "-m", "Release notes for v1"]).await;
+    let tag_obj = f.git(&["rev-parse", "refs/tags/v1"]).await.trim().to_string();
+    assert_ne!(tag_obj, c);
+    let mut b = backup::create(&f.runner, f.wd(), "Delete tag", &["refs/tags/v1".into()]).await.unwrap();
+    assert_eq!(b.refs[0].old.as_deref(), Some(tag_obj.as_str()));
+    ops::delete_tag(&f.runner, f.wd(), "v1").await.unwrap();
+    backup::record_new(&f.runner, f.wd(), &mut b).await.unwrap();
+    assert_eq!(b.refs[0].new, None);
+    let saved = f.git(&["rev-parse", &backup::backup_ref_name(&b.id, "refs/tags/v1")]).await.trim().to_string();
+    assert_eq!(saved, tag_obj);
+    // Restore the ref from the backup.
+    ops::update_refs(&f.runner, f.wd(), &[ops::RefUpdate { name: "refs/tags/v1".into(), new: b.refs[0].old.clone(), old: None }]).await.unwrap();
+    assert_eq!(f.git(&["cat-file", "-t", "refs/tags/v1"]).await.trim(), "tag");
+    assert!(f.git(&["cat-file", "-p", "refs/tags/v1"]).await.contains("Release notes for v1"));
+    // Unchanged tag: no move is reported.
+    let mut b2 = backup::create(&f.runner, f.wd(), "x", &["refs/tags/v1".into()]).await.unwrap();
+    backup::record_new(&f.runner, f.wd(), &mut b2).await.unwrap();
+    assert!(backup::is_noop(&b2));
+    assert_eq!(backup::moved_ref(&f.runner, f.wd(), &b2).await.unwrap(), None);
+}
+
+// R-91: a stale SquashMerge record without SQUASH_MSG is not an operation.
+#[tokio::test]
+async fn stale_squash_record_is_not_an_operation() {
+    let f = Fixture::new().await;
+    f.write("a.txt", "a\n");
+    f.commit_all("init").await;
+    assert_eq!(conflict::detect_operation(&f.paths, false, Some(&OperationKind::SquashMerge)), None);
+    f.write(".git/SQUASH_MSG", "Squashed commit\n");
+    assert_eq!(conflict::detect_operation(&f.paths, false, Some(&OperationKind::SquashMerge)), Some(OperationKind::SquashMerge));
+}
+
+// R-25: a plan that finishes leaves no prepared folder behind.
+#[tokio::test]
+async fn finished_plan_removes_its_prepared_folder() {
+    let f = Fixture::new().await;
+    let commits = linear(&f, 2).await;
+    let base = f.git(&["rev-parse", &format!("{}^", commits[1])]).await.trim().to_string();
+    let plan = plans::reword(Some(base), &commits, &commits[1], "reworded");
+    rebase::run_plan(&f.runner, &f.paths, &f.helper_script(), &plan).await.unwrap();
+    assert!(prepared_dirs(&f).is_empty(), "{:?}", prepared_dirs(&f));
+}
+
+// R-25: a squash that stops on a conflict keeps its messages, and
+// `--continue` with them uses the user's message for the squashed commit.
+#[tokio::test]
+async fn squash_message_survives_conflict_continue() {
+    let f = Fixture::new().await;
+    let lines = |l2: &str, l8: &str| format!("1\n{l2}\n3\n4\n5\n6\n7\n{l8}\n9\n10\n");
+    f.write("a.txt", lines("a", "p"));
+    let c1 = f.commit_all("c1").await;
+    f.write("a.txt", lines("b", "p"));
+    let c2 = f.commit_all("c2").await;
+    f.write("a.txt", lines("c", "q"));
+    let c3 = f.commit_all("c3").await;
+    // c1 is the root: squash c3 into it.
+    let plan = plans::squash(None, &[c3.clone(), c2.clone(), c1.clone()], &c1, std::slice::from_ref(&c3), "#1 combined\n\nbody");
+    let prepared = rebase::prepare_plan(&f.paths, &plan).unwrap();
+    let err = rebase::run_prepared(&f.runner, &f.paths, &f.helper_script(), &prepared).await.unwrap_err();
+    assert_eq!(err.kind, gh_rustop_git::GitErrorKind::MergeConflict, "{err:?}");
+    assert!(prepared.messages_dir.is_dir(), "messages must outlive the paused rebase");
+    // Resolve: keep line 2 from the base, take c3's line 8.
+    f.write("a.txt", lines("a", "q"));
+    let op = conflict::detect_operation(&f.paths, true, None).unwrap();
+    let runner = f.runner.clone().with_helper(gh_rustop_git::runner::HelperConfig { exe: f.helper_script() });
+    conflict::continue_operation(&runner, f.wd(), &op, &["a.txt".into()], Some(&prepared.messages_dir)).await.unwrap();
+    assert_eq!(conflict::detect_operation(&f.paths, false, None), None);
+    assert_eq!(f.git(&["log", "--format=%B", "-1", "HEAD~1"]).await.trim(), "#1 combined\n\nbody");
+    assert_eq!(f.git(&["log", "--format=%s", "-1"]).await.trim(), "c2");
+    rebase::cleanup_prepared(&f.paths.git_dir);
+    assert!(prepared_dirs(&f).is_empty());
+}
+
+#[tokio::test]
+async fn lists_worktree_branches() {
+    let f = Fixture::new().await;
+    f.write("a.txt", "a\n");
+    f.commit_all("init").await;
+    let wt = f.home.path().join("linked wt");
+    f.git(&["worktree", "add", "-q", "-b", "side", wt.to_str().unwrap()]).await;
+    let v = ops::worktree_branches(&f.runner, f.wd()).await.unwrap();
+    assert!(v.iter().any(|(_, b)| b == "refs/heads/main"));
+    assert!(v.iter().any(|(p, b)| b == "refs/heads/side" && std::fs::canonicalize(p).unwrap() == std::fs::canonicalize(&wt).unwrap()));
+    assert!(ops::checked_out_elsewhere(&f.runner, f.wd(), "refs/heads/main").await.unwrap().is_none());
+    assert!(ops::checked_out_elsewhere(&f.runner, f.wd(), "refs/heads/side").await.unwrap().is_some());
+}
+
+// R-15: a linked worktree in the middle of a rebase is detached, but the
+// branch being rebased is still its own; the guard must see it.
+#[tokio::test]
+async fn worktree_mid_rebase_still_holds_its_branch() {
+    let f = Fixture::new().await;
+    f.write("a.txt", "base\n");
+    f.commit_all("init").await;
+    let wt = f.home.path().join("rebasing wt");
+    f.git(&["worktree", "add", "-q", "-b", "side", wt.to_str().unwrap()]).await;
+    std::fs::write(wt.join("a.txt"), "side\n").unwrap();
+    f.runner.cmd(&wt).args(["commit", "-q", "-am", "side"]).run().await.unwrap();
+    f.write("a.txt", "main\n");
+    f.commit_all("main").await;
+    let r = f.runner.cmd(&wt).args(["rebase", "main"]).ok_codes(&[0, 1]).run().await.unwrap();
+    assert_eq!(r.exit_code, 1, "expected a rebase conflict");
+    let v = ops::worktree_branches(&f.runner, f.wd()).await.unwrap();
+    assert!(
+        v.iter().any(|(p, b)| b == "refs/heads/side" && std::fs::canonicalize(p).unwrap() == std::fs::canonicalize(&wt).unwrap()),
+        "mid-rebase worktree missing: {v:?}"
+    );
+    assert!(ops::checked_out_elsewhere(&f.runner, f.wd(), "refs/heads/side").await.unwrap().is_some());
+}
+
+// R-13: an isolated fetch ignores `remote.<name>.fetch` mappings, so a
+// `+refs/pull/*/head:refs/heads/pr/*` mapping can't overwrite a diverged
+// local `pr/1`, and it doesn't touch FETCH_HEAD.
+#[tokio::test]
+async fn isolated_fetch_ignores_configured_refmap() {
+    let remote = Fixture::new().await;
+    remote.write("a.txt", "base\n");
+    remote.commit_all("base").await;
+    remote.write("b.txt", "pr\n");
+    let pr = remote.commit_all("pr").await;
+    remote.git(&["update-ref", "refs/pull/1/head", &pr]).await;
+    remote.git(&["tag", "v1"]).await;
+
+    let f = Fixture::new().await;
+    f.write("c.txt", "local\n");
+    let local = f.commit_all("local").await;
+    f.git(&["branch", "pr/1"]).await;
+    f.git(&["remote", "add", "origin", remote.wd().to_str().unwrap()]).await;
+    f.git(&["config", "--add", "remote.origin.fetch", "+refs/pull/*/head:refs/heads/pr/*"]).await;
+
+    let got = ops::fetch_ref_isolated(&f.runner, f.wd(), "origin", "refs/pull/1/head", "test", &[]).await.unwrap().expect("fetched");
+    assert_eq!(got.oid, pr);
+    assert!(got.refname.starts_with(ops::TEMP_FETCH_PREFIX));
+    assert_eq!(f.git(&["rev-parse", "refs/heads/pr/1"]).await.trim(), local, "pr/1 was overwritten by the refmap");
+    assert!(!f.paths.git_dir.join("FETCH_HEAD").exists(), "FETCH_HEAD was written");
+    assert_eq!(f.git(&["tag", "-l"]).await.trim(), "", "tags were fetched");
+    assert_eq!(f.git(&["for-each-ref", "refs/remotes/"]).await.trim(), "", "tracking refs were updated");
+    ops::delete_temp_ref(&f.runner, f.wd(), &got.refname).await.unwrap();
+    assert_eq!(f.git(&["for-each-ref", ops::TEMP_FETCH_PREFIX]).await.trim(), "");
+
+    // A ref the remote doesn't have: None, nothing left behind.
+    assert!(ops::fetch_ref_isolated(&f.runner, f.wd(), "origin", "refs/pull/2/head", "test", &[]).await.unwrap().is_none());
+    assert_eq!(f.git(&["for-each-ref", ops::TEMP_FETCH_PREFIX]).await.trim(), "");
+}
+
+// R-31: the remote delete is leased on the tip that was backed up.
+#[tokio::test]
+async fn remote_branch_delete_is_leased() {
+    let remote = Fixture::new().await;
+    remote.write("a.txt", "base\n");
+    let base = remote.commit_all("base").await;
+    remote.git(&["branch", "feature"]).await;
+    let f = Fixture::new().await;
+    f.git(&["remote", "add", "origin", remote.wd().to_str().unwrap()]).await;
+    f.git(&["fetch", "-q", "origin"]).await;
+    // Someone pushes to feature after our fetch.
+    remote.git(&["checkout", "-q", "feature"]).await;
+    remote.write("a.txt", "new\n");
+    let newer = remote.commit_all("newer").await;
+    remote.git(&["checkout", "-q", "main"]).await;
+    let err = ops::delete_remote_branch(&f.runner, f.wd(), "origin", "feature", &base, &[]).await.unwrap_err();
+    assert!(err.git_output().unwrap_or_default().contains("stale info"), "{err:?}");
+    assert_eq!(remote.git(&["rev-parse", "refs/heads/feature"]).await.trim(), newer);
+    ops::delete_remote_branch(&f.runner, f.wd(), "origin", "feature", &newer, &[]).await.unwrap();
+    assert!(remote.runner.cmd(remote.wd()).args(["rev-parse", "--verify", "-q", "refs/heads/feature"]).ok_codes(&[0, 1]).run().await.unwrap().exit_code == 1);
+}
+
+// The git crate stays independent of the platform crate (Track 2B).
+#[test]
+fn git_crate_does_not_depend_on_platform() {
+    let manifest = include_str!("../Cargo.toml");
+    assert!(!manifest.contains("gh-rustop-platform"), "crates/git must not depend on gh-rustop-platform");
 }

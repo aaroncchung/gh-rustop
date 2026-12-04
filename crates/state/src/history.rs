@@ -5,16 +5,17 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+use gh_rustop_git::backup::Backup;
 use gh_rustop_git::diff::{self, DiffOptions};
 use gh_rustop_git::errors::{GitError, GitErrorKind};
 use gh_rustop_git::history::{self, HistoryWalk};
 use gh_rustop_git::rebase::{self, plans};
-use gh_rustop_git::{ObjectId, ops};
+use gh_rustop_git::{GitOutput, ObjectId, ops};
 use gh_rustop_platform::ipc::HelperPermissions;
 use gh_rustop_store::RepoId;
 
 use crate::Action;
-use crate::changes::with_backup;
+use crate::changes::{set_rebase_messages_dir, with_backup};
 use crate::controller::{Engine, Msg, OpCtx, other};
 use crate::model::*;
 
@@ -491,7 +492,7 @@ impl Engine {
             move |ctx| async move {
                 let (commits, base) = rewrite_range(&ctx, &c).await?;
                 let plan = plans::reword(base, &commits, &c, &message);
-                with_backup(&ctx, "Reword", vec![branch], || rebase::run_plan(&ctx.runner, &ctx.paths, &ctx.exe, &plan)).await
+                run_rewrite_plan(&ctx, "Reword", branch, &plan).await
             },
             |e, repo_id, r| e.after_rewrite(repo_id, r, "Edited the commit message", "Couldn't edit the message"),
         );
@@ -518,7 +519,7 @@ impl Engine {
                 let oldest = oldest_of(&ctx, &all).await?;
                 let (commits, base) = rewrite_range(&ctx, &oldest).await?;
                 let plan = plans::squash(base, &commits, &target, &sources, &message);
-                with_backup(&ctx, "Squash", vec![branch], || rebase::run_plan(&ctx.runner, &ctx.paths, &ctx.exe, &plan)).await
+                run_rewrite_plan(&ctx, "Squash", branch, &plan).await
             },
             |e, repo_id, r| e.after_rewrite(repo_id, r, "Squashed the commits", "Couldn't squash"),
         );
@@ -548,7 +549,7 @@ impl Engine {
                 let oldest_first: Vec<&String> = commits.iter().rev().collect();
                 let idx = oldest_first.iter().position(|x| **x == to).unwrap_or(0);
                 let plan = plans::reorder(base, &commits, &c, idx);
-                with_backup(&ctx, "Reorder", vec![branch], || rebase::run_plan(&ctx.runner, &ctx.paths, &ctx.exe, &plan)).await
+                run_rewrite_plan(&ctx, "Reorder", branch, &plan).await
             },
             |e, repo_id, r| e.after_rewrite(repo_id, r, "Moved the commit", "Couldn't move the commit"),
         );
@@ -556,14 +557,27 @@ impl Engine {
 
     /// Shared result handling for operations that rewrite the branch:
     /// conflicts lead into F5; success offers Undo.
-    pub fn after_rewrite(&mut self, repo_id: RepoId, r: Result<(gh_rustop_git::GitOutput, gh_rustop_git::backup::Backup), GitError>, ok: &str, fail: &str) {
+    /// After a backed-up rewrite: offer Undo, unless nothing changed (an
+    /// already up-to-date rebase leaves no backup, R-26).
+    pub fn after_rewrite(
+        &mut self,
+        repo_id: RepoId,
+        r: Result<(gh_rustop_git::GitOutput, Option<gh_rustop_git::backup::Backup>), GitError>,
+        ok: &str,
+        fail: &str,
+    ) {
         if self.is_current(repo_id) {
             self.load_backups();
         }
         match r {
-            Ok((_, b)) => {
+            Ok((_, Some(b))) => {
                 if let Some(rs) = self.repo_mut_if(repo_id) {
-                    rs.undo = Some(UndoBanner::Rewrite { backup_id: b.id, label: ok.to_string() });
+                    rs.undo = Some(UndoBanner::Rewrite { backup_id: b.id, label: ok.to_string(), moved_ref: None });
+                }
+            }
+            Ok((_, None)) => {
+                if self.is_current(repo_id) {
+                    self.toast("Nothing changed");
                 }
             }
             Err(err) if err.kind == GitErrorKind::MergeConflict || err.kind == GitErrorKind::RebaseInProgress => {
@@ -632,6 +646,22 @@ impl Engine {
 }
 
 /// The oldest (furthest from HEAD) of `oids` on the first-parent chain.
+/// Runs a rebase plan under a backup. The prepared messages folder is
+/// recorded first so Continue/Skip after a conflict can still supply the
+/// reword/squash messages; it is removed as soon as no rebase is paused
+/// (R-25).
+async fn run_rewrite_plan(ctx: &OpCtx, action: &str, branch: String, plan: &rebase::RebasePlan) -> Result<(GitOutput, Option<Backup>), GitError> {
+    rebase::cleanup_prepared(&ctx.paths.git_dir);
+    let prepared = rebase::prepare_plan(&ctx.paths, plan)?;
+    set_rebase_messages_dir(&ctx.store, ctx.repo_id, Some(&prepared.messages_dir));
+    let r = with_backup(ctx, action, vec![branch], || rebase::run_prepared(&ctx.runner, &ctx.paths, &ctx.exe, &prepared)).await;
+    if !ctx.paths.git_dir.join("rebase-merge").is_dir() {
+        rebase::cleanup_prepared(&ctx.paths.git_dir);
+        set_rebase_messages_dir(&ctx.store, ctx.repo_id, None);
+    }
+    r
+}
+
 async fn oldest_of(ctx: &OpCtx, oids: &[String]) -> Result<String, GitError> {
     let out = ctx.runner.cmd(ctx.wd()).args(["rev-list", "--first-parent", "HEAD"]).run().await?;
     let mut last = None;

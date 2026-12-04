@@ -252,14 +252,9 @@ impl AppView {
                                 .disabled(busy)
                                 .on_click(cx.listener(|this, _, _, _| this.send(Action::RestoreBranchStash))),
                         )
-                        .child(
-                            Button::new("stash-discard")
-                                .xsmall()
-                                .ghost()
-                                .label("Discard")
-                                .tooltip("A backup is kept")
-                                .on_click(cx.listener(|this, _, _, _| this.send(Action::DiscardBranchStash))),
-                        ),
+                        .child(Button::new("stash-discard").xsmall().ghost().label("Discard").tooltip("A backup is kept").on_click(
+                            cx.listener(move |this, _, w, cx| this.open_modal(Modal::ConfirmDropStash { oid: s.oid.clone(), label: s.message.clone() }, w, cx)),
+                        )),
                 )
             })
             .into_any_element()

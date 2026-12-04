@@ -369,8 +369,10 @@ impl AppView {
     }
     fn on_undo_commit(&mut self, _: &UndoLastCommit, _: &mut Window, _: &mut Context<Self>) {
         if let Some(r) = self.repo() {
-            if matches!(r.undo, Some(UndoBanner::Commit { .. })) {
-                self.send(Action::UndoLastCommit);
+            // R-87: Ctrl-Z does nothing once HEAD has moved.
+            if let Some(UndoBanner::Commit { oid, branch, moved: false, .. }) = &r.undo {
+                let (expected, branch) = (oid.clone(), branch.clone());
+                self.send(Action::UndoLastCommit { expected, branch });
             }
         }
     }
@@ -658,14 +660,32 @@ impl AppView {
                 col = col.child(self.render_conflict_banner(c, cx));
             }
             if let Some(u) = &r.undo {
-                let (text, action) = match u {
-                    UndoBanner::Commit { summary } => (format!("Committed \"{summary}\""), Action::UndoLastCommit),
-                    UndoBanner::Rewrite { backup_id, label } => (label.clone(), Action::UndoRewrite(backup_id.clone())),
+                // R-87 (§9.3): Undo is only offered while nothing moved.
+                let (text, action, moved) = match u {
+                    UndoBanner::Commit { summary, oid, branch, moved } => (
+                        format!("Committed \"{summary}\""),
+                        Action::UndoLastCommit { expected: oid.clone(), branch: branch.clone() },
+                        moved.then(|| "The branch has moved since this commit, so it can't be undone here.".to_string()),
+                    ),
+                    UndoBanner::Rewrite { backup_id, label, moved_ref } => (
+                        label.clone(),
+                        Action::UndoRewrite(backup_id.clone()),
+                        moved_ref.as_ref().map(|m| format!("{m} has changed since, so this can't be undone. You can still restore it from the backups list.")),
+                    ),
+                };
+                let text = match &moved {
+                    Some(why) => format!("{text} — {why}"),
+                    None => text,
+                };
+                let undo_btn = Button::new("undo-btn").xsmall().label("Undo");
+                let undo_btn = match moved {
+                    Some(why) => undo_btn.disabled(true).tooltip(why),
+                    None => undo_btn.on_click(cx.listener(move |this, _, _, _| this.send(action.clone()))),
                 };
                 col = col.child(
                     banner("undo".into(), t.secondary)
                         .child(div().flex_1().child(text))
-                        .child(Button::new("undo-btn").xsmall().label("Undo").on_click(cx.listener(move |this, _, _, _| this.send(action.clone()))))
+                        .child(undo_btn)
                         .child(Button::new("undo-dismiss").ghost().xsmall().label("✕").on_click(cx.listener(|this, _, _, _| this.send(Action::DismissUndo)))),
                 );
             }
@@ -694,7 +714,6 @@ impl AppView {
             ErrorFix::Git(SuggestedFix::InstallGitLfs, _) => ("Get Git LFS", Box::new(|_, _, cx| cx.open_url("https://git-lfs.com"))),
             ErrorFix::OpenUrl(u) => ("Open", Box::new(move |_, _, cx| cx.open_url(&u))),
             ErrorFix::RetrySync => ("Retry", Box::new(|v, _, _| v.send(Action::RetryPendingSync))),
-            ErrorFix::UndoCommit => ("Undo commit", Box::new(|v, _, _| v.send(Action::UndoLastCommit))),
             _ => return None,
         };
         Some(

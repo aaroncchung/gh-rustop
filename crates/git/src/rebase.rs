@@ -144,15 +144,36 @@ pub fn prepare(paths: &RepoPaths, plan: &RebasePlan) -> Result<PreparedRebase, G
     Ok(PreparedRebase { dir, plan_file, messages_dir })
 }
 
-/// Runs the plan. `exe` is gh-rustop's own executable (for the helpers).
-/// Conflicts surface as a `MergeConflict` error and go into the F5 flow;
-/// the prepared folder must then outlive the rebase, so it is leaked into
-/// the git dir and cleaned up with the next rebase.
-pub async fn run_plan(runner: &GitRunner, paths: &RepoPaths, exe: &Path, plan: &RebasePlan) -> Result<GitOutput, GitError> {
+/// A plan written to disk, ready to run. The folder is NOT removed on drop:
+/// when the rebase stops on conflicts, `--continue`/`--skip` need its
+/// messages (R-25). Callers record [`PreparedPlan::messages_dir`] before
+/// running and call [`cleanup_prepared`] once no rebase is in progress.
+#[derive(Debug, Clone)]
+pub struct PreparedPlan {
+    pub dir: PathBuf,
+    pub plan_file: PathBuf,
+    pub messages_dir: PathBuf,
+    pub base: Option<String>,
+}
+
+/// Writes the plan and its messages to a fresh `gh-rustop-rebase-*` folder
+/// in the git dir.
+pub fn prepare_plan(paths: &RepoPaths, plan: &RebasePlan) -> Result<PreparedPlan, GitError> {
     if plan.steps.is_empty() {
         return Err(GitError::new(GitErrorKind::InvalidArgument, "Nothing to rebase."));
     }
     let prepared = prepare(paths, plan)?;
+    let dir = prepared.dir.path().to_path_buf();
+    // Keep the folder; the caller owns its cleanup from here.
+    std::mem::forget(prepared.dir);
+    Ok(PreparedPlan { dir, plan_file: prepared.plan_file, messages_dir: prepared.messages_dir, base: plan.base.clone() })
+}
+
+/// Runs a prepared plan. `exe` is gh-rustop's own executable (for the
+/// helpers). Conflicts surface as a `MergeConflict` error and go into the
+/// F5 flow, keeping the prepared folder; otherwise (success or an error
+/// that left no rebase in progress) the folder is removed here.
+pub async fn run_prepared(runner: &GitRunner, paths: &RepoPaths, exe: &Path, prepared: &PreparedPlan) -> Result<GitOutput, GitError> {
     let seq = format!("{} sequence-editor {}", sh_quote_path(exe), sh_quote_path(&prepared.plan_file));
     let editor = format!("{} editor", sh_quote_path(exe));
     let mut cmd = runner
@@ -164,17 +185,21 @@ pub async fn run_plan(runner: &GitRunner, paths: &RepoPaths, exe: &Path, plan: &
         .env("GIT_EDITOR", editor)
         .env(MESSAGES_ENV, prepared.messages_dir.as_os_str())
         .args(["rebase", "-i", "--no-update-refs", "--no-autosquash"]);
-    cmd = match &plan.base {
+    cmd = match &prepared.base {
         Some(b) => cmd.arg(b),
         None => cmd.arg("--root"),
     };
     let result = cmd.run().await;
-    let in_progress = paths.git_dir.join("rebase-merge").is_dir();
-    if in_progress {
-        // Keep the messages for `--continue`.
-        std::mem::forget(prepared);
+    if !paths.git_dir.join("rebase-merge").is_dir() {
+        let _ = std::fs::remove_dir_all(&prepared.dir);
     }
     result
+}
+
+/// Prepares and runs the plan in one go (see [`run_prepared`]).
+pub async fn run_plan(runner: &GitRunner, paths: &RepoPaths, exe: &Path, plan: &RebasePlan) -> Result<GitOutput, GitError> {
+    let prepared = prepare_plan(paths, plan)?;
+    run_prepared(runner, paths, exe, &prepared).await
 }
 
 /// Removes leftover prepared folders from earlier rebases.

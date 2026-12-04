@@ -405,7 +405,7 @@ impl Engine {
                 ops::add_remote(&ctx.runner, ctx.wd(), "origin", &repo.clone_url).await?;
                 // If the push fails the repo and remote stay; Push retries (F1).
                 if let Some(b) = head.branch().filter(|_| !head.is_unborn()) {
-                    let opts = ops::PushOptions { set_upstream: true, force_with_lease: None };
+                    let opts = ops::PushOptions { set_upstream: true, ..Default::default() };
                     ops::push(&ctx.runner, ctx.wd(), "origin", b, b, &opts, None, &net).await?;
                 }
                 Ok(repo.html_url)
@@ -533,7 +533,8 @@ impl Engine {
                     }
                     (None, true) => {
                         // Deleted fork: read-only from refs/pull/<n>/head, no upstream.
-                        ops::fetch_refspec(&ctx.runner, &wd, &base_remote, &format!("+refs/pull/{number}/head:refs/heads/{local2}"), &net).await?;
+                        // Never force over an existing local branch (R-13).
+                        crate::links::fetch_pull_head_into(&ctx, &base_remote, number, &local2, &net).await?;
                         Ok(SwitchTarget::Branch(local2))
                     }
                 }

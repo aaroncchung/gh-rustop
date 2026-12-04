@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::errors::GitError;
 use crate::repo::RepoPaths;
-use crate::runner::{GitRunner, literal_pathspec};
+use crate::runner::GitRunner;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OperationKind {
@@ -94,7 +94,11 @@ pub fn detect_operation(paths: &RepoPaths, has_unmerged: bool, saved: Option<&Op
         return Some(OperationKind::Revert { head: h });
     }
     if let Some(s) = saved {
-        return Some(s.clone());
+        // A squash merge is only in progress while Git's SQUASH_MSG exists;
+        // a stale record must never show a phantom conflict banner (R-91).
+        if *s != OperationKind::SquashMerge || g.join("SQUASH_MSG").is_file() {
+            return Some(s.clone());
+        }
     }
     if has_unmerged {
         if g.join("SQUASH_MSG").exists() {
@@ -210,20 +214,29 @@ pub fn side_names(op: &OperationKind, current_branch: Option<&str>, other: Optio
     }
 }
 
-/// Continue/abort/skip commands (F5 recovery table).
-pub async fn continue_operation(runner: &GitRunner, wd: &Path, op: &OperationKind, resolved: &[String]) -> Result<(), GitError> {
-    crate::ops::stage_paths(runner, wd, resolved).await?;
+/// Continue/abort/skip commands (F5 recovery table). `messages_dir` is the
+/// prepared-messages folder of a gh-rustop rebase plan, so squash/reword
+/// steps reached after a conflict still get the user's message (R-25).
+pub async fn continue_operation(runner: &GitRunner, wd: &Path, op: &OperationKind, resolved: &[String], messages_dir: Option<&Path>) -> Result<(), GitError> {
     match op {
         OperationKind::Merge { .. } => {
+            crate::ops::stage_paths(runner, wd, resolved).await?;
             runner.cmd(wd).args(["commit", "--no-edit"]).run().await?;
         }
         OperationKind::Rebase { .. } => {
-            runner.cmd(wd).config("commit.cleanup", "whitespace").args(["rebase", "--continue"]).run().await?;
+            crate::ops::stage_paths(runner, wd, resolved).await?;
+            let mut cmd = runner.cmd(wd).config("commit.cleanup", "whitespace");
+            if let Some(dir) = messages_dir {
+                cmd = cmd.env(crate::rebase::MESSAGES_ENV, dir.as_os_str());
+            }
+            cmd.args(["rebase", "--continue"]).run().await?;
         }
         OperationKind::CherryPick { .. } => {
+            crate::ops::stage_paths(runner, wd, resolved).await?;
             runner.cmd(wd).config("commit.cleanup", "whitespace").args(["cherry-pick", "--continue"]).run().await?;
         }
         OperationKind::Revert { .. } => {
+            crate::ops::stage_paths(runner, wd, resolved).await?;
             runner.cmd(wd).config("commit.cleanup", "whitespace").args(["revert", "--continue"]).run().await?;
         }
         OperationKind::SquashMerge => {
@@ -232,12 +245,8 @@ pub async fn continue_operation(runner: &GitRunner, wd: &Path, op: &OperationKin
             runner.cmd(wd).args(["reset", "-q"]).run().await?;
         }
         OperationKind::StashApply { .. } => {
-            let mut cmd = runner.cmd(wd).args(["reset", "-q", "--"]);
-            for p in resolved {
-                cmd = cmd.arg(literal_pathspec(p));
-            }
             if !resolved.is_empty() {
-                cmd.run().await?;
+                runner.cmd(wd).args(["reset", "-q"]).pathspecs_stdin(resolved).run().await?;
             }
         }
         OperationKind::Unknown => {}
@@ -257,9 +266,15 @@ pub async fn abort_operation(runner: &GitRunner, wd: &Path, op: &OperationKind) 
     Ok(())
 }
 
-pub async fn skip_operation(runner: &GitRunner, wd: &Path, op: &OperationKind) -> Result<(), GitError> {
+pub async fn skip_operation(runner: &GitRunner, wd: &Path, op: &OperationKind, messages_dir: Option<&Path>) -> Result<(), GitError> {
     match op {
-        OperationKind::Rebase { .. } => runner.cmd(wd).args(["rebase", "--skip"]).run().await?,
+        OperationKind::Rebase { .. } => {
+            let mut cmd = runner.cmd(wd).config("commit.cleanup", "whitespace");
+            if let Some(dir) = messages_dir {
+                cmd = cmd.env(crate::rebase::MESSAGES_ENV, dir.as_os_str());
+            }
+            cmd.args(["rebase", "--skip"]).run().await?
+        }
         OperationKind::CherryPick { .. } => runner.cmd(wd).args(["cherry-pick", "--skip"]).run().await?,
         _ => return Err(crate::ops::not_supported("Skip isn't available for this operation.")),
     };

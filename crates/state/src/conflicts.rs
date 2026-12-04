@@ -4,9 +4,29 @@ use gh_rustop_git::conflict::{self, OperationKind, Resolution};
 use gh_rustop_git::errors::GitErrorKind;
 use gh_rustop_git::ops;
 use gh_rustop_platform::ipc::HelperPermissions;
+use gh_rustop_platform::url;
+
+use gh_rustop_git::GitRunner;
+use gh_rustop_git::backup::Backup;
+use gh_rustop_git::runner::HelperConfig;
 
 use crate::branches::{clear_stash_untracked, drop_stash_backed_up, finish_squash, stash_untracked};
-use crate::controller::Engine;
+use crate::changes::{finish_paused_operation, rebase_messages_dir, rewrite_label};
+use crate::controller::{Engine, OpCtx};
+use crate::model::UndoBanner;
+use gh_rustop_store::RepoId;
+
+/// The prepared rebase messages for Continue/Skip (R-25), and a runner whose
+/// `GIT_EDITOR` is gh-rustop's editor helper so it can supply them.
+fn rebase_editor(ctx: &OpCtx, op: &OperationKind) -> (GitRunner, Option<std::path::PathBuf>) {
+    let dir = match op {
+        OperationKind::Rebase { .. } => rebase_messages_dir(&ctx.store, ctx.repo_id).filter(|d| d.is_dir()),
+        _ => None,
+    };
+    let runner =
+        if dir.is_some() && ctx.runner.helper().is_none() { ctx.runner.clone().with_helper(HelperConfig { exe: ctx.exe.clone() }) } else { ctx.runner.clone() };
+    (runner, dir)
+}
 
 impl Engine {
     pub fn use_side(&mut self, path: String, ours: bool) {
@@ -85,38 +105,44 @@ impl Engine {
             "Continuing",
             HelperPermissions { editor: true, askpass: true, ..Default::default() },
             move |ctx| async move {
-                match &op {
-                    OperationKind::SquashMerge => {
-                        ops::stage_paths(&ctx.runner, ctx.wd(), &resolved).await?;
-                        let msg = finish_squash(&ctx).await?;
-                        Ok(msg)
-                    }
-                    OperationKind::StashApply { stash_oid, pop } => {
-                        ops::stage_paths(&ctx.runner, ctx.wd(), &resolved).await?;
-                        let paths = ops::stash_paths(&ctx.runner, ctx.wd(), stash_oid).await.unwrap_or_default();
-                        let mut all = paths;
-                        for p in &resolved {
-                            if !all.contains(p) {
-                                all.push(p.clone());
+                let r: Result<Option<String>, gh_rustop_git::GitError> = async {
+                    match &op {
+                        OperationKind::SquashMerge => {
+                            ops::stage_paths(&ctx.runner, ctx.wd(), &resolved).await?;
+                            let msg = finish_squash(&ctx).await?;
+                            Ok(msg)
+                        }
+                        OperationKind::StashApply { stash_oid, pop } => {
+                            let paths = ops::stash_paths(&ctx.runner, ctx.wd(), stash_oid).await.unwrap_or_default();
+                            let mut all = paths;
+                            for p in &resolved {
+                                if !all.contains(p) {
+                                    all.push(p.clone());
+                                }
                             }
+                            conflict::continue_operation(&ctx.runner, ctx.wd(), &op, &all, None).await?;
+                            if *pop {
+                                drop_stash_backed_up(&ctx, stash_oid).await?;
+                            }
+                            let _ = ctx.store.set_operation::<OperationKind>(ctx.repo_id, None);
+                            clear_stash_untracked(&ctx.store, ctx.repo_id);
+                            Ok(None)
                         }
-                        conflict::continue_operation(&ctx.runner, ctx.wd(), &op, &all).await?;
-                        if *pop {
-                            drop_stash_backed_up(&ctx, stash_oid).await?;
+                        _ => {
+                            let (runner, dir) = rebase_editor(&ctx, &op);
+                            conflict::continue_operation(&runner, ctx.wd(), &op, &resolved, dir.as_deref()).await?;
+                            let _ = ctx.store.set_operation::<OperationKind>(ctx.repo_id, None);
+                            Ok(None)
                         }
-                        let _ = ctx.store.set_operation::<OperationKind>(ctx.repo_id, None);
-                        clear_stash_untracked(&ctx.store, ctx.repo_id);
-                        Ok(None)
-                    }
-                    _ => {
-                        conflict::continue_operation(&ctx.runner, ctx.wd(), &op, &resolved).await?;
-                        let _ = ctx.store.set_operation::<OperationKind>(ctx.repo_id, None);
-                        Ok(None)
                     }
                 }
+                .await;
+                let msg = r?;
+                Ok((msg, finish_paused_operation(&ctx, &op, false).await))
             },
             |e, repo_id, r| match r {
-                Ok(msg) => {
+                Ok((msg, finished)) => {
+                    e.show_finished_undo(repo_id, finished);
                     if let Some(m) = msg {
                         let (s, d) = gh_rustop_git::history::split_message(&m);
                         let nonce = e.id();
@@ -148,11 +174,11 @@ impl Engine {
             move |ctx| async move {
                 conflict::abort_operation(&ctx.runner, ctx.wd(), &op).await?;
                 if let OperationKind::StashApply { .. } = op {
-                    // Remove the untracked files the stash restored; none of
-                    // them existed before (Git won't overwrite untracked files).
+                    // This list includes only paths that were absent before apply.
                     for f in &untracked {
-                        if let Some(p) = gh_rustop_platform::url::resolve_inside(ctx.wd(), f) {
-                            let _ = std::fs::remove_file(p);
+                        if let Some(p) = url::join_lexical_inside(ctx.wd(), f) {
+                            url::remove_file_or_link(&p)?;
+                            ops::remove_empty_parents(ctx.wd(), &p);
                         }
                     }
                     clear_stash_untracked(&ctx.store, ctx.repo_id);
@@ -161,10 +187,16 @@ impl Engine {
                     let _ = std::fs::remove_file(ctx.paths.git_dir.join("SQUASH_MSG"));
                 }
                 let _ = ctx.store.set_operation::<OperationKind>(ctx.repo_id, None);
+                finish_paused_operation(&ctx, &op, true).await;
                 Ok(())
             },
             |e, repo_id, r| match r {
-                Ok(()) => e.toast("Aborted"),
+                Ok(()) => {
+                    if e.is_current(repo_id) {
+                        e.load_backups();
+                    }
+                    e.toast("Aborted")
+                }
                 Err(err) => e.repo_error(repo_id, "Couldn't abort", &err),
             },
         );
@@ -176,9 +208,18 @@ impl Engine {
         self.run_op(
             "Skipping",
             HelperPermissions { editor: true, askpass: true, ..Default::default() },
-            move |ctx| async move { conflict::skip_operation(&ctx.runner, ctx.wd(), &op).await },
+            move |ctx| async move {
+                let (runner, dir) = rebase_editor(&ctx, &op);
+                conflict::skip_operation(&runner, ctx.wd(), &op, dir.as_deref()).await?;
+                Ok(finish_paused_operation(&ctx, &op, false).await)
+            },
             |e, repo_id, r| match r {
-                Ok(()) => {}
+                Ok(finished) => {
+                    e.show_finished_undo(repo_id, finished);
+                    if e.is_current(repo_id) {
+                        e.load_backups();
+                    }
+                }
                 Err(err) if err.kind == GitErrorKind::MergeConflict => {
                     if e.is_current(repo_id) {
                         e.toast("More conflicts to resolve");
@@ -187,6 +228,14 @@ impl Engine {
                 Err(err) => e.repo_error(repo_id, "Couldn't skip", &err),
             },
         );
+    }
+
+    /// After Continue/Skip finished a paused operation: offer Undo (R-26).
+    fn show_finished_undo(&mut self, repo_id: RepoId, finished: Option<Backup>) {
+        let Some(b) = finished else { return };
+        if let Some(rs) = self.repo_mut_if(repo_id) {
+            rs.undo = Some(UndoBanner::Rewrite { label: rewrite_label(&b.action), backup_id: b.id, moved_ref: None });
+        }
     }
 
     /// Runs `git mergetool` for one file, only if `merge.tool` is set (F5).

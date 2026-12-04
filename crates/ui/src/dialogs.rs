@@ -51,6 +51,7 @@ pub enum Modal {
     OpenUrl,
     ConfirmDiscard { paths: Vec<String> },
     ConfirmDiscardLines { path: String, lines: Vec<usize> },
+    ConfirmDropStash { oid: String, label: String },
     ConfirmRemoveRepo { id: i64, name: String },
     ConfirmAbort,
     ConfirmReset { oid: String },
@@ -434,7 +435,7 @@ impl AppView {
                     self.send(Action::RenameBranch { old, new: a });
                 }
             }
-            Modal::DeleteBranch { name, .. } => self.send(Action::DeleteBranch { name, delete_remote: self.flag }),
+            Modal::DeleteBranch { name, .. } => self.send(Action::DeleteBranch { name, delete_remote: self.flag, force: false }),
             Modal::CreateTag { oid } => {
                 if a.is_empty() {
                     close = false;
@@ -506,6 +507,7 @@ impl AppView {
             }
             Modal::ConfirmDiscard { paths } => self.send(Action::DiscardFiles(paths)),
             Modal::ConfirmDiscardLines { path, lines } => self.send(Action::DiscardSelectedLines { path, lines }),
+            Modal::ConfirmDropStash { oid, .. } => self.send(Action::StashDrop(oid)),
             Modal::ConfirmRemoveRepo { id, .. } => self.send(Action::RemoveRepo { id, move_to_trash: self.flag }),
             Modal::ConfirmAbort => self.send(Action::AbortOperation),
             Modal::ConfirmReset { oid } => self.send(Action::ResetToCommit(oid)),
@@ -544,7 +546,9 @@ impl AppView {
                     self.send(Action::CheckoutPullRequestAs { number, branch: b });
                 }
             }
-            Prompt::ForcePush { upstream_oid, .. } => self.send(Action::ForcePush { upstream_oid }),
+            Prompt::ForcePush { branch, local_oid, remote, remote_branch, upstream_oid, .. } => {
+                self.send(Action::ForcePush { branch, local_oid, remote, remote_branch, upstream_oid })
+            }
             Prompt::SwitchWithChanges { target } => self.send(Action::SwitchTo { target, bring_changes: false }),
             Prompt::PullDiverged => self.send(Action::PullWith { rebase: false, remember: self.flag }),
             Prompt::CloneForLink { request, dest } => {
@@ -919,6 +923,12 @@ impl AppView {
                 self.footer(Some(self.ok_button("ok", "Discard", cx).danger()), cx),
                 false,
             ),
+            Modal::ConfirmDropStash { label, .. } => (
+                "Drop this stash?".into(),
+                v_flex().gap_2().child(label).child(note("You can recover the stash from Backups.".into())).into_any_element(),
+                self.footer(Some(self.ok_button("ok", "Drop", cx).danger()), cx),
+                false,
+            ),
             Modal::ConfirmRemoveRepo { name, .. } => {
                 let body = v_flex()
                     .gap_3()
@@ -1174,6 +1184,7 @@ impl AppView {
                     Some(b) => format!("Changes left on {b}"),
                     None => s.message.clone(),
                 };
+                let drop_label = label.clone();
                 h_flex()
                     .gap_2()
                     .py_1()
@@ -1200,14 +1211,9 @@ impl AppView {
                             .tooltip("Apply and remove the stash")
                             .on_click(cx.listener(move |this, _, _, _| this.send(Action::StashApply { oid: o2.clone(), pop: true }))),
                     )
-                    .child(
-                        Button::new(("st-drop", i))
-                            .xsmall()
-                            .danger()
-                            .label("Drop")
-                            .tooltip("A backup is kept")
-                            .on_click(cx.listener(move |this, _, _, _| this.send(Action::StashDrop(o3.clone())))),
-                    )
+                    .child(Button::new(("st-drop", i)).xsmall().danger().label("Drop").tooltip("A backup is kept").on_click(
+                        cx.listener(move |this, _, w, cx| this.open_modal(Modal::ConfirmDropStash { oid: o3.clone(), label: drop_label.clone() }, w, cx)),
+                    ))
             }))
             .into_any_element()
     }
@@ -1419,11 +1425,13 @@ impl AppView {
                         .into_any_element(),
                 ]),
             ),
-            Prompt::ForcePush { overwritten, .. } => {
+            Prompt::ForcePush { branch, remote, remote_branch, overwritten, .. } => {
                 let t = cx.theme().clone();
                 let body = v_flex()
                     .gap_2()
-                    .child(note("Force pushing replaces the remote branch. These commits on the remote will be overwritten (a backup is kept):".into()))
+                    .child(note(format!(
+                        "Force pushing {branch} replaces {remote}/{remote_branch}. These commits on the remote will be overwritten (a backup is kept):"
+                    )))
                     .child(v_flex().id("fp-list").max_h(px(220.)).overflow_y_scroll().children(overwritten.iter().map(|(o, s)| {
                         h_flex()
                             .gap_2()
@@ -1505,6 +1513,15 @@ impl AppView {
                 ))
                 .into_any_element(),
                 row(vec![cancel.into_any_element(), ok("Discard", cx).danger().into_any_element()]),
+            ),
+            Prompt::ForceDeleteBranch { name, delete_remote } => (
+                format!("Delete unmerged branch {name}?").into(),
+                note(format!(
+                    "{name} has commits that aren't merged into its upstream or the current branch. Delete it anyway{}? A backup is kept, so it can be restored from the backups list.",
+                    if *delete_remote { " (and the remote branch)" } else { "" }
+                ))
+                .into_any_element(),
+                row(vec![cancel.into_any_element(), ok("Delete anyway", cx).danger().into_any_element()]),
             ),
         }
     }

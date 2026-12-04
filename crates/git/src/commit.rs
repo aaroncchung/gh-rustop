@@ -55,13 +55,19 @@ pub struct PendingSync {
 pub enum CommitWarning {
     /// Another tool committed between the HEAD check and the commit; the new
     /// commit may undo that commit's changes. Offer "Undo commit".
-    ParentMismatch { expected: Option<String>, actual: Vec<String> },
+    ///
+    /// For an amend, `replaced` is the commit the amend actually replaced
+    /// (`HEAD@{1}`), when the reflog shows it (R-48).
+    ParentMismatch { expected: Option<String>, actual: Vec<String>, replaced: Option<String> },
 }
 
 #[derive(Debug, Clone)]
 pub struct CommitOutcome {
     pub new_head: String,
     pub old_head: Option<String>,
+    /// The ref HEAD pointed at right after the commit (`refs/heads/<b>`), or
+    /// None when detached. Undo pins it alongside the OID (R-23/R-87).
+    pub head_ref: Option<String>,
     pub warning: Option<CommitWarning>,
     pub pending_sync: Option<(PendingSync, GitError)>,
     /// Paths that went into the commit (for the index sync and Undo).
@@ -251,12 +257,24 @@ pub async fn create_commit(runner: &GitRunner, paths: &RepoPaths, req: &CommitRe
     let new_head = rev_parse_opt(runner, wd, "HEAD").await?.ok_or_else(|| GitError::other("HEAD is missing after commit"))?;
     let parents_out = runner.cmd(wd).args(["rev-list", "--parents", "-n", "1", &new_head]).run().await?;
     let actual_parents: Vec<String> = parents_out.stdout_trimmed().split(' ').skip(1).map(str::to_string).collect();
+    let head_ref = head_symref(runner, wd).await?;
     let expected_parent = if req.amend { amend_parent.clone() } else { head.clone() };
-    let warning = match (&expected_parent, actual_parents.as_slice()) {
-        (None, []) => None,
-        (Some(e), [a, ..]) if a == e => None,
-        _ => Some(CommitWarning::ParentMismatch { expected: expected_parent.clone(), actual: actual_parents }),
+    // R-48: an amend replaced whatever HEAD was at commit time, which may be
+    // another tool's commit (even one with the same parent). The reflog says
+    // which; read its two newest entries in one command and only trust them
+    // while the newest is our commit.
+    let replaced = if req.amend { amend_replaced(runner, wd, &new_head).await? } else { None };
+    let parents_match = match (&expected_parent, actual_parents.as_slice()) {
+        (None, []) => true,
+        (Some(e), [a, ..]) => a == e,
+        _ => false,
     };
+    let replaced_other = replaced.as_deref().is_some_and(|r| Some(r) != head.as_deref());
+    let warning = (!parents_match || replaced_other).then(|| CommitWarning::ParentMismatch {
+        expected: expected_parent.clone(),
+        actual: actual_parents,
+        replaced: replaced.clone(),
+    });
 
     // 7. Sync the real index for the committed paths.
     let committed = changed_paths(runner, wd, &base, Some(&new_head), None).await?;
@@ -270,7 +288,23 @@ pub async fn create_commit(runner: &GitRunner, paths: &RepoPaths, req: &CommitRe
     };
     refresh_index(runner, wd).await;
     drop(tmp);
-    Ok(CommitOutcome { new_head, old_head: head, warning, pending_sync, committed_paths: committed })
+    Ok(CommitOutcome { new_head, old_head: head, head_ref, warning, pending_sync, committed_paths: committed })
+}
+
+/// The commit an amend replaced: `HEAD@{1}`, read together with `HEAD@{0}`
+/// in one `git log -g` so another write can't slip in between, and only
+/// while `HEAD@{0}` is the amend's own commit (R-48).
+async fn amend_replaced(runner: &GitRunner, workdir: &Path, new_head: &str) -> Result<Option<String>, GitError> {
+    let out = runner.cmd(workdir).args(["log", "-g", "-n", "2", "--format=%H", "HEAD", "--"]).ok_codes(&[0, 128]).run().await?;
+    if out.exit_code != 0 {
+        return Ok(None);
+    }
+    let s = out.stdout_str();
+    let mut lines = s.lines().map(str::trim).filter(|l| !l.is_empty());
+    match (lines.next(), lines.next()) {
+        (Some(top), Some(prev)) if top == new_head => Ok(Some(prev.to_string())),
+        _ => Ok(None),
+    }
 }
 
 /// `git reset -q -- <paths>` with literal pathspecs.
@@ -316,39 +350,127 @@ pub async fn refresh_index(runner: &GitRunner, workdir: &Path) {
     let _ = runner.cmd(workdir).args(["update-index", "-q", "--refresh"]).ok_codes(&[0, 1]).run().await;
 }
 
-/// Undo last commit (F6): soft reset (or delete HEAD for a first commit),
-/// then unstage the commit's paths. Returns the commit's message.
-pub async fn undo_last_commit(runner: &GitRunner, paths: &RepoPaths) -> Result<UndoOutcome, GitError> {
+/// `refs/heads/<name>` (or whatever HEAD points at), or None when detached.
+pub async fn head_symref(runner: &GitRunner, workdir: &Path) -> Result<Option<String>, GitError> {
+    let out = runner.cmd(workdir).args(["symbolic-ref", "-q", "HEAD"]).ok_codes(&[0, 1]).run().await?;
+    Ok((out.exit_code == 0).then(|| out.stdout_trimmed()).filter(|s| !s.is_empty()))
+}
+
+/// What "Undo last commit" will do, worked out before anything changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UndoPlan {
+    /// The commit being undone.
+    pub head: String,
+    /// Its parent; None for a root commit.
+    pub parent: Option<String>,
+    /// The ref HEAD points at; None when detached.
+    pub head_ref: Option<String>,
+    /// Paths the commit changed.
+    pub committed: Vec<String>,
+    pub message: String,
+}
+
+fn head_moved() -> GitError {
+    GitError::new(GitErrorKind::HeadMoved, crate::errors::friendly_message(GitErrorKind::HeadMoved))
+}
+
+/// Checks the undo is safe and works out what it changes (F6).
+///
+/// Refuses when HEAD is no longer `expected_oid` or no longer points at
+/// `expected_symref` (R-23/R-87: a switch to another branch at the same
+/// commit counts as moved), while a merge/rebase/cherry-pick/revert is in
+/// progress, for a root commit on a detached HEAD (R-1), when the parent
+/// isn't present locally (R-10), and for merge commits.
+pub async fn plan_undo(runner: &GitRunner, paths: &RepoPaths, expected_oid: &str, expected_symref: Option<&str>) -> Result<UndoPlan, GitError> {
     let wd = &paths.workdir;
-    let head = rev_parse_opt(runner, wd, "HEAD").await?.ok_or_else(|| GitError::other("There is no commit to undo."))?;
-    let parent = rev_parse_opt(runner, wd, "HEAD^").await?;
-    let parents = runner.cmd(wd).args(["rev-list", "--parents", "-n", "1", &head]).run().await?.stdout_trimmed();
-    if parents.split(' ').count() > 2 {
-        return Err(GitError::new(GitErrorKind::InvalidArgument, "Merge commits can't be undone this way."));
+    let unmerged = !runner.cmd(wd).args(["ls-files", "-u", "-z"]).run().await?.stdout.is_empty();
+    if crate::conflict::detect_operation(paths, unmerged, None).is_some() {
+        return Err(GitError::new(GitErrorKind::InvalidArgument, "Finish or abort the operation in progress before undoing a commit."));
     }
-    let message = runner.cmd(wd).args(["log", "-1", "--format=%B", &head]).run().await?.stdout_str();
+    let head_ref = head_symref(runner, wd).await?;
+    if head_ref.as_deref() != expected_symref {
+        return Err(head_moved());
+    }
+    let head = rev_parse_opt(runner, wd, "HEAD").await?;
+    let Some(head) = head.filter(|h| h == expected_oid) else {
+        return Err(head_moved());
+    };
+    // Raw header: `rev-parse HEAD^` / `rev-list --parents` can't tell a root
+    // commit from a shallow one (R-10).
+    let raw = runner.cmd(wd).args(["cat-file", "commit", &head]).run().await?.stdout_str();
+    let parents: Vec<String> = raw.lines().take_while(|l| !l.is_empty()).filter_map(|l| l.strip_prefix("parent ")).map(|p| p.trim().to_string()).collect();
+    let parent = match parents.as_slice() {
+        [] => {
+            if head_ref.is_none() {
+                return Err(GitError::new(GitErrorKind::InvalidArgument, "Can't undo the first commit on a detached HEAD."));
+            }
+            None
+        }
+        [p] => {
+            if rev_parse_opt(runner, wd, &format!("{p}^{{commit}}")).await?.is_none() {
+                return Err(GitError::new(
+                    GitErrorKind::InvalidArgument,
+                    "The previous commit hasn't been downloaded (shallow clone), so this commit can't be undone.",
+                ));
+            }
+            Some(p.clone())
+        }
+        _ => return Err(GitError::new(GitErrorKind::InvalidArgument, "Merge commits can't be undone this way.")),
+    };
+    let message = runner.cmd(wd).args(["log", "-1", "--format=%B", &head]).run().await?.stdout_str().trim_end().to_string();
     let base = match &parent {
         Some(p) => p.clone(),
         None => empty_tree(runner, wd).await?,
     };
     let committed: Vec<String> = changed_paths(runner, wd, &base, Some(&head), None).await?.into_iter().collect();
-    match &parent {
-        Some(_) => {
-            runner.cmd(wd).args(["reset", "--soft", "HEAD~1"]).run().await?;
-        }
-        None => {
-            runner.cmd(wd).args(["update-ref", "-d", "HEAD"]).run().await?;
-        }
+    Ok(UndoPlan { head, parent, head_ref, committed, message })
+}
+
+/// Runs a plan from [`plan_undo`]: moves the planned branch (or the
+/// detached HEAD) back to the parent, or deletes the branch ref for a first
+/// commit, only while HEAD still points at the planned ref and commit, then
+/// unstages the commit's paths. A different branch is never moved (R-23).
+pub async fn apply_undo(runner: &GitRunner, paths: &RepoPaths, plan: &UndoPlan) -> Result<UndoOutcome, GitError> {
+    let wd = &paths.workdir;
+    if head_symref(runner, wd).await? != plan.head_ref {
+        return Err(head_moved());
     }
-    if parent.is_some() {
-        sync_index(runner, wd, &committed).await?;
-    } else if !committed.is_empty() {
-        // Unborn branch: remove them from the index entirely.
-        runner.cmd(wd).args(["rm", "--cached", "-q", "-r", "-f", "--ignore-unmatch"]).pathspecs_stdin(&committed).run().await?;
+    match (&plan.parent, &plan.head_ref) {
+        (Some(p), Some(rf)) => {
+            runner.cmd(wd).args(["update-ref", "-m", "gh-rustop: undo commit", rf, p, &plan.head]).run().await.map_err(head_moved_if_cas)?;
+            sync_index(runner, wd, &plan.committed).await?;
+        }
+        (Some(p), None) => {
+            runner.cmd(wd).args(["update-ref", "--no-deref", "-m", "gh-rustop: undo commit", "HEAD", p, &plan.head]).run().await.map_err(head_moved_if_cas)?;
+            sync_index(runner, wd, &plan.committed).await?;
+        }
+        (None, Some(rf)) => {
+            // Never `-d HEAD`: on a detached HEAD that deletes HEAD itself.
+            runner.cmd(wd).args(["update-ref", "-m", "gh-rustop: undo commit", "-d", rf, &plan.head]).run().await.map_err(head_moved_if_cas)?;
+            if !plan.committed.is_empty() {
+                // Unborn branch: remove them from the index entirely.
+                runner.cmd(wd).args(["rm", "--cached", "-q", "-r", "-f", "--ignore-unmatch"]).pathspecs_stdin(&plan.committed).run().await?;
+            }
+        }
+        (None, None) => return Err(GitError::new(GitErrorKind::InvalidArgument, "Can't undo the first commit on a detached HEAD.")),
     }
     refresh_index(runner, wd).await;
-    let trimmed = message.trim_end().to_string();
-    Ok(UndoOutcome { undone: head, new_head: parent, message: trimmed })
+    Ok(UndoOutcome { undone: plan.head.clone(), new_head: plan.parent.clone(), message: plan.message.clone() })
+}
+
+/// The compare-and-swap failed: HEAD moved between plan and apply.
+fn head_moved_if_cas(e: GitError) -> GitError {
+    let out = e.git_output().unwrap_or_default();
+    if out.contains("cannot lock ref") || out.contains("but expected") || out.contains("is at") { head_moved() } else { e }
+}
+
+/// Undo last commit (F6): soft reset (or delete the branch ref for a first
+/// commit), then unstage the commit's paths. `expected_oid` is the commit
+/// the user is undoing and `expected_symref` the ref HEAD pointed at; nothing
+/// happens if either has changed since (R-23).
+pub async fn undo_last_commit(runner: &GitRunner, paths: &RepoPaths, expected_oid: &str, expected_symref: Option<&str>) -> Result<UndoOutcome, GitError> {
+    let plan = plan_undo(runner, paths, expected_oid, expected_symref).await?;
+    apply_undo(runner, paths, &plan).await
 }
 
 #[derive(Debug, Clone)]

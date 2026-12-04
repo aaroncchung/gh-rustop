@@ -243,7 +243,13 @@ impl Engine {
     /// Builds the force-push confirmation from the upstream OID we know now.
     pub fn prompt_force_push(&mut self, upstream_oid: String) {
         let Some(r) = self.repo() else { return };
-        let Some(head) = r.head.as_ref().and_then(|h| h.oid()).and_then(|o| ObjectId::from_hex(o.as_bytes()).ok()) else { return };
+        // R-30: the confirmation is for this branch, this commit and this
+        // upstream only.
+        let Some(info) = r.current_branch_info().cloned() else { return };
+        let branch = info.name.clone();
+        let (Some(remote), Some(remote_branch)) = (info.upstream_remote.clone(), info.upstream_branch.clone()) else { return };
+        let Some(local_oid) = r.head.as_ref().and_then(|h| h.oid()).map(String::from) else { return };
+        let Ok(head) = ObjectId::from_hex(local_oid.as_bytes()) else { return };
         let Ok(up) = ObjectId::from_hex(upstream_oid.as_bytes()) else { return };
         let paths = r.paths.clone();
         let repo_id = r.id;
@@ -263,20 +269,31 @@ impl Engine {
                     return;
                 }
                 if e.state.settings.behaviour.confirm_force_push || !overwritten.is_empty() {
-                    e.set_prompt(Prompt::ForcePush { upstream_oid, overwritten }, Some(repo_id));
+                    e.set_prompt(Prompt::ForcePush { branch, local_oid, remote, remote_branch, upstream_oid, overwritten }, Some(repo_id));
                 } else {
-                    e.force_push(upstream_oid);
+                    e.force_push(ForcePushTarget { branch, local_oid, remote, remote_branch, upstream_oid });
                 }
             },
         );
     }
 
-    pub fn force_push(&mut self, expected: String) {
+    /// Force pushes exactly what was confirmed (R-30): the pinned commit of
+    /// the pinned branch to the pinned upstream, leased on the upstream tip
+    /// the confirmation listed.
+    pub fn force_push(&mut self, t: ForcePushTarget) {
         let Some(r) = self.repo() else { return };
-        let Some(info) = r.current_branch_info().cloned() else { return };
-        let (Some(remote), Some(up_branch), Some(upstream)) = (info.upstream_remote.clone(), info.upstream_branch.clone(), info.upstream.clone()) else {
+        let ForcePushTarget { branch, local_oid, remote, remote_branch: up_branch, upstream_oid: expected } = t;
+        // R-30: refuse if HEAD moved to another branch since the confirmation.
+        if r.current_branch() != Some(branch.as_str()) {
+            self.error_text("Couldn't force push", &format!("You switched away from {branch} since confirming. Force push it again from that branch."), None);
             return;
-        };
+        }
+        let Some(info) = r.current_branch_info().cloned() else { return };
+        if info.upstream_remote.as_deref() != Some(remote.as_str()) || info.upstream_branch.as_deref() != Some(up_branch.as_str()) {
+            self.error_text("Couldn't force push", &format!("The upstream of {branch} changed since confirming. Force push it again."), None);
+            return;
+        }
+        let Some(upstream) = info.upstream.clone() else { return };
         let progress = self.progress_fn();
         let net = self.network_config();
         let local = info.name.clone();
@@ -284,6 +301,29 @@ impl Engine {
             "Force pushing",
             net_perms(true),
             move |ctx| async move {
+                // The loaded state can lag; check the live HEAD too (R-30).
+                let live = gh_rustop_git::commit::head_symref(&ctx.runner, ctx.wd()).await?;
+                if live.as_deref() != Some(format!("refs/heads/{local}").as_str()) {
+                    return Err(GitError::new(
+                        GitErrorKind::InvalidArgument,
+                        format!("You switched away from {local} since confirming. Force push it again from that branch."),
+                    ));
+                }
+                let head = gh_rustop_git::commit::rev_parse_opt(&ctx.runner, ctx.wd(), "HEAD").await?;
+                if head.as_deref() != Some(local_oid.as_str()) {
+                    return Err(GitError::new(
+                        GitErrorKind::InvalidArgument,
+                        format!("{local} has new commits since confirming. Force push it again to review what it overwrites."),
+                    ));
+                }
+                let live_remote = ops::config_get(&ctx.runner, ctx.wd(), None, &format!("branch.{local}.remote")).await?;
+                let live_merge = ops::config_get(&ctx.runner, ctx.wd(), None, &format!("branch.{local}.merge")).await?;
+                if live_remote.as_deref() != Some(remote.as_str()) || live_merge.as_deref() != Some(format!("refs/heads/{up_branch}").as_str()) {
+                    return Err(GitError::new(
+                        GitErrorKind::InvalidArgument,
+                        format!("The upstream of {local} changed since confirming. Force push it again."),
+                    ));
+                }
                 // Keep the overwritten remote commits reachable (§9.3).
                 let b = backup::create_with_values(
                     &ctx.runner,
@@ -293,7 +333,7 @@ impl Engine {
                 )
                 .await?;
                 save_backup(&ctx, &b);
-                let opts = PushOptions { set_upstream: false, force_with_lease: Some(expected.clone()) };
+                let opts = PushOptions { set_upstream: false, force_with_lease: Some(expected.clone()), source_oid: Some(local_oid.clone()) };
                 let r = ops::push(&ctx.runner, ctx.wd(), &remote, &local, &up_branch, &opts, progress, &net).await;
                 if let Err(err) = &r {
                     let out = format!("{} {}", err.message, err.git_output().unwrap_or_default());
@@ -356,7 +396,7 @@ impl Engine {
             "Publishing branch",
             net_perms(true),
             move |ctx| async move {
-                let opts = PushOptions { set_upstream: true, force_with_lease: None };
+                let opts = PushOptions { set_upstream: true, ..Default::default() };
                 ops::push(&ctx.runner, ctx.wd(), &remote, &branch, &branch, &opts, progress, &net).await
             },
             move |e, repo_id, r| match r {

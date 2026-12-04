@@ -4,12 +4,13 @@
 use gh_rustop_git::backup::{self, BackedUpRef};
 use gh_rustop_git::conflict::OperationKind;
 use gh_rustop_git::errors::{GitError, GitErrorKind};
-use gh_rustop_git::{GitOutput, ops};
+use gh_rustop_git::{GitOutput, commit, ops};
 use gh_rustop_platform::ipc::HelperPermissions;
+use gh_rustop_platform::url;
 use gh_rustop_store::settings::SwitchChanges;
 
 use crate::Action;
-use crate::changes::{save_backup, with_backup};
+use crate::changes::{drop_backup, save_backup, with_backup};
 use crate::controller::Engine;
 use crate::model::*;
 
@@ -79,11 +80,15 @@ impl Engine {
             HelperPermissions { editor: true, askpass: true, ..Default::default() },
             move |ctx| async move {
                 let wd = ctx.wd().to_path_buf();
-                let mut stashed = None;
-                if let Some(b) = &leave_on {
-                    stashed = ops::stash_push(&ctx.runner, &wd, &ops::stash_marker(b)).await?;
-                }
-                let r: Result<Option<(GitOutput, gh_rustop_git::backup::Backup)>, GitError> = async {
+                let (pre_head, pre_symref, stashed) = if let Some(b) = &leave_on {
+                    let pre_head = commit::rev_parse_opt(&ctx.runner, &wd, "HEAD").await?;
+                    let pre_symref = commit::head_symref(&ctx.runner, &wd).await?;
+                    let stashed = ops::stash_push(&ctx.runner, &wd, &ops::stash_marker(b)).await?;
+                    (pre_head, pre_symref, stashed)
+                } else {
+                    (None, None, None)
+                };
+                let r: Result<Option<(GitOutput, Option<gh_rustop_git::backup::Backup>)>, GitError> = async {
                     match &target2 {
                         SwitchTarget::Branch(b) => ops::checkout_branch(&ctx.runner, &wd, b).await.map(|_| None),
                         SwitchTarget::Track(local, remote) => ops::checkout_tracking(&ctx.runner, &wd, local, remote).await.map(|_| None),
@@ -96,13 +101,16 @@ impl Engine {
                     }
                 }
                 .await;
-                // Never lose changes: if the checkout failed, put them back.
-                if r.is_err() && stashed.is_some() && !matches!(target2, SwitchTarget::CherryPickOnto { .. }) {
-                    if let Some(oid) = &stashed {
-                        if ops::stash_apply(&ctx.runner, &wd, oid).await.is_ok() {
-                            let _ = ops::stash_drop(&ctx.runner, &wd, oid).await;
-                        }
-                    }
+                // Roll back the stash only if checkout left HEAD on the same
+                // branch and commit it started from (M1 / R-5).
+                if r.is_err()
+                    && !matches!(target2, SwitchTarget::CherryPickOnto { .. })
+                    && let Some(oid) = stashed
+                    && matches!(commit::rev_parse_opt(&ctx.runner, &wd, "HEAD").await, Ok(live) if live == pre_head)
+                    && matches!(commit::head_symref(&ctx.runner, &wd).await, Ok(sym) if sym == pre_symref)
+                    && ops::stash_apply_index(&ctx.runner, &wd, &oid).await.is_ok()
+                {
+                    let _ = ops::stash_drop(&ctx.runner, &wd, &oid).await;
                 }
                 r
             },
@@ -183,7 +191,7 @@ impl Engine {
         );
     }
 
-    pub fn delete_branch(&mut self, name: String, delete_remote: bool) {
+    pub fn delete_branch(&mut self, name: String, delete_remote: bool, force: bool) {
         let Some(r) = self.repo() else { return };
         if r.current_branch() == Some(name.as_str()) {
             self.error_text("Couldn't delete the branch", "Switch to another branch first.", None);
@@ -191,30 +199,49 @@ impl Engine {
         }
         let info = r.branches.iter().find(|b| !b.is_remote && b.name == name).cloned();
         let net = self.network_config();
+        let name2 = name.clone();
         self.run_op(
             "Deleting branch",
             HelperPermissions { credential: delete_remote, askpass: delete_remote, ..Default::default() },
             move |ctx| async move {
-                let refname = format!("refs/heads/{name}");
-                with_backup(&ctx, "Delete branch", vec![refname], || ops::delete_branch(&ctx.runner, ctx.wd(), &name, true)).await?;
-                if delete_remote {
-                    if let Some(b) = &info {
-                        if let (Some(remote), Some(rb)) = (&b.upstream_remote, &b.upstream_branch) {
-                            let cfg: Vec<(&str, &str)> = net.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
-                            ops::delete_remote_branch(&ctx.runner, ctx.wd(), remote, rb, &cfg).await?;
-                        }
-                    }
+                let name = name2;
+                let upstream = if delete_remote { info.as_ref().and_then(|b| b.upstream_remote.clone().zip(b.upstream_branch.clone())) } else { None };
+                // R-31: the remote branch goes too. Fetch its actual tip from
+                // the server (the tracking ref may be stale or mapped
+                // elsewhere), so the backup keeps exactly what gets deleted.
+                let fetched = match &upstream {
+                    Some((remote, rb)) => ops::fetch_ref_isolated(&ctx.runner, ctx.wd(), remote, &format!("refs/heads/{rb}"), "branch-delete", &net).await?,
+                    None => None,
+                };
+                let remote_target = upstream.as_ref().zip(fetched.as_ref()).map(|((remote, rb), f)| (remote.as_str(), rb.as_str(), f.oid.as_str()));
+                let r = delete_branch_backed_up(&ctx, &name, force, remote_target, &net).await;
+                if let Some(f) = &fetched {
+                    let _ = ops::delete_temp_ref(&ctx.runner, ctx.wd(), &f.refname).await;
                 }
-                Ok(())
+                match r {
+                    Ok(_) => Ok(true),
+                    Err(err) if !force && is_not_fully_merged(&err) => Ok(false),
+                    Err(err) => Err(err),
+                }
             },
-            |e, repo_id, r| match r {
-                Ok(()) => {
+            move |e, repo_id, r| match r {
+                Ok(true) => {
                     if e.is_current(repo_id) {
                         e.load_backups();
                     }
                     e.toast("Branch deleted. It can be restored from the backups list.");
                 }
-                Err(err) => e.repo_error(repo_id, "Couldn't delete the branch", &err),
+                Ok(false) => {
+                    if e.is_current(repo_id) {
+                        e.set_prompt(Prompt::ForceDeleteBranch { name, delete_remote }, Some(repo_id));
+                    }
+                }
+                Err(err) => {
+                    if e.is_current(repo_id) {
+                        e.load_backups();
+                    }
+                    e.repo_error(repo_id, "Couldn't delete the branch", &err)
+                }
             },
         );
     }
@@ -232,10 +259,22 @@ impl Engine {
             if squash { "Squash merging" } else { "Merging" },
             HelperPermissions { editor: true, askpass: true, ..Default::default() },
             move |ctx| async move {
-                if squash {
-                    let _ = ctx.store.set_operation(ctx.repo_id, Some(&OperationKind::SquashMerge));
-                }
-                let out = ops::merge(&ctx.runner, ctx.wd(), &branch, squash).await?;
+                let out = match ops::merge(&ctx.runner, ctx.wd(), &branch, squash).await {
+                    Ok(out) => out,
+                    Err(err) => {
+                        // R-91: record the squash merge only once Git has
+                        // paused on conflicts. Recording it up front raced
+                        // status refreshes, and a refused merge must leave
+                        // no operation behind.
+                        if squash {
+                            let unmerged = ctx.runner.cmd(ctx.wd()).args(["ls-files", "-u", "-z"]).run().await.map(|o| !o.stdout.is_empty()).unwrap_or(false);
+                            if err.kind == GitErrorKind::MergeConflict || (unmerged && ctx.paths.git_dir.join("SQUASH_MSG").is_file()) {
+                                let _ = ctx.store.set_operation(ctx.repo_id, Some(&OperationKind::SquashMerge));
+                            }
+                        }
+                        return Err(err);
+                    }
+                };
                 let mut msg = None;
                 if squash {
                     // No conflicts: bring the changes back as normal
@@ -302,12 +341,40 @@ impl Engine {
             "Restoring stash",
             HelperPermissions::default(),
             move |ctx| async move {
-                let untracked = ops::stash_untracked_files(&ctx.runner, ctx.wd(), &oid).await.unwrap_or_default();
+                let staged = if commit::rev_parse_opt(&ctx.runner, ctx.wd(), "HEAD").await?.is_some() {
+                    ctx.runner.cmd(ctx.wd()).args(["diff-index", "--cached", "--quiet", "HEAD", "--"]).ok_codes(&[0, 1]).run().await?.exit_code == 1
+                } else {
+                    !ctx.runner.cmd(ctx.wd()).args(["ls-files", "--cached"]).run().await?.stdout.is_empty()
+                };
+                if staged {
+                    return Err(GitError::new(GitErrorKind::InvalidArgument, "Restoring a stash requires nothing staged. Commit your staged changes first."));
+                }
+                let mut untracked = ops::stash_untracked_files(&ctx.runner, ctx.wd(), &oid).await.unwrap_or_default();
+                untracked.retain(|path| {
+                    url::join_lexical_inside(ctx.wd(), path)
+                        .is_some_and(|p| matches!(std::fs::symlink_metadata(p), Err(err) if err.kind() == std::io::ErrorKind::NotFound))
+                });
                 let _ = ctx.store.set_operation(ctx.repo_id, Some(&OperationKind::StashApply { stash_oid: oid.clone(), pop }));
                 let _ = ctx.store.set_answer(ctx.repo_id, STASH_UNTRACKED_KEY, Some(&serde_json_vec(&untracked)));
-                ops::stash_apply(&ctx.runner, ctx.wd(), &oid).await?;
+                if let Err(mut err) = ops::stash_apply(&ctx.runner, ctx.wd(), &oid).await {
+                    // Narrow recorded untracked paths to those Git actually created on disk (L7).
+                    untracked.retain(|path| url::join_lexical_inside(ctx.wd(), path).is_some_and(|p| std::fs::symlink_metadata(p).is_ok()));
+                    let _ = ctx.store.set_answer(ctx.repo_id, STASH_UNTRACKED_KEY, Some(&serde_json_vec(&untracked)));
+                    let has_unmerged = ctx.runner.cmd(ctx.wd()).args(["ls-files", "-u", "-z"]).run().await.map(|o| !o.stdout.is_empty()).unwrap_or(false);
+                    if has_unmerged {
+                        err.kind = GitErrorKind::MergeConflict;
+                    }
+                    let partial_apply = err.kind == GitErrorKind::MergeConflict
+                        || !untracked.is_empty()
+                        || ctx.runner.cmd(ctx.wd()).args(["status", "--porcelain"]).run().await.map(|o| !o.stdout.is_empty()).unwrap_or(false);
+                    if !partial_apply {
+                        let _ = ctx.store.set_operation::<OperationKind>(ctx.repo_id, None);
+                        clear_stash_untracked(&ctx.store, ctx.repo_id);
+                    }
+                    return Err(err);
+                }
                 let _ = ctx.store.set_operation::<OperationKind>(ctx.repo_id, None);
-                let _ = ctx.store.set_answer(ctx.repo_id, STASH_UNTRACKED_KEY, None);
+                clear_stash_untracked(&ctx.store, ctx.repo_id);
                 // Unstage what apply staged so it's all in the Changes list.
                 let paths = ops::stash_paths(&ctx.runner, ctx.wd(), &oid).await.unwrap_or_default();
                 let _ = ops::unstage_paths(&ctx.runner, ctx.wd(), &paths).await;
@@ -353,7 +420,13 @@ impl Engine {
         match &self.state.prompt {
             Some(Prompt::AddFoundRepo { .. }) => return self.confirm_add_found_repo(),
             Some(Prompt::SchemeOwnedByOther { .. }) => return self.use_scheme_anyway(),
-            Some(Prompt::StashBeforeOperation { .. } | Prompt::RewritePushed { .. } | Prompt::DiscardWithoutBackup { .. } | Prompt::AddUpstream { .. }) => {}
+            Some(
+                Prompt::StashBeforeOperation { .. }
+                | Prompt::RewritePushed { .. }
+                | Prompt::DiscardWithoutBackup { .. }
+                | Prompt::AddUpstream { .. }
+                | Prompt::ForceDeleteBranch { .. },
+            ) => {}
             _ => return,
         }
         let Some((p, prompt_repo)) = self.take_prompt() else { return };
@@ -387,6 +460,7 @@ impl Engine {
             }
             Prompt::DiscardWithoutBackup { paths, .. } => self.discard_files(paths, false),
             Prompt::AddUpstream { repo_id, url } => self.add_upstream_remote(repo_id, url),
+            Prompt::ForceDeleteBranch { name, delete_remote } => self.delete_branch(name, delete_remote, true),
             _ => {}
         }
     }
@@ -396,6 +470,53 @@ impl Engine {
         self.handle(a);
         self.confirmed = false;
     }
+}
+
+/// Deletes `name` (and, with `remote`, `(remote, branch, server_oid)`, the
+/// remote branch leased on that tip) under one backup that keeps the local
+/// tip and the server's tip (R-31). `-d` runs first unless `force`, so an
+/// unmerged branch asks before `-D` (R-90); when the local delete is
+/// refused nothing changed, so the backup is dropped.
+async fn delete_branch_backed_up(
+    ctx: &crate::controller::OpCtx,
+    name: &str,
+    force: bool,
+    remote: Option<(&str, &str, &str)>,
+    net: &[(String, String)],
+) -> Result<(), GitError> {
+    let wd = ctx.wd();
+    let local_ref = format!("refs/heads/{name}");
+    let local_old = commit::rev_parse_opt(&ctx.runner, wd, &local_ref).await?;
+    let mut refs = vec![BackedUpRef { name: local_ref.clone(), old: local_old, new: None }];
+    if let Some((r, rb, server_oid)) = remote {
+        refs.push(BackedUpRef { name: format!("refs/remotes/{r}/{rb}"), old: Some(server_oid.to_string()), new: None });
+    }
+    let mut b = backup::create_with_values(&ctx.runner, wd, "Delete branch", refs).await?;
+    save_backup(ctx, &b);
+    if let Err(e) = ops::delete_branch(&ctx.runner, wd, name, force).await {
+        if commit::rev_parse_opt(&ctx.runner, wd, &local_ref).await?.is_some() {
+            drop_backup(ctx, &b).await;
+            return Err(e);
+        }
+    }
+    let mut result = Ok(());
+    if let Some((r, rb, server_oid)) = remote {
+        let cfg: Vec<(&str, &str)> = net.iter().map(|(k, v)| (k.as_str(), v.as_str())).collect();
+        if let Err(e) = ops::delete_remote_branch(&ctx.runner, wd, r, rb, server_oid, &cfg).await {
+            // Still on the server: the backup's remote entry is unchanged.
+            if let Some(br) = b.refs.get_mut(1) {
+                br.new = Some(server_oid.to_string());
+            }
+            result = Err(e);
+        }
+    }
+    save_backup(ctx, &b);
+    result
+}
+
+fn is_not_fully_merged(err: &GitError) -> bool {
+    let out = format!("{} {}", err.message, err.git_output().unwrap_or_default());
+    out.contains("not fully merged")
 }
 
 fn serde_json_vec(v: &[String]) -> String {

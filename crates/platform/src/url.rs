@@ -3,6 +3,8 @@
 //! The URL format follows GitHub Desktop's `parse-app-url.ts` (MIT):
 //! `x-github-client://openRepo/<https-remote-url>[?branch=<b>][&pr=<n>][&filepath=<p>]`.
 
+use std::fs::{self, Metadata};
+use std::io::{self, ErrorKind};
 use std::path::{Component, Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -220,6 +222,108 @@ pub fn resolve_inside(root: &Path, rel: &str) -> Option<PathBuf> {
         }
     };
     resolved.starts_with(&root_c).then_some(resolved)
+}
+
+/// Validates a repo-relative path for local filesystem operations (discard,
+/// restore, stash abort). Allows `:` on Unix where it is a normal filename
+/// character, while still blocking path traversal, `.git`, and Windows-invalid
+/// forms.
+fn validate_local_relpath(p: &str) -> Option<String> {
+    if p.is_empty() || p.contains('\0') {
+        return None;
+    }
+    if p.starts_with('/') {
+        return None;
+    }
+    #[cfg(windows)]
+    {
+        if p.starts_with('\\') {
+            return None;
+        }
+        let bytes = p.as_bytes();
+        if bytes.len() >= 2 && bytes[1] == b':' {
+            return None;
+        }
+    }
+    let seps: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
+    let mut out = Vec::new();
+    for comp in p.split(seps) {
+        if comp.is_empty() || comp == "." || comp == ".." {
+            return None;
+        }
+        #[cfg(windows)]
+        if comp.contains(':') || comp.ends_with(['.', ' ']) {
+            return None;
+        }
+        if comp.trim_end_matches(['.', ' ']).eq_ignore_ascii_case(".git") {
+            return None;
+        }
+        out.push(comp);
+    }
+    Some(out.join("/"))
+}
+
+/// Joins a validated path without following its leaf or traversing linked parents.
+pub fn join_lexical_inside(root: &Path, rel: &str) -> Option<PathBuf> {
+    let rel = validate_local_relpath(rel)?;
+    let rel = Path::new(&rel);
+    let mut parent = root.to_path_buf();
+    for part in rel.parent()?.components() {
+        parent.push(part);
+        match fs::symlink_metadata(&parent) {
+            Ok(meta) if meta.is_dir() && !is_link_or_reparse_point(&meta) => {}
+            Err(err) if err.kind() == ErrorKind::NotFound => break,
+            _ => return None,
+        }
+    }
+    Some(root.join(rel))
+}
+
+pub fn is_link_or_reparse_point(meta: &Metadata) -> bool {
+    // On Windows `file_type().is_symlink()` checks name-surrogate reparse
+    // points (symlinks and junctions) without flagging OneDrive placeholders
+    // or other non-link reparse points.
+    meta.file_type().is_symlink()
+}
+
+/// Removes a file or link, including a dangling link.
+pub fn remove_file_or_link(path: &Path) -> io::Result<()> {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    if is_link_or_reparse_point(&meta) {
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::MetadataExt;
+            const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
+            if meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0 {
+                return fs::remove_dir(path);
+            }
+        }
+        return fs::remove_file(path);
+    }
+    if meta.is_dir() {
+        return Err(io::Error::new(ErrorKind::IsADirectory, format!("'{}' is a directory", path.display())));
+    }
+    fs::remove_file(path)
+}
+
+/// Copies the stored target of a symbolic link.
+pub fn copy_symlink(src: &Path, dst: &Path) -> io::Result<()> {
+    let target = fs::read_link(src)?;
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, dst)
+    }
+    #[cfg(windows)]
+    {
+        use std::io::Write;
+        use std::os::windows::fs::{FileTypeExt, symlink_dir, symlink_file};
+        let link = if fs::symlink_metadata(src)?.file_type().is_symlink_dir() { symlink_dir(&target, dst) } else { symlink_file(&target, dst) };
+        link.or_else(|_| fs::File::create_new(dst)?.write_all(target.as_os_str().as_encoded_bytes()))
+    }
 }
 
 /// Parses a github.com repo, tree, blob or pull URL (CLI `open` and

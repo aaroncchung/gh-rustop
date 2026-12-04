@@ -396,6 +396,11 @@ impl Engine {
         self.sync_busy();
     }
 
+    /// Whether any write is queued or running on `key`.
+    pub(crate) fn has_queued_write(&self, key: &QueueKey) -> bool {
+        self.queues.get(key).is_some_and(|q| !q.pending.is_empty())
+    }
+
     /// Derives the selected repo's busy indicator from its write queue.
     pub(crate) fn sync_busy(&mut self) {
         let Some(r) = self.state.repo.as_deref_mut() else { return };
@@ -566,7 +571,6 @@ impl Engine {
         matches!(
             fix,
             ErrorFix::RetrySync
-                | ErrorFix::UndoCommit
                 | ErrorFix::Git(
                     SuggestedFix::RemoveIndexLock
                         | SuggestedFix::PullThenPush
@@ -581,7 +585,7 @@ impl Engine {
 
     pub fn clear_repo_feedback(&mut self) {
         self.state.errors.retain(|error| !error.fix.as_ref().is_some_and(Self::fix_uses_selected_repo));
-        self.state.notices.retain(|notice| !notice.actions.iter().any(|(_, action)| *action == Action::UndoLastCommit));
+        self.state.notices.retain(|notice| !notice.actions.iter().any(|(_, action)| matches!(action, Action::UndoLastCommit { .. } | Action::UndoRewrite(_))));
     }
 
     pub fn error_text(&mut self, title: &str, message: &str, fix: Option<ErrorFix>) {
@@ -692,7 +696,7 @@ impl Engine {
             IgnorePath(p) => self.ignore(gh_rustop_git::ops::gitignore_pattern_for_path(&p)),
             IgnoreExtension(ext) => self.ignore(format!("*.{}", ext.trim_start_matches('.'))),
             Commit { summary, description, amend, co_authors } => self.commit(summary, description, amend, co_authors),
-            UndoLastCommit => self.undo_last_commit(),
+            UndoLastCommit { expected, branch } => self.undo_last_commit(expected, branch),
             UndoRewrite(id) => self.undo_backup(id, false),
             RestoreBackup(id) => self.undo_backup(id, true),
             DismissUndo => {
@@ -735,7 +739,7 @@ impl Engine {
             }
             CreateBranch { name, from_current } => self.create_branch(name, from_current),
             RenameBranch { old, new } => self.rename_branch(old, new),
-            DeleteBranch { name, delete_remote } => self.delete_branch(name, delete_remote),
+            DeleteBranch { name, delete_remote, force } => self.delete_branch(name, delete_remote, force),
             MergeBranch { branch, squash } => self.merge_branch(branch, squash),
             RebaseOnto(b) => self.rebase_onto(b),
             Compare(b) => self.compare(b),
@@ -756,12 +760,12 @@ impl Engine {
                 self.pull(Some(rebase))
             }
             Push => self.push(),
-            ForcePush { upstream_oid } => {
+            ForcePush { branch, local_oid, remote, remote_branch, upstream_oid } => {
                 if self.discard_stale_prompt() {
                     return;
                 }
                 self.clear_prompt_if(|p| matches!(p, Prompt::ForcePush { .. }));
-                self.force_push(upstream_oid)
+                self.force_push(ForcePushTarget { branch, local_oid, remote, remote_branch, upstream_oid })
             }
             PublishBranch => self.publish_branch(None),
 

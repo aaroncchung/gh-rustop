@@ -155,10 +155,15 @@ pub struct Busy {
 
 #[derive(Debug, Clone)]
 pub enum UndoBanner {
-    /// After a new commit: "Undo" runs "Undo last commit".
-    Commit { summary: String },
-    /// After a history rewrite: Undo restores from the backup.
-    Rewrite { backup_id: String, label: String },
+    /// After a new commit: "Undo" runs "Undo last commit" for `oid` on
+    /// `branch` (the full ref HEAD pointed at, None when detached), and
+    /// refuses if HEAD has moved since (R-23). `moved` is set once the loaded
+    /// HEAD is no longer `oid` or no longer on `branch`, disabling the
+    /// button (R-87).
+    Commit { summary: String, oid: String, branch: Option<String>, moved: bool },
+    /// After a history rewrite: Undo restores from the backup. `moved_ref`
+    /// names a backed-up ref that has moved since, disabling Undo (R-87).
+    Rewrite { backup_id: String, label: String, moved_ref: Option<String> },
 }
 
 #[derive(Debug, Clone)]
@@ -289,7 +294,6 @@ pub enum ErrorFix {
     SignInAgain,
     OpenUrl(String),
     RetrySync,
-    UndoCommit,
 }
 
 #[derive(Debug, Clone)]
@@ -300,6 +304,17 @@ pub struct Notice {
 }
 
 /// Questions the controller needs the user to answer.
+/// What a confirmed force push pushes, pinned when the confirmation was
+/// built (R-30).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForcePushTarget {
+    pub branch: String,
+    pub local_oid: String,
+    pub remote: String,
+    pub remote_branch: String,
+    pub upstream_oid: String,
+}
+
 #[derive(Debug, Clone)]
 pub enum Prompt {
     /// Uncommitted changes while switching (F4).
@@ -307,7 +322,11 @@ pub enum Prompt {
     /// Diverged pull without `pull.rebase` (F4).
     PullDiverged,
     /// Force push confirmation with the commits that will be overwritten.
-    ForcePush { upstream_oid: String, overwritten: Vec<(String, String)> },
+    /// `branch`, `local_oid` and the upstream (`remote`, `remote_branch`)
+    /// pin exactly what the confirmation was built for (R-30).
+    ForcePush { branch: String, local_oid: String, remote: String, remote_branch: String, upstream_oid: String, overwritten: Vec<(String, String)> },
+    /// `git branch -d` refused an unmerged branch: force delete it? (R-90)
+    ForceDeleteBranch { name: String, delete_remote: bool },
     /// `openRepo` for a repo found on disk but not in the list.
     AddFoundRepo { path: PathBuf, request: OpenRepoRequest },
     /// `openRepo` for a repo not on disk: fill the Clone dialog.

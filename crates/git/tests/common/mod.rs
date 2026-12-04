@@ -13,13 +13,18 @@ pub struct Fixture {
 }
 
 pub fn isolated_runner(home: &Path) -> GitRunner {
+    isolated_runner_with(Path::new("git"), home)
+}
+
+/// Like [`isolated_runner`], but running `git` (a wrapper script in tests).
+pub fn isolated_runner_with(git: &Path, home: &Path) -> GitRunner {
     let cfg = home.join(".gitconfig");
     std::fs::write(
         &cfg,
         "[user]\n\tname = Test User\n\temail = test@example.com\n[init]\n\tdefaultBranch = main\n[commit]\n\tgpgsign = false\n[core]\n\tautocrlf = false\n",
     )
     .unwrap();
-    GitRunner::new("git")
+    GitRunner::new(git)
         .with_env("HOME", home.as_os_str())
         .with_env("XDG_CONFIG_HOME", home.join(".config").as_os_str())
         .with_env("GIT_CONFIG_NOSYSTEM", "1")

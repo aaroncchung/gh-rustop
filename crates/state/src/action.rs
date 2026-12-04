@@ -97,7 +97,12 @@ pub enum Action {
         amend: bool,
         co_authors: Vec<(String, String)>,
     },
-    UndoLastCommit,
+    /// Undo the commit `expected`, only while it's still HEAD and HEAD
+    /// still points at `branch` (the full ref; None when detached) (R-23).
+    UndoLastCommit {
+        expected: String,
+        branch: Option<String>,
+    },
     UndoRewrite(String),
     RestoreBackup(String),
     DismissUndo,
@@ -170,6 +175,8 @@ pub enum Action {
     DeleteBranch {
         name: String,
         delete_remote: bool,
+        /// `-D` instead of `-d` (after the unmerged-branch prompt, R-90).
+        force: bool,
     },
     MergeBranch {
         branch: String,
@@ -187,7 +194,16 @@ pub enum Action {
         remember: bool,
     },
     Push,
+    /// R-30: everything pinned when the confirmation was built.
     ForcePush {
+        /// The local branch the confirmation was for.
+        branch: String,
+        /// The commit to push.
+        local_oid: String,
+        /// The upstream it pushes to.
+        remote: String,
+        remote_branch: String,
+        /// The lease: the remote branch's expected tip.
         upstream_oid: String,
     },
     PublishBranch,

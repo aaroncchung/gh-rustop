@@ -239,9 +239,10 @@ async fn unborn_branch_first_commit_and_undo() {
     f.write("a.txt", "1\n2\n");
     let d = diff_of(&f, "a.txt", true).await;
     let s = select(&d, |l, _| l == "1");
-    commit::create_commit(&f.runner, &f.paths, &req(vec![FileSelection { path: "a.txt".into(), old_path: None, selection: s }], "first")).await.unwrap();
+    let out =
+        commit::create_commit(&f.runner, &f.paths, &req(vec![FileSelection { path: "a.txt".into(), old_path: None, selection: s }], "first")).await.unwrap();
     assert_eq!(f.show("HEAD:a.txt").await, b"1\n");
-    let undo = commit::undo_last_commit(&f.runner, &f.paths).await.unwrap();
+    let undo = commit::undo_last_commit(&f.runner, &f.paths, &out.new_head, Some("refs/heads/main")).await.unwrap();
     assert_eq!(undo.message, "first");
     assert!(undo.new_head.is_none());
     let st = status::status(&f.runner, f.wd()).await.unwrap();
@@ -264,7 +265,7 @@ async fn amend_and_undo_commit() {
     assert!(out.warning.is_none());
     assert_eq!(f.git(&["rev-parse", "HEAD^"]).await.trim(), first);
     assert_eq!(f.git(&["log", "-1", "--format=%s"]).await.trim(), "second amended");
-    let undo = commit::undo_last_commit(&f.runner, &f.paths).await.unwrap();
+    let undo = commit::undo_last_commit(&f.runner, &f.paths, &out.new_head, Some("refs/heads/main")).await.unwrap();
     assert_eq!(undo.new_head.as_deref(), Some(first.as_str()));
     let st = status::status(&f.runner, f.wd()).await.unwrap();
     assert_eq!(st.files.len(), 2);
@@ -324,7 +325,6 @@ async fn pending_sync_retry_rules() {
 // ignored so the normal suite stays green; run with `-- --ignored`.
 
 #[tokio::test]
-#[ignore = "review R-1: undo on a detached root commit deletes .git/HEAD"]
 async fn undo_detached_root_commit_keeps_head() {
     let f = Fixture::new().await;
     f.write("a.txt", "a\n");
@@ -332,14 +332,15 @@ async fn undo_detached_root_commit_keeps_head() {
     f.git(&["checkout", "-q", "--detach", &root]).await;
     // Undo either refuses or leaves a usable repository; it must never
     // delete HEAD itself.
-    let _ = commit::undo_last_commit(&f.runner, &f.paths).await;
+    let err = commit::undo_last_commit(&f.runner, &f.paths, &root, None).await.unwrap_err();
+    assert_eq!(err.kind, GitErrorKind::InvalidArgument);
     assert!(f.paths.git_dir.join("HEAD").exists(), ".git/HEAD was deleted");
+    assert_eq!(f.head().await, root);
     let st = f.runner.cmd(f.wd()).args(["status", "--porcelain"]).run().await;
     assert!(st.is_ok(), "repository unusable after undo: {st:?}");
 }
 
 #[tokio::test]
-#[ignore = "review R-10: undo in a shallow clone deletes the checked-out branch"]
 async fn undo_in_shallow_clone_keeps_branch() {
     let f = Fixture::new().await;
     for i in 1..=3 {
@@ -353,7 +354,9 @@ async fn undo_in_shallow_clone_keeps_branch() {
     let tip = f.runner.cmd(&clone_dir).args(["rev-parse", "HEAD"]).run().await.unwrap().stdout_trimmed();
     // The tip's parent is just not fetched; Undo must not treat it as a
     // root commit.
-    let _ = commit::undo_last_commit(&f.runner, &paths).await;
+    let err = commit::undo_last_commit(&f.runner, &paths, &tip, Some("refs/heads/main")).await.unwrap_err();
+    assert_eq!(err.kind, GitErrorKind::InvalidArgument);
+    assert!(err.message.contains("shallow"), "{}", err.message);
     let main = commit::rev_parse_opt(&f.runner, &clone_dir, "refs/heads/main").await.unwrap();
     assert_eq!(main.as_deref(), Some(tip.as_str()), "branch main was deleted or moved");
     let staged = f.runner.cmd(&clone_dir).args(["ls-files"]).run().await.unwrap().stdout_str();
@@ -404,4 +407,244 @@ async fn delete_backup_refs_that_are_already_gone() {
     backup::delete_refs(&f.runner, f.wd(), &b).await.unwrap();
     assert_eq!(f.git(&["for-each-ref", backup::BACKUP_PREFIX]).await.trim(), "");
     backup::delete_refs(&f.runner, f.wd(), &b).await.expect("deleting missing refs succeeds");
+}
+
+// R-23: Undo targets the commit the banner was shown for; a commit made
+// since (by another tool) must not be undone instead.
+#[tokio::test]
+async fn undo_refuses_when_head_moved_since_banner() {
+    let f = Fixture::new().await;
+    f.write("a.txt", "a\n");
+    f.commit_all("first").await;
+    f.write("a.txt", "a2\n");
+    let ours = commit::create_commit(&f.runner, &f.paths, &req(vec![all("a.txt")], "ours")).await.unwrap();
+    f.write("b.txt", "b\n");
+    let theirs = f.commit_all("theirs").await;
+    let err = commit::undo_last_commit(&f.runner, &f.paths, &ours.new_head, ours.head_ref.as_deref()).await.unwrap_err();
+    assert_eq!(err.kind, GitErrorKind::HeadMoved);
+    assert_eq!(f.head().await, theirs);
+    assert_eq!(f.git(&["status", "--porcelain"]).await.trim(), "");
+}
+
+// R-23: apply_undo is a compare-and-swap, so HEAD moving between plan and
+// apply leaves the branch alone.
+#[tokio::test]
+async fn apply_undo_refuses_when_head_moved_after_plan() {
+    let f = Fixture::new().await;
+    f.write("a.txt", "a\n");
+    f.commit_all("first").await;
+    f.write("a.txt", "a2\n");
+    let ours = f.commit_all("ours").await;
+    let plan = commit::plan_undo(&f.runner, &f.paths, &ours, Some("refs/heads/main")).await.unwrap();
+    assert_eq!(plan.head_ref.as_deref(), Some("refs/heads/main"));
+    assert_eq!(plan.committed, vec!["a.txt".to_string()]);
+    f.write("b.txt", "b\n");
+    let theirs = f.commit_all("theirs").await;
+    let err = commit::apply_undo(&f.runner, &f.paths, &plan).await.unwrap_err();
+    assert_eq!(err.kind, GitErrorKind::HeadMoved);
+    assert_eq!(f.head().await, theirs);
+}
+
+// A root-commit plan whose branch was recreated elsewhere isn't applied.
+#[tokio::test]
+async fn apply_undo_root_commit_is_compare_and_swap() {
+    let f = Fixture::new().await;
+    f.write("a.txt", "a\n");
+    let root = f.commit_all("root").await;
+    let plan = commit::plan_undo(&f.runner, &f.paths, &root, Some("refs/heads/main")).await.unwrap();
+    assert!(plan.parent.is_none());
+    f.write("a.txt", "b\n");
+    let next = f.commit_all("next").await;
+    let err = commit::apply_undo(&f.runner, &f.paths, &plan).await.unwrap_err();
+    assert_eq!(err.kind, GitErrorKind::HeadMoved);
+    assert_eq!(f.head().await, next);
+}
+
+/// A `git` wrapper that, once `marker` exists, makes an "external" commit on
+/// top of HEAD right before running `git commit --amend`, then writes that
+/// commit's OID to `marker.done`. Simulates another tool committing between
+/// gh-rustop's HEAD check and the amend.
+#[cfg(unix)]
+fn racing_git(dir: &std::path::Path, marker: &std::path::Path) -> std::path::PathBuf {
+    racing_git_with_parent(dir, marker, "HEAD")
+}
+
+/// Like [`racing_git`], with the external commit's parent given as a rev
+/// (`HEAD^` makes it an external amend: same parent as HEAD).
+#[cfg(unix)]
+fn racing_git_with_parent(dir: &std::path::Path, marker: &std::path::Path, parent: &str) -> std::path::PathBuf {
+    use std::os::unix::fs::PermissionsExt;
+    let real = String::from_utf8(std::process::Command::new("sh").args(["-c", "command -v git"]).output().unwrap().stdout).unwrap().trim().to_string();
+    let p = dir.join("racing-git");
+    let m = marker.display();
+    std::fs::write(
+        &p,
+        format!(
+            r#"#!/bin/sh
+case " $* " in
+  *" commit "*"--amend"*)
+    if [ -f "{m}" ]; then
+      rm -f "{m}"
+      t=$(env -u GIT_INDEX_FILE "{real}" rev-parse "HEAD^{{tree}}")
+      h=$(env -u GIT_INDEX_FILE "{real}" rev-parse HEAD)
+      p=$(env -u GIT_INDEX_FILE "{real}" rev-parse "{parent}")
+      c=$(env -u GIT_INDEX_FILE "{real}" commit-tree -p "$p" -m external "$t" </dev/null)
+      env -u GIT_INDEX_FILE "{real}" update-ref -m external HEAD "$c" "$h"
+      echo "$c" > "{m}.done"
+    fi
+    ;;
+esac
+exec "{real}" "$@"
+"#
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755)).unwrap();
+    // Another test thread may have forked while the script was open for
+    // writing ("Text file busy"); wait until it can be run.
+    for _ in 0..100 {
+        match std::process::Command::new(&p).arg("--version").output() {
+            Err(e) if e.raw_os_error() == Some(26) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            _ => break,
+        }
+    }
+    p
+}
+
+// R-48: an amend that raced another tool's commit replaced that commit, not
+// the one gh-rustop meant to amend. The warning says which commit it was.
+#[cfg(unix)]
+#[tokio::test]
+async fn amend_parent_mismatch_records_replaced_commit() {
+    let f = Fixture::new().await;
+    f.write("a.txt", "a\n");
+    f.commit_all("first").await;
+    f.write("a.txt", "a2\n");
+    let second = f.commit_all("second").await;
+    let marker = f.home.path().join("race");
+    let git = racing_git(f.home.path(), &marker);
+    let runner = common::isolated_runner_with(&git, f.home.path());
+    std::fs::write(&marker, "").unwrap();
+    f.write("b.txt", "b\n");
+    let mut r = req(vec![all("b.txt")], "second amended");
+    r.amend = true;
+    let out = commit::create_commit(&runner, &f.paths, &r).await.unwrap();
+    let external = std::fs::read_to_string(marker.with_extension("done")).unwrap().trim().to_string();
+    assert_ne!(external, second);
+    match out.warning {
+        Some(commit::CommitWarning::ParentMismatch { replaced, actual, .. }) => {
+            assert_eq!(replaced.as_deref(), Some(external.as_str()), "replaced should be the external commit");
+            assert_eq!(actual, vec![second.clone()]);
+        }
+        w => panic!("expected ParentMismatch, got {w:?}"),
+    }
+}
+
+// R-48: another tool amended HEAD (same parent) right before our amend, so
+// the parents still match; the reflog shows the amend replaced its commit.
+#[cfg(unix)]
+#[tokio::test]
+async fn amend_after_external_same_parent_amend_is_flagged() {
+    let f = Fixture::new().await;
+    f.write("a.txt", "a\n");
+    let first = f.commit_all("first").await;
+    f.write("a.txt", "a2\n");
+    let second = f.commit_all("second").await;
+    let marker = f.home.path().join("race");
+    let git = racing_git_with_parent(f.home.path(), &marker, "HEAD^");
+    let runner = common::isolated_runner_with(&git, f.home.path());
+    std::fs::write(&marker, "").unwrap();
+    f.write("b.txt", "b\n");
+    let mut r = req(vec![all("b.txt")], "second amended");
+    r.amend = true;
+    let out = commit::create_commit(&runner, &f.paths, &r).await.unwrap();
+    let external = std::fs::read_to_string(marker.with_extension("done")).unwrap().trim().to_string();
+    assert_ne!(external, second);
+    match out.warning {
+        Some(commit::CommitWarning::ParentMismatch { replaced, actual, expected }) => {
+            assert_eq!(replaced.as_deref(), Some(external.as_str()));
+            assert_eq!(actual, vec![first.clone()]);
+            assert_eq!(expected.as_deref(), Some(first.as_str()));
+        }
+        w => panic!("expected ParentMismatch, got {w:?}"),
+    }
+}
+
+// An ordinary amend reads the reflog too, and doesn't warn.
+#[tokio::test]
+async fn plain_amend_has_no_warning_and_records_head_ref() {
+    let f = Fixture::new().await;
+    f.write("a.txt", "a\n");
+    f.commit_all("first").await;
+    f.write("b.txt", "b\n");
+    let mut r = req(vec![all("b.txt")], "first amended");
+    r.amend = true;
+    let out = commit::create_commit(&f.runner, &f.paths, &r).await.unwrap();
+    assert!(out.warning.is_none(), "{:?}", out.warning);
+    assert_eq!(out.head_ref.as_deref(), Some("refs/heads/main"));
+}
+
+// R-23/R-87: switching to another branch at the same commit counts as
+// HEAD moving; the other branch is never moved.
+#[tokio::test]
+async fn undo_refuses_after_switching_branch_at_same_oid() {
+    let f = Fixture::new().await;
+    f.write("a.txt", "a\n");
+    f.commit_all("first").await;
+    f.write("a.txt", "a2\n");
+    let ours = commit::create_commit(&f.runner, &f.paths, &req(vec![all("a.txt")], "ours")).await.unwrap();
+    f.git(&["checkout", "-q", "-b", "other"]).await;
+    let err = commit::undo_last_commit(&f.runner, &f.paths, &ours.new_head, ours.head_ref.as_deref()).await.unwrap_err();
+    assert_eq!(err.kind, GitErrorKind::HeadMoved);
+    assert_eq!(f.git(&["rev-parse", "refs/heads/other"]).await.trim(), ours.new_head);
+    assert_eq!(f.git(&["rev-parse", "refs/heads/main"]).await.trim(), ours.new_head);
+    // A plan made on main isn't applied once HEAD is on another branch.
+    f.git(&["checkout", "-q", "main"]).await;
+    let plan = commit::plan_undo(&f.runner, &f.paths, &ours.new_head, Some("refs/heads/main")).await.unwrap();
+    f.git(&["checkout", "-q", "other"]).await;
+    let err = commit::apply_undo(&f.runner, &f.paths, &plan).await.unwrap_err();
+    assert_eq!(err.kind, GitErrorKind::HeadMoved);
+    assert_eq!(f.git(&["rev-parse", "refs/heads/other"]).await.trim(), ours.new_head);
+    assert_eq!(f.git(&["rev-parse", "refs/heads/main"]).await.trim(), ours.new_head);
+}
+
+// Undo on a detached HEAD moves HEAD only, never a branch at that commit.
+#[tokio::test]
+async fn undo_on_detached_head_moves_only_head() {
+    let f = Fixture::new().await;
+    f.write("a.txt", "a\n");
+    let first = f.commit_all("first").await;
+    f.write("a.txt", "a2\n");
+    let second = f.commit_all("second").await;
+    f.git(&["checkout", "-q", "--detach", &second]).await;
+    let undo = commit::undo_last_commit(&f.runner, &f.paths, &second, None).await.unwrap();
+    assert_eq!(undo.new_head.as_deref(), Some(first.as_str()));
+    assert_eq!(f.head().await, first);
+    assert_eq!(f.git(&["rev-parse", "refs/heads/main"]).await.trim(), second);
+    // Detached when planned: refused once HEAD is on a branch at that commit.
+    f.git(&["checkout", "-q", "-f", "main"]).await;
+    let err = commit::undo_last_commit(&f.runner, &f.paths, &second, None).await.unwrap_err();
+    assert_eq!(err.kind, GitErrorKind::HeadMoved);
+    assert_eq!(f.git(&["rev-parse", "refs/heads/main"]).await.trim(), second);
+}
+
+// Track 2A: no Undo while a merge is in progress.
+#[tokio::test]
+async fn undo_refuses_during_merge() {
+    let f = Fixture::new().await;
+    f.write("a.txt", "a\n");
+    f.commit_all("first").await;
+    f.git(&["checkout", "-q", "-b", "side"]).await;
+    f.write("a.txt", "side\n");
+    f.commit_all("side").await;
+    f.git(&["checkout", "-q", "main"]).await;
+    f.write("a.txt", "main\n");
+    let ours = commit::create_commit(&f.runner, &f.paths, &req(vec![all("a.txt")], "ours")).await.unwrap();
+    let r = f.runner.cmd(f.wd()).args(["merge", "side"]).ok_codes(&[0, 1]).run().await.unwrap();
+    assert_eq!(r.exit_code, 1, "expected a conflict");
+    let err = commit::undo_last_commit(&f.runner, &f.paths, &ours.new_head, Some("refs/heads/main")).await.unwrap_err();
+    assert_eq!(err.kind, GitErrorKind::InvalidArgument);
+    assert!(err.message.contains("operation in progress"), "{}", err.message);
+    assert_eq!(f.head().await, ours.new_head);
+    assert!(f.paths.git_dir.join("MERGE_HEAD").exists());
 }
