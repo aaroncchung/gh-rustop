@@ -3,5 +3,45 @@ name = "gh-rustop"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+description = "A fast native Git client with the familiar GitHub workflow"
+default-run = "gh-rustop"
+
+[[bin]]
+name = "gh-rustop"
+path = "src/main.rs"
+
+[features]
+# Prints `GH_RUSTOP_READY <ms>` when the first repo view with data is drawn (§3.2).
+bench = []
 
 [dependencies]
+gh-rustop-ui.workspace = true
+gh-rustop-state.workspace = true
+gh-rustop-git.workspace = true
+gh-rustop-store.workspace = true
+gh-rustop-platform.workspace = true
+futures.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+parking_lot.workspace = true
+chrono.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[package.metadata.deb]
+name = "gh-rustop"
+maintainer = "The gh-rustop contributors"
+copyright = "The gh-rustop contributors"
+license-file = ["../../LICENSE", "0"]
+extended-description = "A fast, native Git client for Ubuntu and Windows with the GitHub workflow: changes with line selection, history editing, branches, pull requests and \"Open in Desktop\" links."
+section = "vcs"
+priority = "optional"
+depends = "git (>= 1:2.43), libvulkan1, mesa-vulkan-drivers, libxkbcommon0, libwayland-client0, libxkbcommon-x11-0, libx11-xcb1, libfontconfig1"
+assets = [
+    ["target/release/gh-rustop", "usr/bin/", "755"],
+    ["../../packaging/linux/gh-rustop.desktop", "usr/share/applications/", "644"],
+    ["../../packaging/linux/io.github.gh_rustop.metainfo.xml", "usr/share/metainfo/", "644"],
+    ["../../packaging/linux/icons/hicolor/scalable/apps/gh-rustop.svg", "usr/share/icons/hicolor/scalable/apps/", "644"],
+    ["../../THIRD_PARTY_LICENSES", "usr/share/doc/gh-rustop/", "644"],
+]

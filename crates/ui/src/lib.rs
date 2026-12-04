@@ -37,8 +37,9 @@ pub struct UiOptions {
     pub keymap_file: PathBuf,
     /// Forwarded launches from the single-instance endpoint.
     pub forwarded: futures::channel::mpsc::UnboundedReceiver<Forwarded>,
-    /// Exit after the first frame and print `GH_RUSTOP_READY` (bench).
-    pub ready_signal: bool,
+    /// Process start: when set, prints `GH_RUSTOP_READY <ms>` once a repo
+    /// view with data is first drawn (bench builds, §3.2).
+    pub ready_signal: Option<std::time::Instant>,
 }
 
 /// Runs the app until the window closes. Call on the main thread.

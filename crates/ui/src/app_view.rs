@@ -68,7 +68,7 @@ pub struct AppView {
     pub publish_private: bool,
     pub create_readme: bool,
     pub settings_section: usize,
-    ready_signal: bool,
+    ready_signal: Option<std::time::Instant>,
     ready_sent: bool,
     _tasks: Vec<Task<()>>,
     _subs: Vec<Subscription>,
@@ -79,7 +79,7 @@ impl AppView {
         ctrl: Controller,
         mut rx: futures::channel::mpsc::UnboundedReceiver<()>,
         mut forwarded: futures::channel::mpsc::UnboundedReceiver<Forwarded>,
-        ready_signal: bool,
+        ready_signal: Option<std::time::Instant>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -265,10 +265,6 @@ impl AppView {
             self.draft_key = None;
         }
         self.sync_prompt_fields(window, cx);
-        if self.ready_signal && !self.ready_sent && self.state.ready {
-            self.ready_sent = true;
-            println!("GH_RUSTOP_READY");
-        }
         cx.notify();
     }
 
@@ -810,6 +806,13 @@ impl Focusable for AppView {
 
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(start) = self.ready_signal.filter(|_| !self.ready_sent) {
+            if self.repo().is_some_and(|r| r.status_loaded) {
+                self.ready_sent = true;
+                println!("GH_RUSTOP_READY {}", start.elapsed().as_millis());
+                tracing::info!(ms = start.elapsed().as_millis() as u64, "ready");
+            }
+        }
         let has_repo = self.repo().is_some();
         let tab = self.state.tab;
         let title = self.repo().map(|r| format!("{} — gh-rustop", r.name)).unwrap_or_else(|| "gh-rustop".into());

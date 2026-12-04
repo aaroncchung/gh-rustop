@@ -1659,8 +1659,8 @@ impl AppView {
     }
 
     fn diagnostics(&self) -> String {
-        format!(
-            "gh-rustop {}\nOS: {} {}\nGit: {} ({})\nRepositories: {}\nSigned in: {}\n\n[settings]\n{}",
+        let text = format!(
+            "gh-rustop {}\nOS: {} {}\nGit: {} ({})\nRepositories: {}\nSigned in: {}\n\n[settings]\n{}\n\n[log]\n{}",
             env!("CARGO_PKG_VERSION"),
             std::env::consts::OS,
             std::env::consts::ARCH,
@@ -1668,8 +1668,10 @@ impl AppView {
             self.state.git.path.as_ref().map(|p| p.display().to_string()).unwrap_or_default(),
             self.state.repos.len(),
             self.state.account.user.is_some(),
-            self.state.settings.to_diagnostics()
-        )
+            self.state.settings.to_diagnostics(),
+            gh_rustop_state::platform::logbuf::tail(500).join("\n")
+        );
+        gh_rustop_state::platform::redact::redact(&text)
     }
 }
 
