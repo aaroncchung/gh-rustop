@@ -20,7 +20,7 @@ Read-only bug review of the whole workspace, split into units by risk. Briefs ar
 | 1 · wave 2 | E2 GitHub, auth, secrets | GPT-6.2 Sol · high | done · 15 findings (4 high); E2-1 confirmed |
 | 1 · wave 2 | F UI | GPT-6.2 Sol · medium | done · 15 findings (5 high); F-5 confirmed |
 | 1 · wave 2 | G Build, CI, packaging | GPT-6.2 Sol · low | done · 12 findings (2 high); G-1 refuted |
-| 3 | Verify, deduplicate, write failing tests | Claude Opus 5.5 · high | running |
+| 3 | Verify, deduplicate, write failing tests | Claude Opus 5.5 · high | done · 141 unique issues (51 confirmed, 10 plausible, 3 refuted); 12 ignored failing tests; see FINDINGS.md |
 
 `cargo-audit`, `cargo-deny` and `cargo-machete` were not installed, so dependency
 advisories and unused dependencies are not covered by Phase 0.
