@@ -15,7 +15,7 @@ Read-only bug review of the whole workspace, split into units by risk. Briefs ar
 | 1 · wave 1 | A Running Git | Gemini 4 Neon · high | done · 15 findings (4 high) |
 | 1 · wave 1 | C1 History rewrites and Undo | Gemini 4 Neon · high | done · 15 findings (1 critical, 7 high) |
 | 2 | X Cross-crate invariants | Claude Opus 5.5 · high | done · 9 findings (2 high); invariants 1–5 violated, 6–7 hold |
-| 1 · wave 2 | D Controller, concurrency, storage | Gemini 4 Neon · high | running |
+| 1 · wave 2 | D Controller, concurrency, storage | Gemini 4 Neon · high | done · 15 findings (7 high) |
 | 1 · wave 2 | C2 Branches, sync, conflicts | GPT-6.2 Sol · high | done · 15 findings (4 critical, 5 high); C2-9 confirmed |
 | 1 · wave 2 | E2 GitHub, auth, secrets | GPT-6.2 Sol · high | done · 15 findings (4 high); E2-1 confirmed |
 | 1 · wave 2 | F UI | GPT-6.2 Sol · medium | done · 15 findings (5 high); F-5 confirmed |
