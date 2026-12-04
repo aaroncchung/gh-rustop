@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=gh-rustop
+GenericName=Git Client
+Comment=A fast native Git client
+Exec=gh-rustop
+Icon=gh-rustop
+Terminal=false
+Categories=Development;RevisionControl;
+Keywords=git;github;version control;commit;branch;
+StartupNotify=true
+StartupWMClass=gh-rustop

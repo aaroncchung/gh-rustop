@@ -2372,6 +2372,15 @@ dependencies = [
 [[package]]
 name = "gh-rustop-bench"
 version = "0.1.0"
+dependencies = [
+ "chrono",
+ "gh-rustop-git",
+ "libc",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "tokio",
+]
 
 [[package]]
 name = "gh-rustop-git"
