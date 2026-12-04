@@ -259,7 +259,7 @@ On commit, gh-rustop builds the commit in a **temporary index** (`GIT_INDEX_FILE
 4. Checks that `git diff --cached` on the temporary index, against the recorded HEAD (or the empty tree on a branch with no commits yet, §5.4), matches the expected selection, and aborts if it doesn't (§14).
 5. Checks that HEAD still has the recorded OID. If another tool moved it, aborts with "The branch changed outside gh-rustop; review your changes and try again".
 6. Runs `git commit -F -` with the temporary index, adding `--amend` or `Co-authored-by:` trailers when needed. Hooks see the temporary index through `GIT_INDEX_FILE`, so hooks that inspect or re-stage files work on what's being committed.
-   - Then it checks that the new commit's parent is the recorded HEAD. If it isn't, another tool committed in the gap after step 5, and the new commit's tree would undo that commit's changes. gh-rustop then shows a warning with **Undo commit** (§9.3) instead of carrying on silently.
+   - Then it checks the new commit's parent: for a normal commit, it must be the recorded HEAD (or no parent on a branch with no commits yet); for `--amend`, it must be the recorded HEAD's parent (or no parent when amending the first commit). If it isn't, another tool committed in the gap after step 5, and the new commit's tree would undo that commit's changes. gh-rustop then shows a warning with **Undo commit** (§9.3) instead of carrying on silently.
 7. **On success:** syncs the real index for the committed paths only (`git reset -q -- <paths>`, literal pathspecs). Staged changes to other paths stay as they were.
    - The committed paths are taken from the new commit, not from the selection: `git diff --name-only --no-renames -z <recorded HEAD> HEAD` (the empty tree on a first commit). A pre-commit hook may have staged extra files into the temporary index (formatters, lockfile updaters), and those need syncing too. `--no-renames` lists both sides of a rename; with rename detection only the new path would be listed, and the old one would stay in the real index.
    - If the sync fails (for example a stale `index.lock`), the commit stands, but the real index still holds the old versions, so `git status` would show the commit as staged-to-revert. gh-rustop saves the pending sync (paths and new HEAD) in the database, shows an error with **Retry**, and retries on every refresh and on restart until it succeeds.
@@ -435,7 +435,7 @@ Each feature has acceptance criteria (AC). A feature is done when its ACs pass o
 | Operation | Continue | Abort |
 |---|---|---|
 | Merge | Stage resolved files, `git commit --no-edit` | `git merge --abort` |
-| Squash merge | Stage resolved files and close the banner. The commit box is filled with the `SQUASH_MSG` text (Git's comment lines removed), and the user commits normally (§5.5) | `git reset --merge` (`merge --abort` fails because there's no `MERGE_HEAD`) |
+| Squash merge | Read `SQUASH_MSG` (Git's comment lines removed) into the commit box, run `git reset -q` to unstage the resolved tree and remove `SQUASH_MSG`, clear the saved operation record, and close the banner. The changes then return cleanly to the Changes list (without triggering §5.5's "staged elsewhere" notice), and the user commits normally (§5.5) | `git reset --merge` (`merge --abort` fails because there's no `MERGE_HEAD`) |
 | Rebase (step k of n) | Stage resolved files, `git rebase --continue` | `git rebase --abort` |
 | Cherry-pick / revert | Stage resolved files, `git cherry-pick --continue` / `git revert --continue` | `git cherry-pick --abort` / `git revert --abort` |
 | Stash apply or pop | Stage resolved files, then unstage the stash's paths (`git reset -q` on those paths) so the changes return to the Changes list. For a pop, drop the stash entry after confirming. Find the entry by the stash OID saved at the start, not by position, because `stash@{0}` may have changed since. | `git reset --merge`, then delete the untracked files the stash restored. The stash's third parent lists them, and they're saved with the operation record at the start. None of them existed before, because Git refuses to overwrite untracked files. The stash entry is still in the list (Git keeps it when a pop conflicts) |
@@ -529,7 +529,7 @@ All of these work only on commits that aren't merge commits, on the current bran
 
 ### F8. Integrations
 
-- **Editor:** detects VS Code (stable and Insiders), VSCodium, Zed, Sublime Text, JetBrains Toolbox IDEs, Notepad++ (Windows), Kate and gedit (Ubuntu). A custom command with `%PATH%` substitution is also allowed. It's split into arguments once when saved and run without a shell, and `%PATH%` becomes the file's absolute path as one argument, so a file name can't add flags or shell commands. Commands that resolve to a `.cmd` or `.bat` file (VS Code's `code` is `code.cmd`) run through `cmd.exe`, where only Rust's argument escaping stops a file name from injecting commands. Tests therefore include file names with `&`, `%` and `^`.
+- **Editor:** detects VS Code (stable and Insiders), VSCodium, Zed, Sublime Text, JetBrains Toolbox IDEs, Notepad++ (Windows), Kate and gedit (Ubuntu). A custom command with `%PATH%` substitution is also allowed. It's split into arguments once when saved and run without a shell, and `%PATH%` becomes the file's absolute path as one argument, so a file name can't add flags or shell commands. On Windows, `.cmd` and `.bat` wrappers run through `cmd.exe`, where `%` expansion can't be safely escaped and Rust's `Command` rejects un-escapable arguments (CVE-2024-24576). Detected editors therefore resolve their native `.exe` directly (for example `Code.exe` rather than `bin\code.cmd`), and tests include file names with `&`, `%` and `^`. If a user configures a custom `.cmd` or `.bat` command and launching fails on an un-escapable path, gh-rustop shows a clear error suggesting the editor's `.exe` instead.
 - **Terminal:**
   - Windows: Windows Terminal, PowerShell 7, PowerShell, Command Prompt, Git Bash
   - Ubuntu: GNOME Terminal, Ptyxis, Konsole, Alacritty, kitty, WezTerm
@@ -574,14 +574,15 @@ These match Desktop's `app/src/lib/parse-app-url.ts` (MIT), which accepts `openR
 x-github-client://openRepo/<https-remote-url>[?branch=<b>][&pr=<n>][&filepath=<p>]
 ```
 
-**Local paths are CLI-only.** `gh-rustop open <absolute-path>` adds and selects a local repo. It can never be reached through the URL scheme: opening a repo can run repo-configured commands (§9.1), so a web page must not be able to choose which local folder gets opened. An `x-github-client://` argument is only ever parsed as a URL, never as a subcommand.
+**Local paths are CLI-only.** `gh-rustop open <path>` adds and selects a local repo. It can never be reached through the URL scheme: opening a repo can run repo-configured commands (§9.1), so a web page must not be able to choose which local folder gets opened. An `x-github-client://` argument is only ever parsed as a URL, never as a subcommand.
 
 | Action | What gh-rustop does |
 |---|---|
 | `openRepo`, repo already in the list (matched by normalised remote URL across all remotes) | Bring the window to the front, select the repo, then run the follow-up below |
 | `openRepo`, not in the list but found on disk | Look in the default clone folder for a matching remote; if found, offer to add it, then run the follow-up |
 | `openRepo`, not on disk | Open the Clone dialog filled in with the URL and default destination. **Never clone without confirmation.** Run the follow-up once the clone finishes |
-| `gh-rustop open <path>` (CLI only) | If the path is a Git repo, add it if needed and select it; otherwise show an error |
+| `gh-rustop open <path>` (CLI only) | Resolve against the caller's working directory; if the path is a Git repo, add it if needed and select it; otherwise show an error |
+| `gh-rustop open <github-url>` (CLI only) | Parse a `github.com` repo, tree, blob or pull URL through the same `openRepo` flow above (as in `Ctrl+Shift+O`, §7.3) |
 
 **Follow-up for `openRepo`.** The `branch`, `pr` and `filepath` values are kept with the pending request through the add or clone step. They're dropped only if the user cancels.
 
@@ -598,7 +599,7 @@ x-github-client://openRepo/<https-remote-url>[?branch=<b>][&pr=<n>][&filepath=<p
 - `branch` must pass `git check-ref-format refs/heads/<b>` and must not start with `-`. (Not `--branch`, which expands `@{-1}` to a previous branch.)
 - `pr` must be a positive integer. If `pr` is present, `branch` must be absent or exactly `pr/<same number>`.
 - `filepath` must be relative, normalised, contain no `..` or `.git` parts and stay inside the repo after resolving. Rooted (`\x`), drive-relative (`C:x`) and UNC forms are rejected, because Rust treats some of them as relative on Windows.
-- `gh-rustop open` paths must be absolute and must exist.
+- `gh-rustop open` accepts either a `github.com` URL (validated by the rules above) or a local path (resolved against the caller's `cwd`, canonicalised, and required to exist).
 - Invalid URLs are logged and shown as a dismissible error ("This link couldn't be opened"). They never trigger any Git operation.
 
 ### 7.3 Registering the URL scheme
@@ -684,14 +685,14 @@ x-github-client://openRepo/<https-remote-url>[?branch=<b>][&pr=<n>][&filepath=<p
 | `gh-rustop credential <get/store/erase>` | `-c credential.https://github.com.helper=` (clears the list) then `-c credential.https://github.com.helper="!'<exe>' credential"` on network calls, **only while signed in**. Signed out, nothing is added, so the user's own helpers still handle github.com | Supplies the signed-in account's token for github.com. Any other host falls through to the user's own helpers (for example Git Credential Manager) |
 | askpass mode: `<exe> <prompt>` with `GH_RUSTOP_ASKPASS=1` | `GIT_ASKPASS`, `SSH_ASKPASS` = the absolute path of the executable | Sends the prompt to the running UI over IPC and returns what the user typed. Used for SSH key passphrases, unknown SSH host keys and non-GitHub HTTPS logins |
 | `gh-rustop sequence-editor <plan> <todo>` | `GIT_SEQUENCE_EDITOR="'<exe>' sequence-editor '<plan>'"`; Git appends its todo file's path | Overwrites Git's todo file with gh-rustop's plan (F6) |
-| `gh-rustop editor <file>` | `GIT_EDITOR="'<exe>' editor"` | Gets a commit message from the UI over IPC (F5, F6) and writes it over Git's file. The message is always one gh-rustop composed (the user's text, or the replayed commit's own message read with gix), never Git's template. Commands that use the editor run with `-c commit.cleanup=whitespace`, so lines starting with `#` (such as `#123 fix`) are kept |
+| `gh-rustop editor <file>` | `GIT_EDITOR="'<exe>' editor"` | Gets a commit message from the UI over IPC (F5, F6) and writes it over Git's file. When gh-rustop already knows the message (an F6 reword/squash the user edited, or a replayed commit's own message read with gix), it supplies that text directly so `#` lines are preserved; otherwise (for example, an externally started interactive rebase `squash`), it pre-fills the in-app editor from `<file>` with Git's comment lines stripped (using `core.commentChar`/`core.commentString`). Commands that use the editor run with `-c commit.cleanup=whitespace`, so lines starting with `#` (such as `#123 fix`) in the submitted message are kept |
 
 - **Why askpass has no subcommand:** Git and OpenSSH run `GIT_ASKPASS` and `SSH_ASKPASS` directly as one program path, with the prompt as the only argument. A value like `gh-rustop askpass` would be read as a file name containing a space. `GIT_EDITOR`, `GIT_SEQUENCE_EDITOR` and credential helpers starting with `!` go through a shell, so they can carry a subcommand.
 - **Quoting:** that shell is POSIX `sh`, including Git for Windows' bundled one. Quote `<exe>` and `<plan>` for it: wrap each in `'…'` and write any `'` inside as `'\''`. Windows paths can contain spaces and apostrophes (`C:\Users\O'Brien\…`). On Windows, also write them with forward slashes.
 - **Startup order in `main`:**
   1. A helper subcommand in `argv[1]` (`credential`, `sequence-editor`, `editor`) always wins.
   2. Askpass mode applies only when `GH_RUSTOP_ASKPASS=1` is set and there is exactly one argument that isn't a subcommand, because hooks and editors that Git starts inherit that variable.
-  3. Anything else is a normal start: `open <path>`, an `x-github-client://` URL, or no arguments. It is forwarded to a running instance (§7.4) or starts the UI.
+  3. Anything else is a normal start: `open <path-or-url>`, an `x-github-client://` URL, or no arguments. It is forwarded to a running instance (§7.4) or starts the UI.
   - No helper mode ever starts the UI or uses the single-instance socket. Helpers use their own endpoint, described next.
 - **Helper endpoint and token:** helpers talk to the main instance over a separate helper endpoint, using a random token passed in an environment variable.
   - Each Git operation gets its own token, valid until that Git process exits.
@@ -719,7 +720,7 @@ x-github-client://openRepo/<https-remote-url>[?branch=<b>][&pr=<n>][&filepath=<p
 - **Before discarding changes:** save the files' current contents to `<data>/discarded/<repo-id>/<id>/`. Keep them for 14 days and expose them in Settings › Advanced › "Recover discarded changes".
   - If one discard would back up more than 100 MB, gh-rustop says so and asks before discarding without a backup.
 - **Before history rewrites:** record **every ref the operation will change**, not only HEAD. This covers F6 actions, every rebase (F5), resets, cherry-picks onto another branch, branch deletes, stash drops, and Undo itself.
-  - Examples: the current branch and the target branch of a drag cherry-pick.
+  - Examples: the current branch, the target branch of a drag cherry-pick, a deleted branch, or a dropped stash.
   - For a dropped stash, the backup points at the stash commit, and Restore puts it back with `git stash store`.
   - For each ref, create `refs/gh-rustop/backup/<id>/<refname>` pointing at its old OID. Save a backup record in the database with each ref's old OID and, once the operation finishes, its new OID. Either can be empty: a ref that didn't exist before, or one the operation deleted.
   - `<id>` is a UTC time with no colons plus a random suffix, for example `20261203T163006Z-3f9a`. Colons aren't allowed in ref names, and the suffix keeps two backups in the same second apart.
@@ -727,7 +728,7 @@ x-github-client://openRepo/<https-remote-url>[?branch=<b>][&pr=<n>][&filepath=<p
 - **Undo** is offered only while every ref in the record still has its recorded new OID. If any has moved (a new commit, a pull, another tool), Undo is disabled and its tooltip says which ref changed. Undo makes its own backup first, so it can itself be reversed from the backups list. It puts each ref back to its old OID in the way that fits the action:
   - **Amend:** `git reset --soft <old>`, then the real index is synced for the amended paths as in §5.5 step 7. The changes that were amended in come back as uncommitted changes. (`--keep` would put the working tree back to the old commit and lose them.)
   - **Reset to here:** `git reset --mixed <old>`.
-  - **Other rewrites of the checked-out branch** (reword, reorder, squash, rebase, cherry-pick, revert): `git reset --keep <old>`, which refuses rather than overwrite uncommitted changes.
+  - **Other rewrites of the checked-out branch** (reword, reorder, squash, rebase, cherry-pick, revert): `git reset --keep <old>`, which refuses rather than overwrite uncommitted changes. For a drag cherry-pick onto another branch (F6), Undo resets the target branch and stays on it (the original branch's ref was never moved).
   - **Branches not checked out in any worktree:** one `git update-ref --stdin` transaction that checks each ref's expected new OID, so either every ref moves back or none does.
 - Backups are listed in the History tab menu with "Restore", which works like Undo but asks for confirmation first, and makes a new backup when a ref has moved since.
   - They're pruned after 30 days or once there are more than 50 per repo.
