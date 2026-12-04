@@ -91,4 +91,11 @@ mod tests {
         assert_eq!(redact("https://github.com/o/r"), "https://github.com/o/r");
         assert_eq!(redact("ghp_short"), "ghp_short");
     }
+
+    #[test]
+    #[ignore = "review R-19: credentials containing a quote are not redacted"]
+    fn redacts_userinfo_with_quote() {
+        let out = redact("Cloning into 'r'... https://u:pa'ss@host.example/r.git");
+        assert!(!out.contains("pa'ss") && !out.contains("u:pa"), "password leaked: {out}");
+    }
 }

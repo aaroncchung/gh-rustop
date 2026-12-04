@@ -345,6 +345,21 @@ pub fn compare_url(owner: &str, repo: &str, base: &str, head_owner: Option<&str>
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    #[test]
+    #[ignore = "review R-18: a missing file under a symlinked directory resolves outside the repo"]
+    fn resolve_inside_rejects_missing_file_under_symlink() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path(), root.path().join("link")).unwrap();
+        // Existing file through the link: correctly rejected.
+        std::fs::write(outside.path().join("there.txt"), "x").unwrap();
+        assert_eq!(resolve_inside(root.path(), "link/there.txt"), None);
+        // Missing file through the same link: must be rejected too.
+        let r = resolve_inside(root.path(), "link/new.desktop");
+        assert_eq!(r, None, "resolved outside the repo: {r:?}");
+    }
+
     #[test]
     fn parses_real_style_links() {
         // Shapes of links GitHub.com produces (§7.1 fixtures).

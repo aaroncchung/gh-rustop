@@ -238,6 +238,17 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "review R-17: a remote: line can make the app offer to trust '*'"]
+    fn dubious_ownership_ignores_remote_lines() {
+        let s = "remote: fatal: detected dubious ownership in repository at '*'\nfatal: Could not read from remote repository.";
+        let (k, p) = classify(s, "");
+        assert!(
+            k != GitErrorKind::DubiousOwnership && p.as_deref() != Some("*"),
+            "server-sent text classified as local dubious ownership: {k:?} {p:?}"
+        );
+    }
+
+    #[test]
     fn unknown_error_falls_back_to_git_said() {
         let e = GitError::from_output(GitOutput { exit_code: 128, stderr: "fatal: boom".into(), ..Default::default() });
         assert_eq!(e.message, "Git said: fatal: boom");
