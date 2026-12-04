@@ -134,12 +134,9 @@ impl Engine {
             }
         }
         let local_default = &self.state.settings.git.default_branch;
-        for cand in [format!("{remote}/{local_default}"), format!("{remote}/main"), format!("{remote}/master"), local_default.clone(), "main".into(), "master".into()] {
-            if r.branches.iter().any(|b| b.name == cand) {
-                return Some(cand);
-            }
-        }
-        None
+        [format!("{remote}/{local_default}"), format!("{remote}/main"), format!("{remote}/master"), local_default.clone(), "main".into(), "master".into()]
+            .into_iter()
+            .find(|cand| r.branches.iter().any(|b| &b.name == cand))
     }
 
     pub fn create_branch(&mut self, name: String, from_current: bool) {
@@ -397,13 +394,9 @@ pub(crate) fn clear_stash_untracked(store: &gh_rustop_store::Store, repo_id: i64
 /// Drops a stash by OID after backing it up so Restore can `stash store`
 /// it again (§9.3).
 pub(crate) async fn drop_stash_backed_up(ctx: &crate::controller::OpCtx, oid: &str) -> Result<(), GitError> {
-    let b = backup::create_with_values(
-        &ctx.runner,
-        ctx.wd(),
-        "Drop stash",
-        vec![BackedUpRef { name: "refs/stash".into(), old: Some(oid.to_string()), new: None }],
-    )
-    .await?;
+    let b =
+        backup::create_with_values(&ctx.runner, ctx.wd(), "Drop stash", vec![BackedUpRef { name: "refs/stash".into(), old: Some(oid.to_string()), new: None }])
+            .await?;
     save_backup(ctx, &b);
     ops::stash_drop(&ctx.runner, ctx.wd(), oid).await
 }

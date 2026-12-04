@@ -10,16 +10,13 @@ use gh_rustop_git::{GitErrorKind, patch};
 
 async fn diff_of(f: &Fixture, path: &str, untracked: bool) -> diff::FileDiff {
     let head = commit::rev_parse_opt(&f.runner, f.wd(), "HEAD").await.unwrap();
-    diff::working_tree_diff(&f.runner, f.wd(), head.as_deref(), path, None, untracked, DiffOptions::default())
-        .await
-        .unwrap()
+    diff::working_tree_diff(&f.runner, f.wd(), head.as_deref(), path, None, untracked, DiffOptions::default()).await.unwrap()
 }
 
 /// Selects changed lines whose text satisfies `pred`.
 fn select(d: &diff::FileDiff, pred: impl Fn(&str, LineKind) -> bool) -> Selection {
     let text = d.text().expect("text diff").clone();
-    let selected: Vec<bool> =
-        (0..text.lines.len()).map(|i| text.is_change(i) && pred(&text.line_str(i), text.lines[i].kind)).collect();
+    let selected: Vec<bool> = (0..text.lines.len()).map(|i| text.is_change(i) && pred(&text.line_str(i), text.lines[i].kind)).collect();
     Selection::Lines { diff: d.clone(), text, selected: Arc::new(selected) }
 }
 
@@ -45,13 +42,9 @@ async fn partial_commit_multiple_hunks() {
     assert_eq!(d.text().unwrap().hunks.len(), 2);
     // Only the first hunk's change.
     let sel = select(&d, |l, _| l == "line 3" || l == "line 3 changed");
-    let out = commit::create_commit(
-        &f.runner,
-        &f.paths,
-        &req(vec![FileSelection { path: "a.txt".into(), old_path: None, selection: sel }], "partial"),
-    )
-    .await
-    .unwrap();
+    let out = commit::create_commit(&f.runner, &f.paths, &req(vec![FileSelection { path: "a.txt".into(), old_path: None, selection: sel }], "partial"))
+        .await
+        .unwrap();
     assert!(out.warning.is_none());
     assert!(out.pending_sync.is_none());
     let committed = String::from_utf8(f.show("HEAD:a.txt").await).unwrap();
@@ -62,9 +55,7 @@ async fn partial_commit_multiple_hunks() {
     assert_eq!(st.files.len(), 1);
     assert!(!st.files[0].staged, "real index must be synced");
     // No temporary index left behind.
-    assert!(
-        std::fs::read_dir(&f.paths.git_dir).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().starts_with("gh-rustop-index-"))
-    );
+    assert!(std::fs::read_dir(&f.paths.git_dir).unwrap().all(|e| !e.unwrap().file_name().to_string_lossy().starts_with("gh-rustop-index-")));
 }
 
 #[tokio::test]
@@ -105,9 +96,7 @@ async fn partial_commit_only_added_line_after_missing_newline() {
     f.write("n.txt", "a\nb\nc");
     let d = diff_of(&f, "n.txt", false).await;
     let s = select(&d, |l, k| l == "c" && k == LineKind::Add);
-    commit::create_commit(&f.runner, &f.paths, &req(vec![FileSelection { path: "n.txt".into(), old_path: None, selection: s }], "c"))
-        .await
-        .unwrap();
+    commit::create_commit(&f.runner, &f.paths, &req(vec![FileSelection { path: "n.txt".into(), old_path: None, selection: s }], "c")).await.unwrap();
     assert_eq!(f.show("HEAD:n.txt").await, b"a\nb\nc");
 }
 
@@ -119,9 +108,7 @@ async fn mixed_line_endings_partial() {
     f.write("m.txt", "one\r\nTWO\nthree\r\nfour\n");
     let d = diff_of(&f, "m.txt", false).await;
     let s = select(&d, |l, _| l.starts_with("four"));
-    commit::create_commit(&f.runner, &f.paths, &req(vec![FileSelection { path: "m.txt".into(), old_path: None, selection: s }], "m"))
-        .await
-        .unwrap();
+    commit::create_commit(&f.runner, &f.paths, &req(vec![FileSelection { path: "m.txt".into(), old_path: None, selection: s }], "m")).await.unwrap();
     assert_eq!(f.show("HEAD:m.txt").await, b"one\r\ntwo\nthree\r\nfour\n");
 }
 
@@ -135,13 +122,9 @@ async fn untracked_file_partial_and_full() {
     let d = diff_of(&f, "new.txt", true).await;
     assert_eq!(d.text().unwrap().added(), 3);
     let s = select(&d, |l, _| l != "2");
-    commit::create_commit(
-        &f.runner,
-        &f.paths,
-        &req(vec![FileSelection { path: "new.txt".into(), old_path: None, selection: s }, all("whole.txt")], "new"),
-    )
-    .await
-    .unwrap();
+    commit::create_commit(&f.runner, &f.paths, &req(vec![FileSelection { path: "new.txt".into(), old_path: None, selection: s }, all("whole.txt")], "new"))
+        .await
+        .unwrap();
     assert_eq!(f.show("HEAD:new.txt").await, b"1\n3\n");
     assert_eq!(f.show("HEAD:whole.txt").await, b"w\n");
 }
@@ -160,13 +143,7 @@ async fn rename_full_and_deleted_file() {
     commit::create_commit(
         &f.runner,
         &f.paths,
-        &req(
-            vec![
-                FileSelection { path: "new.txt".into(), old_path: Some("old.txt".into()), selection: Selection::All },
-                all("gone.txt"),
-            ],
-            "mv",
-        ),
+        &req(vec![FileSelection { path: "new.txt".into(), old_path: Some("old.txt".into()), selection: Selection::All }, all("gone.txt")], "mv"),
     )
     .await
     .unwrap();
@@ -262,9 +239,7 @@ async fn unborn_branch_first_commit_and_undo() {
     f.write("a.txt", "1\n2\n");
     let d = diff_of(&f, "a.txt", true).await;
     let s = select(&d, |l, _| l == "1");
-    commit::create_commit(&f.runner, &f.paths, &req(vec![FileSelection { path: "a.txt".into(), old_path: None, selection: s }], "first"))
-        .await
-        .unwrap();
+    commit::create_commit(&f.runner, &f.paths, &req(vec![FileSelection { path: "a.txt".into(), old_path: None, selection: s }], "first")).await.unwrap();
     assert_eq!(f.show("HEAD:a.txt").await, b"1\n");
     let undo = commit::undo_last_commit(&f.runner, &f.paths).await.unwrap();
     assert_eq!(undo.message, "first");

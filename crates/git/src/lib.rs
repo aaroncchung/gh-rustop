@@ -18,6 +18,6 @@ pub mod runner;
 pub mod status;
 
 pub use errors::{GitError, GitErrorKind};
+pub use gix::ObjectId;
 pub use repo::RepoPaths;
 pub use runner::{GitOutput, GitRunner};
-pub use gix::ObjectId;

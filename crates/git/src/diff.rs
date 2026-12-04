@@ -117,9 +117,15 @@ pub enum DiffContent {
     Binary,
     /// The text diff is empty: only modes changed, or nothing at all.
     Empty,
-    Submodule { old: Option<String>, new: Option<String> },
+    Submodule {
+        old: Option<String>,
+        new: Option<String>,
+    },
     /// Over the large-diff limits and not forced (§5.7).
-    TooLarge { bytes: usize, lines: usize },
+    TooLarge {
+        bytes: usize,
+        lines: usize,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -187,13 +193,7 @@ fn base_diff_args(opts: &DiffOptions) -> Vec<String> {
 
 /// The OID of the empty tree in this repository's hash format (§5.4).
 pub async fn empty_tree(runner: &GitRunner, workdir: &Path) -> Result<String, GitError> {
-    Ok(runner
-        .cmd(workdir)
-        .args(["hash-object", "-t", "tree", "--stdin"])
-        .stdin(Vec::new())
-        .run()
-        .await?
-        .stdout_trimmed())
+    Ok(runner.cmd(workdir).args(["hash-object", "-t", "tree", "--stdin"]).stdin(Vec::new()).run().await?.stdout_trimmed())
 }
 
 /// HEAD vs the working tree for one changed file (the Changes tab).
@@ -209,13 +209,7 @@ pub async fn working_tree_diff(
 ) -> Result<FileDiff, GitError> {
     if untracked {
         let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
-        let out = runner
-            .cmd(workdir)
-            .args(base_diff_args(&opts))
-            .args(["--no-index", "--", null, path])
-            .ok_codes(&[0, 1])
-            .run()
-            .await?;
+        let out = runner.cmd(workdir).args(base_diff_args(&opts)).args(["--no-index", "--", null, path]).ok_codes(&[0, 1]).run().await?;
         if !out.stderr.trim().is_empty() && out.stdout.is_empty() {
             return Err(GitError::from_output(out));
         }
@@ -237,28 +231,16 @@ pub async fn working_tree_diff(
     cmd = cmd.arg(literal_pathspec(path));
     let out = cmd.run().await?;
     let files = parse_diff_output(&out.stdout, &opts);
-    Ok(files
-        .into_iter()
-        .find(|f| f.new_path == path || f.old_path == path)
-        .unwrap_or_else(|| empty_file(path, RawStatus::Modified)))
+    Ok(files.into_iter().find(|f| f.new_path == path || f.old_path == path).unwrap_or_else(|| empty_file(path, RawStatus::Modified)))
 }
 
 /// The list of files changed by a commit (history commit detail).
-pub async fn commit_files(
-    runner: &GitRunner,
-    workdir: &Path,
-    commit: &str,
-    parent: Option<&str>,
-) -> Result<Vec<RawEntry>, GitError> {
+pub async fn commit_files(runner: &GitRunner, workdir: &Path, commit: &str, parent: Option<&str>) -> Result<Vec<RawEntry>, GitError> {
     let base = match parent {
         Some(p) => p.to_string(),
         None => empty_tree(runner, workdir).await?,
     };
-    let out = runner
-        .cmd(workdir)
-        .args(["diff", "--no-ext-diff", "--raw", "-z", "-M", "--full-index", "--no-relative", &base, commit])
-        .run()
-        .await?;
+    let out = runner.cmd(workdir).args(["diff", "--no-ext-diff", "--raw", "-z", "-M", "--full-index", "--no-relative", &base, commit]).run().await?;
     Ok(parse_raw(&out.stdout).0)
 }
 
@@ -282,33 +264,17 @@ pub async fn commit_file_diff(
     }
     cmd = cmd.arg(literal_pathspec(path));
     let out = cmd.run().await?;
-    Ok(parse_diff_output(&out.stdout, &opts)
-        .into_iter()
-        .find(|f| f.new_path == path)
-        .unwrap_or_else(|| empty_file(path, RawStatus::Modified)))
+    Ok(parse_diff_output(&out.stdout, &opts).into_iter().find(|f| f.new_path == path).unwrap_or_else(|| empty_file(path, RawStatus::Modified)))
 }
 
 /// Diff between two arbitrary trees/commits for a stash entry, etc.
-pub async fn tree_diff(
-    runner: &GitRunner,
-    workdir: &Path,
-    from: &str,
-    to: &str,
-    opts: DiffOptions,
-) -> Result<Vec<FileDiff>, GitError> {
+pub async fn tree_diff(runner: &GitRunner, workdir: &Path, from: &str, to: &str, opts: DiffOptions) -> Result<Vec<FileDiff>, GitError> {
     let out = runner.cmd(workdir).args(base_diff_args(&opts)).arg(from).arg(to).run().await?;
     Ok(parse_diff_output(&out.stdout, &opts))
 }
 
 fn empty_file(path: &str, status: RawStatus) -> FileDiff {
-    FileDiff {
-        old_path: path.to_string(),
-        new_path: path.to_string(),
-        status,
-        old_mode: 0,
-        new_mode: 0,
-        content: DiffContent::Empty,
-    }
+    FileDiff { old_path: path.to_string(), new_path: path.to_string(), status, old_mode: 0, new_mode: 0, content: DiffContent::Empty }
 }
 
 fn parse_status_letter(s: &str) -> (RawStatus, Option<u32>) {
@@ -346,11 +312,7 @@ pub fn parse_raw(bytes: &[u8]) -> (Vec<RawEntry>, usize) {
         }
         let (status, score) = parse_status_letter(parts[4]);
         let p1 = next_field(&mut pos).unwrap_or_default();
-        let p2 = if matches!(status, RawStatus::Renamed | RawStatus::Copied) {
-            next_field(&mut pos).unwrap_or_default()
-        } else {
-            p1.clone()
-        };
+        let p2 = if matches!(status, RawStatus::Renamed | RawStatus::Copied) { next_field(&mut pos).unwrap_or_default() } else { p1.clone() };
         entries.push(RawEntry {
             old_mode: u32::from_str_radix(parts[0], 8).unwrap_or(0),
             new_mode: u32::from_str_radix(parts[1], 8).unwrap_or(0),
@@ -419,14 +381,7 @@ fn file_diff_from_section(entry: RawEntry, section: &[u8], opts: &DiffOptions) -
             if text.hunks.is_empty() { DiffContent::Empty } else { DiffContent::Text(Arc::new(text)) }
         }
     };
-    FileDiff {
-        old_path: entry.old_path,
-        new_path: entry.new_path,
-        status: entry.status,
-        old_mode: entry.old_mode,
-        new_mode: entry.new_mode,
-        content,
-    }
+    FileDiff { old_path: entry.old_path, new_path: entry.new_path, status: entry.status, old_mode: entry.old_mode, new_mode: entry.new_mode, content }
 }
 
 fn contains_line_prefix(section: &[u8], prefix: &[u8]) -> bool {
@@ -471,22 +426,8 @@ pub fn parse_hunks(section: &[u8]) -> DiffText {
                 let start = text.buf.len() as u32;
                 text.buf.extend_from_slice(line);
                 let header = text.lines.len();
-                text.lines.push(DiffLine {
-                    start,
-                    len: line.len() as u32,
-                    kind: LineKind::HunkHeader,
-                    old_no: None,
-                    new_no: None,
-                    no_newline: false,
-                });
-                text.hunks.push(Hunk {
-                    old_start: a,
-                    old_count: b,
-                    new_start: c,
-                    new_count: d,
-                    header,
-                    body: header + 1..header + 1,
-                });
+                text.lines.push(DiffLine { start, len: line.len() as u32, kind: LineKind::HunkHeader, old_no: None, new_no: None, no_newline: false });
+                text.hunks.push(Hunk { old_start: a, old_count: b, new_start: c, new_count: d, header, body: header + 1..header + 1 });
                 old_no = a;
                 new_no = c;
                 in_hunk = true;
@@ -649,9 +590,7 @@ mod tests {
         bytes.extend_from_slice(
             b"diff --git a/f.txt b/f.txt\nindex aaaa..bbbb 100644\n--- a/f.txt\n+++ b/f.txt\n@@ -1,2 +1,2 @@\n a\n-b\n+B\n\\ No newline at end of file\n",
         );
-        bytes.extend_from_slice(
-            b"diff --git a/old.txt b/new.txt\nsimilarity index 90%\nrename from old.txt\nrename to new.txt\n",
-        );
+        bytes.extend_from_slice(b"diff --git a/old.txt b/new.txt\nsimilarity index 90%\nrename from old.txt\nrename to new.txt\n");
         let files = parse_diff_output(&bytes, &DiffOptions::default());
         assert_eq!(files.len(), 2);
         let t = files[0].text().unwrap();

@@ -18,7 +18,8 @@ gh-rustop-platform = { path = "crates/platform" }
 
 # UI toolkit: pinned exactly (§5.2). Upgrade on purpose, once per milestone.
 gpui = "=0.2.2"
-gpui-component = "=0.5.1"
+gpui-component = { version = "=0.5.1", features = ["tree-sitter-languages"] }
+gpui-component-assets = "=0.5.1"
 
 anyhow = "1"
 thiserror = "2"
@@ -27,12 +28,10 @@ serde_json = "1"
 toml = "1"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
-tracing-appender = "0.2"
 tokio = { version = "1", features = ["rt-multi-thread", "process", "io-util", "sync", "time", "macros", "fs", "net"] }
 gix = { version = "0.91", default-features = false, features = ["sha1", "sha256", "revision", "index", "parallel", "pack-cache-lru-static"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 directories = "6"
-url = "2"
 rand = "0.10"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 imara-diff = "0.2"
@@ -41,12 +40,21 @@ reqwest = { version = "0.13", default-features = false, features = ["json", "rus
 keyring = "4"
 interprocess = "2"
 parking_lot = "0.12"
-smallvec = "1"
 imagesize = "0.15"
+futures = "0.3"
 nucleo-matcher = "0.3"
 tempfile = "3"
 proptest = "1"
 libc = "0.2"
+
+[workspace.lints.clippy]
+# GitError carries Git's output for the error banner; boxing it everywhere
+# would add noise for no measurable gain.
+result_large_err = "allow"
+# Nested `if let` reads better than long let-chains in the UI code.
+collapsible_if = "allow"
+too_many_arguments = "allow"
+type_complexity = "allow"
 
 [profile.release]
 lto = "fat"

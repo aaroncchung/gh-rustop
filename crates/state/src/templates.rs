@@ -8,7 +8,9 @@ pub fn gitignore(name: &str) -> Option<&'static str> {
     Some(match name {
         "Rust" => "/target\n**/*.rs.bk\n*.pdb\n",
         "Node" => "node_modules/\nnpm-debug.log*\nyarn-debug.log*\nyarn-error.log*\n.pnpm-debug.log*\ndist/\ncoverage/\n.env\n.env.*\n!.env.example\n",
-        "Python" => "__pycache__/\n*.py[cod]\n*.so\n.Python\nbuild/\ndist/\n*.egg-info/\n.eggs/\n.venv/\nvenv/\n.env\n.pytest_cache/\n.mypy_cache/\n.coverage\nhtmlcov/\n",
+        "Python" => {
+            "__pycache__/\n*.py[cod]\n*.so\n.Python\nbuild/\ndist/\n*.egg-info/\n.eggs/\n.venv/\nvenv/\n.env\n.pytest_cache/\n.mypy_cache/\n.coverage\nhtmlcov/\n"
+        }
         "Go" => "*.exe\n*.exe~\n*.dll\n*.so\n*.dylib\n*.test\n*.out\ngo.work\ngo.work.sum\n",
         "Java" => "*.class\n*.log\n*.jar\n*.war\n*.ear\nhs_err_pid*\ntarget/\nbuild/\n.gradle/\n",
         "C" => "*.o\n*.obj\n*.a\n*.lib\n*.so\n*.dylib\n*.dll\n*.exe\n*.out\nbuild/\n",

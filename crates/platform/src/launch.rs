@@ -74,11 +74,7 @@ pub fn detect_editors() -> Vec<Tool> {
     let pf = std::env::var_os("ProgramFiles").map(PathBuf::from).unwrap_or_default();
     let cands: Vec<(&str, &str, Vec<PathBuf>)> = vec![
         ("vscode", "Visual Studio Code", vec![la.join("Programs/Microsoft VS Code/Code.exe"), pf.join("Microsoft VS Code/Code.exe")]),
-        (
-            "vscode-insiders",
-            "Visual Studio Code Insiders",
-            vec![la.join("Programs/Microsoft VS Code Insiders/Code - Insiders.exe")],
-        ),
+        ("vscode-insiders", "Visual Studio Code Insiders", vec![la.join("Programs/Microsoft VS Code Insiders/Code - Insiders.exe")]),
         ("vscodium", "VSCodium", vec![la.join("Programs/VSCodium/VSCodium.exe"), pf.join("VSCodium/VSCodium.exe")]),
         ("zed", "Zed", vec![la.join("Programs/Zed/Zed.exe")]),
         ("sublime", "Sublime Text", vec![pf.join("Sublime Text/sublime_text.exe")]),
@@ -105,12 +101,7 @@ pub fn detect_terminals() -> Vec<Tool> {
     cands
         .iter()
         .filter_map(|(id, name, bin, args)| {
-            which(bin).map(|p| Tool {
-                id: id.to_string(),
-                name: name.to_string(),
-                program: p,
-                args: args.iter().map(|s| s.to_string()).collect(),
-            })
+            which(bin).map(|p| Tool { id: id.to_string(), name: name.to_string(), program: p, args: args.iter().map(|s| s.to_string()).collect() })
         })
         .collect()
 }
@@ -224,9 +215,7 @@ pub fn build_args(tool: &Tool, path: &Path) -> Vec<String> {
 pub enum LaunchError {
     #[error("couldn't start {0}: {1}")]
     Spawn(String, std::io::Error),
-    #[error(
-        "This path can't be passed safely to a .cmd or .bat command. Configure the editor's .exe instead."
-    )]
+    #[error("This path can't be passed safely to a .cmd or .bat command. Configure the editor's .exe instead.")]
     UnsafeBatchArgument,
 }
 
@@ -334,14 +323,7 @@ pub fn open_url(url: &str) -> Result<(), LaunchError> {
 pub fn move_to_trash(path: &Path) -> Result<(), LaunchError> {
     #[cfg(not(windows))]
     {
-        let ok = Command::new("gio")
-            .args(["trash", "--"])
-            .arg(path)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
+        let ok = Command::new("gio").args(["trash", "--"]).arg(path).stdout(Stdio::null()).stderr(Stdio::null()).status().map(|s| s.success()).unwrap_or(false);
         if ok {
             return Ok(());
         }
@@ -353,11 +335,7 @@ pub fn move_to_trash(path: &Path) -> Result<(), LaunchError> {
             "Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory('{}','OnlyErrorDialogs','SendToRecycleBin')",
             path.to_string_lossy().replace('\'', "''")
         );
-        let ok = Command::new("powershell")
-            .args(["-NoProfile", "-Command", &script])
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
+        let ok = Command::new("powershell").args(["-NoProfile", "-Command", &script]).status().map(|s| s.success()).unwrap_or(false);
         if ok { Ok(()) } else { Err(LaunchError::Spawn("Recycle Bin".into(), std::io::Error::other("failed"))) }
     }
 }

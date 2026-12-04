@@ -33,10 +33,7 @@ impl GitVersion {
         let mut it = rest.split(|c: char| c == '.' || c.is_whitespace());
         let major = it.next()?.parse().ok()?;
         let minor = it.next()?.parse().ok()?;
-        let patch = it
-            .next()
-            .and_then(|p| p.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().ok())
-            .unwrap_or(0);
+        let patch = it.next().and_then(|p| p.chars().take_while(|c| c.is_ascii_digit()).collect::<String>().parse().ok()).unwrap_or(0);
         Some(Self { major, minor, patch })
     }
 }
@@ -130,8 +127,7 @@ impl GitRunner {
 
     pub async fn version(&self) -> Result<GitVersion, GitError> {
         let out = self.cmd(std::env::temp_dir()).arg("--version").run().await?;
-        GitVersion::parse(&out.stdout_str())
-            .ok_or_else(|| GitError::new(GitErrorKind::Other, format!("unrecognised version: {}", out.stdout_str())))
+        GitVersion::parse(&out.stdout_str()).ok_or_else(|| GitError::new(GitErrorKind::Other, format!("unrecognised version: {}", out.stdout_str())))
     }
 }
 
@@ -271,9 +267,7 @@ impl GitCommand {
     pub async fn run(self) -> Result<GitOutput, GitError> {
         let cmdline = self.display();
         let started = Instant::now();
-        let mut child = self.build().spawn().map_err(|e| {
-            GitError::new(GitErrorKind::GitNotFound, format!("could not start git: {e}"))
-        })?;
+        let mut child = self.build().spawn().map_err(|e| GitError::new(GitErrorKind::GitNotFound, format!("could not start git: {e}")))?;
 
         let stdin_task = match (self.stdin, child.stdin.take()) {
             (Some(data), Some(mut pipe)) => Some(tokio::spawn(async move {
@@ -312,22 +306,14 @@ impl GitCommand {
             let _ = t.await;
         }
         let err = stderr_task.await.unwrap_or_default();
-        let output = GitOutput {
-            exit_code: status.code().unwrap_or(-1),
-            stdout: out,
-            stderr: String::from_utf8_lossy(&err).into_owned(),
-            duration: started.elapsed(),
-        };
+        let output =
+            GitOutput { exit_code: status.code().unwrap_or(-1), stdout: out, stderr: String::from_utf8_lossy(&err).into_owned(), duration: started.elapsed() };
         if output.duration > Duration::from_millis(500) {
             tracing::debug!(cmd = %cmdline, ms = output.duration.as_millis() as u64, "slow git call");
         } else {
             tracing::trace!(cmd = %cmdline, code = output.exit_code, "git");
         }
-        if self.ok_codes.contains(&output.exit_code) {
-            Ok(output)
-        } else {
-            Err(GitError::from_output(output))
-        }
+        if self.ok_codes.contains(&output.exit_code) { Ok(output) } else { Err(GitError::from_output(output)) }
     }
 }
 
@@ -338,11 +324,7 @@ pub fn literal_pathspec(path: &str) -> String {
 
 /// Rejects user-supplied values that Git could read as an option.
 pub fn reject_option_like(value: &str) -> Result<&str, GitError> {
-    if value.starts_with('-') {
-        Err(GitError::new(GitErrorKind::InvalidArgument, format!("value may not start with '-': {value}")))
-    } else {
-        Ok(value)
-    }
+    if value.starts_with('-') { Err(GitError::new(GitErrorKind::InvalidArgument, format!("value may not start with '-': {value}"))) } else { Ok(value) }
 }
 
 /// Quotes a path for POSIX `sh` (§8.3): wrap in `'…'`, write `'` as `'\''`,
@@ -400,8 +382,7 @@ fn windows_registry_path() -> Option<OsString> {
     let read = |args: &[&str]| -> Option<String> {
         let out = std::process::Command::new("reg").args(args).output().ok()?;
         let s = String::from_utf8_lossy(&out.stdout).into_owned();
-        s.lines()
-            .find_map(|l| l.split_once("REG_EXPAND_SZ").or_else(|| l.split_once("REG_SZ")).map(|(_, v)| v.trim().to_string()))
+        s.lines().find_map(|l| l.split_once("REG_EXPAND_SZ").or_else(|| l.split_once("REG_SZ")).map(|(_, v)| v.trim().to_string()))
     };
     let system = read(&["query", r"HKLM\SYSTEM\CurrentControlSet\Control\Session Manager\Environment", "/v", "Path"]);
     let user = read(&["query", r"HKCU\Environment", "/v", "Path"]);
@@ -441,10 +422,7 @@ mod tests {
     #[test]
     fn parses_versions() {
         assert_eq!(GitVersion::parse("git version 2.43.0\n"), Some(GitVersion { major: 2, minor: 43, patch: 0 }));
-        assert_eq!(
-            GitVersion::parse("git version 2.45.1.windows.1"),
-            Some(GitVersion { major: 2, minor: 45, patch: 1 })
-        );
+        assert_eq!(GitVersion::parse("git version 2.45.1.windows.1"), Some(GitVersion { major: 2, minor: 45, patch: 1 }));
         assert_eq!(GitVersion::parse("git version 2.50.0-rc1").map(|v| v.patch), Some(0));
         assert!(GitVersion::parse("git version 2.42.9").unwrap() < MIN_GIT_VERSION);
         assert!(GitVersion::parse("nope").is_none());

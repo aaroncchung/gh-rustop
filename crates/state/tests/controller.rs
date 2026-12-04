@@ -19,12 +19,7 @@ struct Env {
 }
 
 fn git(env: &[(String, String)], dir: &Path, args: &[&str]) -> String {
-    let out = std::process::Command::new("git")
-        .current_dir(dir)
-        .envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
-        .args(args)
-        .output()
-        .unwrap();
+    let out = std::process::Command::new("git").current_dir(dir).envs(env.iter().map(|(k, v)| (k.as_str(), v.as_str()))).args(args).output().unwrap();
     assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
     String::from_utf8_lossy(&out.stdout).into_owned()
 }
@@ -57,7 +52,11 @@ esac
 fn setup(settings: Settings) -> Env {
     let home = tempfile::tempdir().unwrap();
     let cfg = home.path().join(".gitconfig");
-    std::fs::write(&cfg, "[user]\n\tname = Test User\n\temail = test@example.com\n[init]\n\tdefaultBranch = main\n[commit]\n\tgpgsign = false\n[core]\n\tautocrlf = false\n").unwrap();
+    std::fs::write(
+        &cfg,
+        "[user]\n\tname = Test User\n\temail = test@example.com\n[init]\n\tdefaultBranch = main\n[commit]\n\tgpgsign = false\n[core]\n\tautocrlf = false\n",
+    )
+    .unwrap();
     let env: Vec<(String, String)> = vec![
         ("HOME".into(), home.path().to_string_lossy().into()),
         ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
@@ -74,16 +73,7 @@ fn setup(settings: Settings) -> Env {
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
     let ctrl = Controller::start_on(
         rt.handle().clone(),
-        ControllerConfig {
-            dirs,
-            exe,
-            settings,
-            settings_error: None,
-            in_memory_db: true,
-            git_env: env.clone(),
-            helpers: false,
-            os_integration: false,
-        },
+        ControllerConfig { dirs, exe, settings, settings_error: None, in_memory_db: true, git_env: env.clone(), helpers: false, os_integration: false },
         Arc::new(|| {}),
     );
     Env { _home: home, repo: std::fs::canonicalize(&repo).unwrap(), env, ctrl, _rt: rt }
@@ -150,9 +140,7 @@ fn partial_commit_and_undo() {
     let d = s.repo.as_ref().unwrap().diff.as_ref().unwrap();
     let text = d.diff.text().unwrap();
     // Unselect the change to line 3 (both its - and + lines).
-    let lines: Vec<usize> = (0..text.lines.len())
-        .filter(|&i| text.is_change(i) && (text.line_str(i) == "three" || text.line_str(i) == "THREE"))
-        .collect();
+    let lines: Vec<usize> = (0..text.lines.len()).filter(|&i| text.is_change(i) && (text.line_str(i) == "three" || text.line_str(i) == "THREE")).collect();
     assert_eq!(lines.len(), 2);
     e.ctrl.send(Action::SetLinesSelected { path: "a.txt".into(), lines, on: false });
     e.ctrl.send(Action::Commit { summary: "Partial".into(), description: "".into(), amend: false, co_authors: vec![] });
@@ -377,15 +365,11 @@ fn history_pages_and_search() {
     assert_eq!(p.rows.len(), 31);
     assert_eq!(p.summary(&p.rows[0]), "commit number 29");
     e.ctrl.send(Action::SearchHistory("number 1".into()));
-    e.wait("search done", |s| {
-        s.repo.as_ref().and_then(|r| r.history.as_ref()).and_then(|h| h.search.as_ref()).map(|x| x.done).unwrap_or(false)
-    });
+    e.wait("search done", |s| s.repo.as_ref().and_then(|r| r.history.as_ref()).and_then(|h| h.search.as_ref()).map(|x| x.done).unwrap_or(false));
     let s = e.ctrl.snapshot();
     let r = &s.repo.as_ref().unwrap().history.as_ref().unwrap().search.as_ref().unwrap().results;
     assert_eq!(r.len(), 11); // 1, 10..19
     let first = r[0].1;
     e.ctrl.send(Action::SelectCommit(Some(first)));
-    e.wait("detail", |s| {
-        s.repo.as_ref().and_then(|r| r.history.as_ref()).and_then(|h| h.detail.as_ref()).map(|d| d.diff.is_some()).unwrap_or(false)
-    });
+    e.wait("detail", |s| s.repo.as_ref().and_then(|r| r.history.as_ref()).and_then(|h| h.detail.as_ref()).map(|d| d.diff.is_some()).unwrap_or(false));
 }

@@ -106,15 +106,9 @@ pub fn friendly_message(kind: GitErrorKind) -> &'static str {
     match kind {
         GitNotFound => "Git couldn't be found. Install Git 2.43 or later, or set its path in Settings.",
         AuthenticationFailed => "Authentication failed. Check that you're signed in and have access to this repository.",
-        PushRejectedNonFastForward => {
-            "The remote has commits you don't have yet. Pull first, then push again."
-        }
-        DubiousOwnership => {
-            "Git refused to open this repository because the folder is owned by another user."
-        }
-        IndexLocked => {
-            "Another Git process seems to be running in this repository (index.lock exists). If none is, remove the lock file."
-        }
+        PushRejectedNonFastForward => "The remote has commits you don't have yet. Pull first, then push again.",
+        DubiousOwnership => "Git refused to open this repository because the folder is owned by another user.",
+        IndexLocked => "Another Git process seems to be running in this repository (index.lock exists). If none is, remove the lock file.",
         HookFailed => "A Git hook rejected the operation. Its output is below.",
         SigningFailed => {
             "Signing the commit failed. If you use GPG with a terminal-only pinentry, configure a graphical pinentry (for example pinentry-gnome3)."
@@ -124,16 +118,12 @@ pub fn friendly_message(kind: GitErrorKind) -> &'static str {
         RebaseInProgress => "A rebase is in progress. Continue or abort it first.",
         PathTooLong => "A file path is too long for Windows. Enable long paths (core.longpaths) and try again.",
         LfsMissing => "This repository uses Git LFS, but git-lfs isn't installed.",
-        LocalChangesWouldBeOverwritten => {
-            "Your uncommitted changes would be overwritten. Commit or stash them first."
-        }
+        LocalChangesWouldBeOverwritten => "Your uncommitted changes would be overwritten. Commit or stash them first.",
         NotARepository => "This folder isn't a Git repository.",
         UnsupportedRepoFormat => "This repository format isn't supported yet.",
         InvalidArgument => "Invalid argument.",
         HeadMoved => "The branch changed outside gh-rustop; review your changes and try again.",
-        SelectionMismatch => {
-            "The changes prepared for the commit didn't match your selection, so nothing was committed."
-        }
+        SelectionMismatch => "The changes prepared for the commit didn't match your selection, so nothing was committed.",
         Cancelled => "The operation was cancelled.",
         Other => "Git reported an error.",
     }
@@ -163,11 +153,7 @@ pub fn classify(stderr: &str, stdout: &str) -> (GitErrorKind, Option<String>) {
     let s = stderr;
     let has = |p: &str| s.contains(p);
     if has("detected dubious ownership in repository at '") {
-        let path = s
-            .split("detected dubious ownership in repository at '")
-            .nth(1)
-            .and_then(|r| r.split('\'').next())
-            .map(str::to_string);
+        let path = s.split("detected dubious ownership in repository at '").nth(1).and_then(|r| r.split('\'').next()).map(str::to_string);
         return (DubiousOwnership, path);
     }
     let kind = if has("Authentication failed")
@@ -180,9 +166,7 @@ pub fn classify(stderr: &str, stdout: &str) -> (GitErrorKind, Option<String>) {
         || has("remote: Write access to repository not granted")
     {
         AuthenticationFailed
-    } else if has("[rejected]") && (has("non-fast-forward") || has("fetch first") || has("stale info"))
-        || has("Updates were rejected because")
-    {
+    } else if has("[rejected]") && (has("non-fast-forward") || has("fetch first") || has("stale info")) || has("Updates were rejected because") {
         PushRejectedNonFastForward
     } else if has("index.lock': File exists") || has("Unable to create") && has(".lock") {
         IndexLocked
@@ -199,11 +183,9 @@ pub fn classify(stderr: &str, stdout: &str) -> (GitErrorKind, Option<String>) {
         || has("pre-push hook")
     {
         HookFailed
-    } else if has("has no upstream branch") || has("no upstream configured") || has("There is no tracking information")
-    {
+    } else if has("has no upstream branch") || has("no upstream configured") || has("There is no tracking information") {
         NoUpstream
-    } else if has("CONFLICT (") || stdout.contains("CONFLICT (") || has("Merge conflict in") || has("could not apply")
-    {
+    } else if has("CONFLICT (") || stdout.contains("CONFLICT (") || has("Merge conflict in") || has("could not apply") {
         MergeConflict
     } else if has("rebase-merge directory") || has("It seems that there is already a rebase") {
         RebaseInProgress
@@ -232,23 +214,14 @@ mod tests {
     fn classifies_common_errors() {
         let cases = [
             ("fatal: Authentication failed for 'https://github.com/a/b.git/'", GitErrorKind::AuthenticationFailed),
-            (
-                " ! [rejected]        main -> main (non-fast-forward)\nerror: failed to push some refs",
-                GitErrorKind::PushRejectedNonFastForward,
-            ),
-            (
-                "fatal: Unable to create '/r/.git/index.lock': File exists.",
-                GitErrorKind::IndexLocked,
-            ),
+            (" ! [rejected]        main -> main (non-fast-forward)\nerror: failed to push some refs", GitErrorKind::PushRejectedNonFastForward),
+            ("fatal: Unable to create '/r/.git/index.lock': File exists.", GitErrorKind::IndexLocked),
             ("error: gpg failed to sign the data\nfatal: failed to write commit object", GitErrorKind::SigningFailed),
             ("fatal: The current branch x has no upstream branch.", GitErrorKind::NoUpstream),
             ("error: could not apply 1234... msg", GitErrorKind::MergeConflict),
             ("error: unable to create file a/b: Filename too long", GitErrorKind::PathTooLong),
             ("git-lfs filter-process: git-lfs: command not found", GitErrorKind::LfsMissing),
-            (
-                "error: Your local changes to the following files would be overwritten by checkout:",
-                GitErrorKind::LocalChangesWouldBeOverwritten,
-            ),
+            ("error: Your local changes to the following files would be overwritten by checkout:", GitErrorKind::LocalChangesWouldBeOverwritten),
             ("weird", GitErrorKind::Other),
         ];
         for (s, k) in cases {

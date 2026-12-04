@@ -24,8 +24,7 @@ impl AppDirs {
         let (config, data, cache) =
             (b.config_dir().join("gh-rustop"), b.data_local_dir().join("gh-rustop"), b.data_local_dir().join("gh-rustop").join("cache"));
         #[cfg(not(windows))]
-        let (config, data, cache) =
-            (b.config_dir().join("gh-rustop"), b.data_dir().join("gh-rustop"), b.cache_dir().join("gh-rustop"));
+        let (config, data, cache) = (b.config_dir().join("gh-rustop"), b.data_dir().join("gh-rustop"), b.cache_dir().join("gh-rustop"));
         Some(Self { config, data, cache })
     }
 

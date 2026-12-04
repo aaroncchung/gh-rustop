@@ -103,12 +103,8 @@ pub fn message_with_trailers(message: &str, co_authors: &[(String, String)]) -> 
         m.push('\n');
         return m;
     }
-    let last_para_is_trailers = m
-        .rsplit("\n\n")
-        .next()
-        .map(|p| p.lines().all(|l| l.contains(": ") && !l.starts_with(' ')))
-        .unwrap_or(false)
-        && m.contains("\n\n");
+    let last_para_is_trailers =
+        m.rsplit("\n\n").next().map(|p| p.lines().all(|l| l.contains(": ") && !l.starts_with(' '))).unwrap_or(false) && m.contains("\n\n");
     m.push_str(if last_para_is_trailers { "\n" } else { "\n\n" });
     for (name, email) in co_authors {
         m.push_str(&format!("Co-authored-by: {name} <{email}>\n"));
@@ -125,13 +121,7 @@ async fn blob_at(runner: &GitRunner, workdir: &Path, spec: &str, index: Option<&
 }
 
 /// `git diff --name-only --no-renames -z` between two trees (or the index).
-async fn changed_paths(
-    runner: &GitRunner,
-    workdir: &Path,
-    base: &str,
-    target: Option<&str>,
-    index: Option<&Path>,
-) -> Result<BTreeSet<String>, GitError> {
+async fn changed_paths(runner: &GitRunner, workdir: &Path, base: &str, target: Option<&str>, index: Option<&Path>) -> Result<BTreeSet<String>, GitError> {
     let mut cmd = runner.cmd(workdir).args(["diff", "--name-only", "--no-renames", "-z", "--no-relative"]);
     match target {
         Some(t) => cmd = cmd.arg(base).arg(t),
@@ -141,12 +131,7 @@ async fn changed_paths(
         cmd = cmd.index_file(i);
     }
     let out = cmd.run().await?;
-    Ok(out
-        .stdout
-        .split(|b| *b == 0)
-        .filter(|s| !s.is_empty())
-        .map(|s| String::from_utf8_lossy(s).into_owned())
-        .collect())
+    Ok(out.stdout.split(|b| *b == 0).filter(|s| !s.is_empty()).map(|s| String::from_utf8_lossy(s).into_owned()).collect())
 }
 
 /// Runs the whole §5.5 pipeline.
@@ -212,13 +197,7 @@ pub async fn create_commit(runner: &GitRunner, paths: &RepoPaths, req: &CommitRe
         }
     }
     if !patch.is_empty() {
-        runner
-            .cmd(wd)
-            .args(["apply", "--cached", "--unidiff-zero", "--whitespace=nowarn", "-"])
-            .stdin(patch)
-            .index_file(idx)
-            .run()
-            .await?;
+        runner.cmd(wd).args(["apply", "--cached", "--unidiff-zero", "--whitespace=nowarn", "-"]).stdin(patch).index_file(idx).run().await?;
     }
 
     // 4. Check the temporary index holds exactly the selection.
@@ -255,9 +234,7 @@ pub async fn create_commit(runner: &GitRunner, paths: &RepoPaths, req: &CommitRe
         cmd = cmd.arg("--amend");
     }
     cmd.run().await?;
-    let new_head = rev_parse_opt(runner, wd, "HEAD")
-        .await?
-        .ok_or_else(|| GitError::other("HEAD is missing after commit"))?;
+    let new_head = rev_parse_opt(runner, wd, "HEAD").await?.ok_or_else(|| GitError::other("HEAD is missing after commit"))?;
     let parents_out = runner.cmd(wd).args(["rev-list", "--parents", "-n", "1", &new_head]).run().await?;
     let actual_parents: Vec<String> = parents_out.stdout_trimmed().split(' ').skip(1).map(str::to_string).collect();
     let expected_parent = if req.amend { amend_parent.clone() } else { head.clone() };
@@ -300,11 +277,7 @@ pub async fn ls_files_stage(runner: &GitRunner, workdir: &Path, paths: &[String]
 }
 
 /// Retries a pending index sync, but only while it's still safe (§5.5).
-pub async fn retry_pending_sync(
-    runner: &GitRunner,
-    workdir: &Path,
-    pending: &PendingSync,
-) -> Result<RetryOutcome, GitError> {
+pub async fn retry_pending_sync(runner: &GitRunner, workdir: &Path, pending: &PendingSync) -> Result<RetryOutcome, GitError> {
     let head = rev_parse_opt(runner, workdir, "HEAD").await?;
     if head.as_deref() != Some(pending.new_head.as_str()) {
         return Ok(RetryOutcome::Dropped);
@@ -378,10 +351,7 @@ mod tests {
     #[test]
     fn trailers() {
         assert_eq!(message_with_trailers("fix", &[]), "fix\n");
-        assert_eq!(
-            message_with_trailers("fix\n\nbody", &[("A".into(), "a@x".into())]),
-            "fix\n\nbody\n\nCo-authored-by: A <a@x>\n"
-        );
+        assert_eq!(message_with_trailers("fix\n\nbody", &[("A".into(), "a@x".into())]), "fix\n\nbody\n\nCo-authored-by: A <a@x>\n");
         assert_eq!(
             message_with_trailers("fix\n\nSigned-off-by: B <b@x>", &[("A".into(), "a@x".into())]),
             "fix\n\nSigned-off-by: B <b@x>\nCo-authored-by: A <a@x>\n"

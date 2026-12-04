@@ -125,15 +125,7 @@ impl HistoryWalk {
                 .spawn(move || walker_thread(paths2, tips, order, ids2, done2, err2, rx))
                 .map_err(|e| GitError::other(e.to_string()))?;
         }
-        Ok(Arc::new(Self {
-            paths: paths.clone(),
-            ids,
-            done,
-            tx: Mutex::new(Some(tx)),
-            order,
-            authors: Mutex::new(AuthorTable::default()),
-            error,
-        }))
+        Ok(Arc::new(Self { paths: paths.clone(), ids, done, tx: Mutex::new(Some(tx)), order, authors: Mutex::new(AuthorTable::default()), error }))
     }
 
     /// Number of commits walked so far.
@@ -184,11 +176,7 @@ impl HistoryWalk {
         for id in ids {
             let Ok(c) = repo.find_commit(id) else { continue };
             let (name, email, time) = match c.author() {
-                Ok(a) => (
-                    a.name.to_str_lossy().trim().to_string(),
-                    a.email.to_str_lossy().trim().to_string(),
-                    a.time().map(|t| t.seconds).unwrap_or(0),
-                ),
+                Ok(a) => (a.name.to_str_lossy().trim().to_string(), a.email.to_str_lossy().trim().to_string(), a.time().map(|t| t.seconds).unwrap_or(0)),
                 Err(_) => (String::new(), String::new(), 0),
             };
             let summary = c.message().map(|m| m.summary().to_str_lossy().into_owned()).unwrap_or_default();
@@ -214,12 +202,7 @@ impl HistoryWalk {
 
     /// Searches by message, author or SHA prefix page by page, calling
     /// `on_match` with each batch of matches. Stops when `cancel` is set.
-    pub fn search(
-        &self,
-        query: &str,
-        cancel: &AtomicBool,
-        mut on_match: impl FnMut(Vec<(usize, ObjectId)>),
-    ) -> Result<(), GitError> {
+    pub fn search(&self, query: &str, cancel: &AtomicBool, mut on_match: impl FnMut(Vec<(usize, ObjectId)>)) -> Result<(), GitError> {
         let q = query.trim().to_lowercase();
         if q.is_empty() {
             return Ok(());
@@ -246,10 +229,7 @@ impl HistoryWalk {
                 let msg = c.message_raw_sloppy().to_str_lossy().to_lowercase();
                 let hit = msg.contains(&q)
                     || c.author()
-                        .map(|a| {
-                            a.name.to_str_lossy().to_lowercase().contains(&q)
-                                || a.email.to_str_lossy().to_lowercase().contains(&q)
-                        })
+                        .map(|a| a.name.to_str_lossy().to_lowercase().contains(&q) || a.email.to_str_lossy().to_lowercase().contains(&q))
                         .unwrap_or(false);
                 if hit {
                     batch.push((k * PAGE_SIZE + j, *id));
@@ -291,9 +271,7 @@ fn walker_thread(
     };
     let sorting = match order {
         HistoryOrder::Topological => gix::revision::walk::Sorting::TopoOrder,
-        HistoryOrder::CommitDate => {
-            gix::revision::walk::Sorting::ByCommitTime(gix::traverse::commit::simple::CommitTimeOrder::NewestFirst)
-        }
+        HistoryOrder::CommitDate => gix::revision::walk::Sorting::ByCommitTime(gix::traverse::commit::simple::CommitTimeOrder::NewestFirst),
     };
     let walk = match repo.rev_walk(tips).sorting(sorting).use_commit_graph(true).all() {
         Ok(w) => w,
@@ -341,10 +319,8 @@ pub fn unpushed(paths: &RepoPaths, head: ObjectId, upstream: Option<ObjectId>) -
     let mut set = HashSet::new();
     let Some(up) = upstream else { return Ok(set) };
     let walk = repo.rev_walk([head]).with_hidden([up]).all().map_err(|e| GitError::other(e.to_string()))?;
-    for info in walk.take(10_000) {
-        if let Ok(i) = info {
-            set.insert(i.id);
-        }
+    for i in walk.take(10_000).flatten() {
+        set.insert(i.id);
     }
     Ok(set)
 }
@@ -427,9 +403,7 @@ pub fn commits_between(paths: &RepoPaths, tip: ObjectId, hidden: ObjectId, limit
     let walk = repo
         .rev_walk([tip])
         .with_hidden([hidden])
-        .sorting(gix::revision::walk::Sorting::ByCommitTime(
-            gix::traverse::commit::simple::CommitTimeOrder::NewestFirst,
-        ))
+        .sorting(gix::revision::walk::Sorting::ByCommitTime(gix::traverse::commit::simple::CommitTimeOrder::NewestFirst))
         .all()
         .map_err(|e| GitError::other(e.to_string()))?;
     Ok(walk.take(limit).filter_map(|i| i.ok().map(|i| i.id)).collect())

@@ -53,11 +53,7 @@ pub async fn create(runner: &GitRunner, wd: &Path, action: &str, refnames: &[Str
     let mut refs = Vec::new();
     let mut updates = Vec::new();
     for name in refnames {
-        let old = if name == "refs/stash" {
-            crate::commit::rev_parse_opt(runner, wd, "refs/stash").await?
-        } else {
-            current(runner, wd, name).await?
-        };
+        let old = if name == "refs/stash" { crate::commit::rev_parse_opt(runner, wd, "refs/stash").await? } else { current(runner, wd, name).await? };
         if let Some(o) = &old {
             updates.push(RefUpdate { name: backup_ref_name(&id, name), new: Some(o.clone()), old: None });
         }
@@ -73,10 +69,8 @@ pub async fn create(runner: &GitRunner, wd: &Path, action: &str, refnames: &[Str
 /// branches whose tip is known).
 pub async fn create_with_values(runner: &GitRunner, wd: &Path, action: &str, refs: Vec<BackedUpRef>) -> Result<Backup, GitError> {
     let id = new_backup_id(chrono::Utc::now());
-    let updates: Vec<RefUpdate> = refs
-        .iter()
-        .filter_map(|r| r.old.as_ref().map(|o| RefUpdate { name: backup_ref_name(&id, &r.name), new: Some(o.clone()), old: None }))
-        .collect();
+    let updates: Vec<RefUpdate> =
+        refs.iter().filter_map(|r| r.old.as_ref().map(|o| RefUpdate { name: backup_ref_name(&id, &r.name), new: Some(o.clone()), old: None })).collect();
     if !updates.is_empty() {
         update_refs(runner, wd, &updates).await?;
     }
@@ -86,11 +80,7 @@ pub async fn create_with_values(runner: &GitRunner, wd: &Path, action: &str, ref
 /// Fills in each ref's new OID once the operation has finished.
 pub async fn record_new(runner: &GitRunner, wd: &Path, backup: &mut Backup) -> Result<(), GitError> {
     for r in &mut backup.refs {
-        r.new = if r.name == "refs/stash" {
-            crate::commit::rev_parse_opt(runner, wd, "refs/stash").await?
-        } else {
-            current(runner, wd, &r.name).await?
-        };
+        r.new = if r.name == "refs/stash" { crate::commit::rev_parse_opt(runner, wd, "refs/stash").await? } else { current(runner, wd, &r.name).await? };
     }
     Ok(())
 }
@@ -109,12 +99,8 @@ pub async fn moved_ref(runner: &GitRunner, wd: &Path, backup: &Backup) -> Result
 
 /// Deletes a backup's refs (pruning).
 pub async fn delete_refs(runner: &GitRunner, wd: &Path, backup: &Backup) -> Result<(), GitError> {
-    let updates: Vec<RefUpdate> = backup
-        .refs
-        .iter()
-        .filter(|r| r.old.is_some())
-        .map(|r| RefUpdate { name: backup_ref_name(&backup.id, &r.name), new: None, old: None })
-        .collect();
+    let updates: Vec<RefUpdate> =
+        backup.refs.iter().filter(|r| r.old.is_some()).map(|r| RefUpdate { name: backup_ref_name(&backup.id, &r.name), new: None, old: None }).collect();
     if updates.is_empty() {
         return Ok(());
     }
@@ -126,12 +112,7 @@ pub async fn delete_refs(runner: &GitRunner, wd: &Path, backup: &Backup) -> Resu
 pub fn to_prune(backups: &[Backup], now: i64, max_age_secs: i64, keep: usize) -> Vec<String> {
     let mut sorted: Vec<&Backup> = backups.iter().collect();
     sorted.sort_by_key(|b| std::cmp::Reverse(b.created_at));
-    sorted
-        .iter()
-        .enumerate()
-        .filter(|(i, b)| *i >= keep || now - b.created_at > max_age_secs)
-        .map(|(_, b)| b.id.clone())
-        .collect()
+    sorted.iter().enumerate().filter(|(i, b)| *i >= keep || now - b.created_at > max_age_secs).map(|(_, b)| b.id.clone()).collect()
 }
 
 #[cfg(test)]

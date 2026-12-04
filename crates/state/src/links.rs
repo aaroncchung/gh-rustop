@@ -10,9 +10,9 @@ use gh_rustop_platform::scheme::{self, SchemeOwner};
 use gh_rustop_platform::url::{self, OpenRepoRequest};
 use gh_rustop_store::RepoId;
 
+use crate::Action;
 use crate::controller::Engine;
 use crate::model::*;
-use crate::Action;
 
 /// What to do with launch arguments (also used by tests).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -83,7 +83,7 @@ impl Engine {
     /// The `openRepo` flow (§7.1).
     pub fn open_request(&mut self, req: OpenRepoRequest) {
         let key = req.key();
-        if let Some(id) = self.state.repos.iter().find(|r| r.record.remote_keys.iter().any(|k| *k == key)).map(|r| r.record.id) {
+        if let Some(id) = self.state.repos.iter().find(|r| r.record.remote_keys.contains(&key)).map(|r| r.record.id) {
             self.select_repo(id);
             self.run_followup(id, req);
             return;
@@ -132,11 +132,8 @@ impl Engine {
         }
         self.followup_attempts.remove(&id);
         let r = self.repo().unwrap();
-        let matched_remote = r
-            .remotes
-            .iter()
-            .find(|x| x.fetch_url.as_deref().and_then(url::normalize_remote).as_deref() == Some(req.key().as_str()))
-            .map(|x| x.name.clone());
+        let matched_remote =
+            r.remotes.iter().find(|x| x.fetch_url.as_deref().and_then(url::normalize_remote).as_deref() == Some(req.key().as_str())).map(|x| x.name.clone());
         if let Some(n) = req.pr {
             if r.prs.list.iter().any(|p| p.number == n) {
                 self.checkout_pr(n, None);
@@ -242,10 +239,13 @@ impl Engine {
         self.state.prompt = None;
         self.state.notices.retain(|n| !n.actions.iter().any(|a| a.1 == Action::UseSchemeAnyway));
         let exe = self.exe.clone();
-        self.spawn_blocking(move || scheme::register(&exe), |e, r| match r {
-            Ok(()) => e.toast("gh-rustop now opens \"Open in Desktop\" links"),
-            Err(err) => e.error_text("Couldn't register for links", &err.to_string(), None),
-        });
+        self.spawn_blocking(
+            move || scheme::register(&exe),
+            |e, r| match r {
+                Ok(()) => e.toast("gh-rustop now opens \"Open in Desktop\" links"),
+                Err(err) => e.error_text("Couldn't register for links", &err.to_string(), None),
+            },
+        );
     }
 
     /// "Keep GitHub Desktop" turns the toggle off (§7.3).

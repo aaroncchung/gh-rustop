@@ -108,10 +108,7 @@ impl Engine {
             return;
         };
         let (Some(remote), Some(up_branch)) = (info.upstream_remote.clone(), info.upstream_branch.clone()) else {
-            self.error(
-                "Couldn't pull",
-                &GitError::new(GitErrorKind::NoUpstream, format!("{} hasn't been published yet.", info.name)),
-            );
+            self.error("Couldn't pull", &GitError::new(GitErrorKind::NoUpstream, format!("{} hasn't been published yet.", info.name)));
             return;
         };
         let id = r.id;
@@ -314,12 +311,7 @@ impl Engine {
             self.error_text("Couldn't publish", "Publishing needs a branch to be checked out.", None);
             return;
         };
-        let remote = r
-            .remotes
-            .iter()
-            .find(|x| x.name == "origin")
-            .or_else(|| r.remotes.first())
-            .map(|x| x.name.clone());
+        let remote = r.remotes.iter().find(|x| x.name == "origin").or_else(|| r.remotes.first()).map(|x| x.name.clone());
         let Some(remote) = remote else {
             if self.token.is_some() {
                 self.error_text("Couldn't publish the branch", "This repository isn't on GitHub yet. Publish the repository first.", None);

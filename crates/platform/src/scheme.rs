@@ -6,7 +6,10 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-pub const DESKTOP_FILE: &str = "gh-rustop.desktop";
+/// A hidden, user-level entry used only as the link handler. The menu entry
+/// installed by the `.deb` (`gh-rustop.desktop`) lists no `MimeType`, so
+/// installing the package never makes gh-rustop a handler on its own.
+pub const DESKTOP_FILE: &str = "gh-rustop-url-handler.desktop";
 const MIME: &str = "x-scheme-handler/x-github-client";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -35,17 +38,14 @@ pub fn status() -> SchemeOwner {
     }
 }
 
-/// Makes gh-rustop the per-user default handler. For builds that weren't
-/// installed from the `.deb`, also writes a user-level desktop file.
+/// Makes gh-rustop the per-user default handler, writing its hidden
+/// handler entry first.
 #[cfg(not(windows))]
 pub fn register(exe: &Path) -> std::io::Result<()> {
     let apps = data_home().join("applications");
-    let system = Path::new("/usr/share/applications").join(DESKTOP_FILE);
-    if !system.exists() {
-        std::fs::create_dir_all(&apps)?;
-        std::fs::write(apps.join(DESKTOP_FILE), desktop_entry(exe))?;
-        let _ = Command::new("update-desktop-database").arg(&apps).status();
-    }
+    std::fs::create_dir_all(&apps)?;
+    std::fs::write(apps.join(DESKTOP_FILE), desktop_entry(exe))?;
+    let _ = Command::new("update-desktop-database").arg(&apps).status();
     let st = Command::new("xdg-mime").args(["default", DESKTOP_FILE, MIME]).status()?;
     if st.success() { Ok(()) } else { Err(std::io::Error::other("xdg-mime failed")) }
 }
@@ -76,7 +76,7 @@ fn home() -> PathBuf {
 
 pub fn desktop_entry(exe: &Path) -> String {
     format!(
-        "[Desktop Entry]\nType=Application\nName=gh-rustop\nComment=A fast native Git client\nExec={} %u\nIcon=gh-rustop\nTerminal=false\nCategories=Development;RevisionControl;\nMimeType={MIME};\nStartupNotify=true\nStartupWMClass=gh-rustop\n",
+        "[Desktop Entry]\nType=Application\nName=gh-rustop\nComment=Opens \"Open in Desktop\" links in gh-rustop\nExec={} %u\nIcon=gh-rustop\nTerminal=false\nNoDisplay=true\nMimeType={MIME};\nStartupNotify=true\nStartupWMClass=gh-rustop\n",
         desktop_exec_quote(&exe.to_string_lossy())
     )
 }
@@ -205,16 +205,16 @@ mod tests {
 
     #[test]
     fn edits_mimeapps() {
-        let input = "[Default Applications]\nx-scheme-handler/x-github-client=gh-rustop.desktop;\ntext/plain=gedit.desktop;\n";
+        let input = "[Default Applications]\nx-scheme-handler/x-github-client=gh-rustop-url-handler.desktop;\ntext/plain=gedit.desktop;\n";
         let out = edit_mimeapps(input);
         assert_eq!(
             out,
-            "[Default Applications]\ntext/plain=gedit.desktop;\n\n[Removed Associations]\nx-scheme-handler/x-github-client=gh-rustop.desktop;\n"
+            "[Default Applications]\ntext/plain=gedit.desktop;\n\n[Removed Associations]\nx-scheme-handler/x-github-client=gh-rustop-url-handler.desktop;\n"
         );
-        let input2 = "[Default Applications]\nx-scheme-handler/x-github-client=github-desktop.desktop;gh-rustop.desktop;\n[Removed Associations]\ntext/x=y.desktop;\n";
+        let input2 = "[Default Applications]\nx-scheme-handler/x-github-client=github-desktop.desktop;gh-rustop-url-handler.desktop;\n[Removed Associations]\ntext/x=y.desktop;\n";
         let out2 = edit_mimeapps(input2);
         assert!(out2.contains("x-scheme-handler/x-github-client=github-desktop.desktop;\n"));
-        assert!(out2.ends_with("[Removed Associations]\ntext/x=y.desktop;\nx-scheme-handler/x-github-client=gh-rustop.desktop;\n"));
+        assert!(out2.ends_with("[Removed Associations]\ntext/x=y.desktop;\nx-scheme-handler/x-github-client=gh-rustop-url-handler.desktop;\n"));
     }
 
     #[test]

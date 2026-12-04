@@ -397,9 +397,9 @@ impl Engine {
         let pick = |name: &str| {
             r.remotes.iter().find(|x| x.name == name).and_then(|x| x.fetch_url.as_deref().and_then(url::owner_repo_of).map(|(o, n)| (o, n, x.name.clone())))
         };
-        pick("upstream").or_else(|| pick("origin")).or_else(|| {
-            r.remotes.iter().find_map(|x| x.fetch_url.as_deref().and_then(url::owner_repo_of).map(|(o, n)| (o, n, x.name.clone())))
-        })
+        pick("upstream")
+            .or_else(|| pick("origin"))
+            .or_else(|| r.remotes.iter().find_map(|x| x.fetch_url.as_deref().and_then(url::owner_repo_of).map(|(o, n)| (o, n, x.name.clone()))))
     }
 
     pub fn refresh_pull_requests(&mut self, user: bool) {
@@ -481,13 +481,18 @@ impl Engine {
                 let wd = ctx.wd().to_path_buf();
                 match (&pr.head_repo, pr.is_cross_repository) {
                     (_, false) => {
-                        ops::fetch_refspec(&ctx.runner, &wd, &base_remote, &format!("+refs/heads/{0}:refs/remotes/{base_remote}/{0}", pr.head_ref), &net).await?;
+                        ops::fetch_refspec(&ctx.runner, &wd, &base_remote, &format!("+refs/heads/{0}:refs/remotes/{base_remote}/{0}", pr.head_ref), &net)
+                            .await?;
                         Ok(SwitchTarget::Track(local2, format!("refs/remotes/{base_remote}/{}", pr.head_ref)))
                     }
                     (Some(_), true) => {
                         let owner = pr.head_owner.clone().unwrap_or_default();
                         let remote = format!("gh-rustop-fork-{owner}");
-                        let fork_url = if ssh { pr.head_repo_ssh_url.clone() } else { pr.head_repo_clone_url.clone().map(|u| if u.ends_with(".git") { u } else { format!("{u}.git") }) };
+                        let fork_url = if ssh {
+                            pr.head_repo_ssh_url.clone()
+                        } else {
+                            pr.head_repo_clone_url.clone().map(|u| if u.ends_with(".git") { u } else { format!("{u}.git") })
+                        };
                         let Some(fork_url) = fork_url else { return Err(GitError::other("The fork's URL is unknown.")) };
                         let remotes = refs::remotes(&ctx.paths).unwrap_or_default();
                         if !remotes.iter().any(|r| r.name == remote) {
