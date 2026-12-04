@@ -11,6 +11,7 @@ use gh_rustop_git::history::{self, HistoryWalk};
 use gh_rustop_git::rebase::{self, plans};
 use gh_rustop_git::{ObjectId, ops};
 use gh_rustop_platform::ipc::HelperPermissions;
+use gh_rustop_store::RepoId;
 
 use crate::Action;
 use crate::changes::with_backup;
@@ -87,7 +88,7 @@ impl Engine {
                 self.spawn_blocking(
                     move || gh_rustop_git::refs::ref_labels(&p2).unwrap_or_default(),
                     move |e, l| {
-                        if let Some(h) = e.repo_mut().filter(|r| r.id == id).and_then(|r| r.history.as_mut()) {
+                        if let Some(h) = e.history_mut(id, generation) {
                             h.labels = Arc::new(l);
                         }
                     },
@@ -104,7 +105,7 @@ impl Engine {
     }
 
     fn history_mut(&mut self, id: i64, generation: u64) -> Option<&mut HistoryState> {
-        self.repo_mut().filter(|r| r.id == id)?.history.as_mut().filter(|h| h.generation == generation)
+        self.repo_mut_if(id)?.history.as_mut().filter(|h| h.generation == generation)
     }
 
     pub fn load_history_page(&mut self, k: usize) {
@@ -130,8 +131,8 @@ impl Engine {
             move |e, (page, known, done, err)| {
                 let Some(h) = e.history_mut(id, generation) else { return };
                 h.loading.remove(&k);
-                h.known = known;
-                h.done = done;
+                h.known = h.known.max(known);
+                h.done |= done;
                 match page {
                     Ok(p) => h.pages.insert(Arc::new(p)),
                     Err(err) => tracing::warn!(error = %err.message, "history page failed"),
@@ -156,7 +157,7 @@ impl Engine {
                 let known = w2.known();
                 let _ = tx.send(Msg::Apply(Box::new(move |e: &mut Engine| {
                     if let Some(h) = e.history_mut(id, generation) {
-                        h.known = known;
+                        h.known = h.known.max(known);
                     }
                 })));
             }
@@ -165,21 +166,30 @@ impl Engine {
             move || {
                 walk.walk_all();
                 done.store(true, Ordering::Relaxed);
-                walk.known()
+                (walk.known(), walk.is_done())
             },
-            move |e, known| {
+            move |e, (known, done)| {
                 if let Some(h) = e.history_mut(id, generation) {
-                    h.known = known;
-                    h.done = true;
+                    h.known = h.known.max(known);
+                    h.done |= done;
                 }
             },
         );
     }
 
-    pub fn search_history(&mut self, query: String) {
+    pub fn cancel_history_search(&mut self) {
+        self.search_gen += 1;
         if let Some(c) = self.search_cancel.take() {
             c.store(true, Ordering::Relaxed);
         }
+        if let Some(task) = self.search_task.take() {
+            task.abort();
+        }
+    }
+
+    pub fn search_history(&mut self, query: String) {
+        self.cancel_history_search();
+        let search_gen = self.search_gen;
         let Some((id, generation, walk)) = self.history_gen() else { return };
         let q = query.trim().to_string();
         if q.is_empty() {
@@ -194,31 +204,31 @@ impl Engine {
         let cancel = Arc::new(AtomicBool::new(false));
         self.search_cancel = Some(cancel.clone());
         let tx = self.tx.clone();
-        let q2 = q.clone();
-        self.spawn_blocking(
+        self.search_task = Some(self.spawn_blocking(
             move || {
-                let qq = q2.clone();
-                let _ = walk.search(&q2, &cancel, |batch| {
-                    let qq = qq.clone();
+                let _ = walk.search(&q, &cancel, |batch| {
                     let _ = tx.send(Msg::Apply(Box::new(move |e: &mut Engine| {
-                        if let Some(s) = e.history_mut(id, generation).and_then(|h| h.search.as_mut()).filter(|s| s.query == qq) {
-                            let mut v = (*s.results).clone();
-                            v.extend(batch);
-                            s.results = Arc::new(v);
+                        if e.search_gen == search_gen {
+                            if let Some(s) = e.history_mut(id, generation).and_then(|h| h.search.as_mut()) {
+                                Arc::make_mut(&mut s.results).extend(batch);
+                            }
                         }
                     })));
                 });
                 (cancel.load(Ordering::Relaxed), walk.known())
             },
             move |e, (cancelled, known)| {
+                if e.search_gen != search_gen {
+                    return;
+                }
                 if let Some(h) = e.history_mut(id, generation) {
                     h.known = h.known.max(known);
-                    if let Some(s) = h.search.as_mut().filter(|s| s.query == q) {
+                    if let Some(s) = h.search.as_mut() {
                         s.done = !cancelled;
                     }
                 }
             },
-        );
+        ));
     }
 
     pub fn refresh_unpushed(&mut self) {
@@ -244,14 +254,12 @@ impl Engine {
         h.selected = c;
         h.multi.clear();
         h.detail = None;
+        let diff_gen = self.begin_history_diff_read();
         let Some(c) = c else { return };
         let Some(r) = self.repo() else { return };
         let paths = r.paths.clone();
         let runner = self.runner.clone();
-        if let Some(t) = self.diff_task.take() {
-            t.abort();
-        }
-        self.diff_task = Some(self.spawn(
+        self.history_diff_task = Some(self.spawn(
             async move {
                 let p2 = paths.clone();
                 let info = tokio::task::spawn_blocking(move || history::commit_info(&p2, &c.to_string())).await.map_err(other)??;
@@ -259,6 +267,9 @@ impl Engine {
                 Ok::<_, GitError>((info, files))
             },
             move |e, r| {
+                if e.history_diff_gen != diff_gen {
+                    return;
+                }
                 let Some(h) = e.history_mut(id, generation) else { return };
                 if h.selected != Some(c) {
                     return;
@@ -301,7 +312,8 @@ impl Engine {
         let Some(entry) = d.files.get(i).cloned() else { return };
         d.selected_file = Some(i);
         d.diff = None;
-        let commit = d.info.id.clone();
+        let commit_oid = d.info.id.clone();
+        let commit = commit_oid.clone();
         let parent = d.info.parents.first().cloned();
         let runner = self.runner.clone();
         let opts = DiffOptions {
@@ -310,7 +322,8 @@ impl Engine {
             force_large: self.state.settings.diffs.large_diff_lines == 0,
         };
         let large = self.state.settings.diffs.large_diff_lines as usize;
-        self.spawn(
+        let diff_gen = self.begin_history_diff_read();
+        self.history_diff_task = Some(self.spawn(
             async move {
                 let old = (entry.old_path != entry.new_path).then_some(entry.old_path.as_str());
                 let mut fd = diff::commit_file_diff(&runner, &wd, &commit, parent.as_deref(), &entry.new_path, old, opts).await?;
@@ -322,8 +335,11 @@ impl Engine {
                 Ok::<_, GitError>((entry, fd))
             },
             move |e, r| {
+                if e.history_diff_gen != diff_gen {
+                    return;
+                }
                 let Some(d) = e.history_mut(id, generation).and_then(|h| h.detail.as_mut()) else { return };
-                if d.selected_file != Some(i) {
+                if d.selected_file != Some(i) || d.info.id != commit_oid {
                     return;
                 }
                 match r {
@@ -340,7 +356,7 @@ impl Engine {
                     Err(err) => tracing::warn!(error = %err.message, "commit diff failed"),
                 }
             },
-        );
+        ));
     }
 
     // --------------------------------------------------------- commit actions
@@ -354,9 +370,9 @@ impl Engine {
             "Creating branch",
             HelperPermissions::default(),
             move |ctx| async move { ops::create_branch(&ctx.runner, ctx.wd(), &name, Some(&start), checkout).await },
-            |e, r| {
+            |e, repo_id, r| {
                 if let Err(err) = r {
-                    e.error("Couldn't create the branch", &err)
+                    e.repo_error(repo_id, "Couldn't create the branch", &err)
                 }
             },
         );
@@ -367,9 +383,9 @@ impl Engine {
             "Creating tag",
             HelperPermissions::default(),
             move |ctx| async move { ops::create_tag(&ctx.runner, ctx.wd(), &name, &target, None).await },
-            |e, r| {
+            |e, repo_id, r| {
                 if let Err(err) = r {
-                    e.error("Couldn't create the tag", &err)
+                    e.repo_error(repo_id, "Couldn't create the tag", &err)
                 }
             },
         );
@@ -382,9 +398,13 @@ impl Engine {
             move |ctx| async move {
                 with_backup(&ctx, "Delete tag", vec![format!("refs/tags/{name}")], || ops::delete_tag(&ctx.runner, ctx.wd(), &name)).await.map(|_| ())
             },
-            |e, r| match r {
-                Ok(()) => e.load_backups(),
-                Err(err) => e.error("Couldn't delete the tag", &err),
+            |e, repo_id, r| match r {
+                Ok(()) => {
+                    if e.is_current(repo_id) {
+                        e.load_backups();
+                    }
+                }
+                Err(err) => e.repo_error(repo_id, "Couldn't delete the tag", &err),
             },
         );
     }
@@ -395,9 +415,10 @@ impl Engine {
 
     /// F5: operations start only on a clean tree; otherwise offer to stash.
     pub fn require_clean(&mut self, label: &str, then: Action) -> bool {
-        let dirty = self.repo().map(|r| r.status.files.iter().any(|f| f.kind != gh_rustop_git::status::ChangeKind::IndexOnly)).unwrap_or(false);
+        let Some(r) = self.repo() else { return true };
+        let dirty = r.status.files.iter().any(|f| f.kind != gh_rustop_git::status::ChangeKind::IndexOnly);
         if dirty {
-            self.state.prompt = Some(Prompt::StashBeforeOperation { label: label.to_string(), then: Box::new(then) });
+            self.set_prompt(Prompt::StashBeforeOperation { label: label.to_string(), then: Box::new(then) }, Some(r.id));
             return false;
         }
         true
@@ -424,7 +445,7 @@ impl Engine {
         })()
         .unwrap_or(false);
         if pushed {
-            self.state.prompt = Some(Prompt::RewritePushed { then: Box::new(then) });
+            self.set_prompt(Prompt::RewritePushed { then: Box::new(then) }, Some(r.id));
             return false;
         }
         true
@@ -439,7 +460,7 @@ impl Engine {
             "Reverting",
             HelperPermissions { editor: true, ..Default::default() },
             move |ctx| async move { with_backup(&ctx, "Revert", vec![branch], || ops::revert(&ctx.runner, ctx.wd(), &c)).await },
-            |e, r| e.after_rewrite(r, "Reverted the commit", "Couldn't revert the commit"),
+            |e, repo_id, r| e.after_rewrite(repo_id, r, "Reverted the commit", "Couldn't revert the commit"),
         );
     }
 
@@ -454,7 +475,7 @@ impl Engine {
                 })
                 .await
             },
-            |e, r| e.after_rewrite(r, "Reset the branch", "Couldn't reset"),
+            |e, repo_id, r| e.after_rewrite(repo_id, r, "Reset the branch", "Couldn't reset"),
         );
     }
 
@@ -472,7 +493,7 @@ impl Engine {
                 let plan = plans::reword(base, &commits, &c, &message);
                 with_backup(&ctx, "Reword", vec![branch], || rebase::run_plan(&ctx.runner, &ctx.paths, &ctx.exe, &plan)).await
             },
-            |e, r| e.after_rewrite(r, "Edited the commit message", "Couldn't edit the message"),
+            |e, repo_id, r| e.after_rewrite(repo_id, r, "Edited the commit message", "Couldn't edit the message"),
         );
     }
 
@@ -499,7 +520,7 @@ impl Engine {
                 let plan = plans::squash(base, &commits, &target, &sources, &message);
                 with_backup(&ctx, "Squash", vec![branch], || rebase::run_plan(&ctx.runner, &ctx.paths, &ctx.exe, &plan)).await
             },
-            |e, r| e.after_rewrite(r, "Squashed the commits", "Couldn't squash"),
+            |e, repo_id, r| e.after_rewrite(repo_id, r, "Squashed the commits", "Couldn't squash"),
         );
     }
 
@@ -529,30 +550,36 @@ impl Engine {
                 let plan = plans::reorder(base, &commits, &c, idx);
                 with_backup(&ctx, "Reorder", vec![branch], || rebase::run_plan(&ctx.runner, &ctx.paths, &ctx.exe, &plan)).await
             },
-            |e, r| e.after_rewrite(r, "Moved the commit", "Couldn't move the commit"),
+            |e, repo_id, r| e.after_rewrite(repo_id, r, "Moved the commit", "Couldn't move the commit"),
         );
     }
 
     /// Shared result handling for operations that rewrite the branch:
     /// conflicts lead into F5; success offers Undo.
-    pub fn after_rewrite(&mut self, r: Result<(gh_rustop_git::GitOutput, gh_rustop_git::backup::Backup), GitError>, ok: &str, fail: &str) {
-        self.load_backups();
+    pub fn after_rewrite(&mut self, repo_id: RepoId, r: Result<(gh_rustop_git::GitOutput, gh_rustop_git::backup::Backup), GitError>, ok: &str, fail: &str) {
+        if self.is_current(repo_id) {
+            self.load_backups();
+        }
         match r {
             Ok((_, b)) => {
-                if let Some(rs) = self.repo_mut() {
+                if let Some(rs) = self.repo_mut_if(repo_id) {
                     rs.undo = Some(UndoBanner::Rewrite { backup_id: b.id, label: ok.to_string() });
                 }
             }
             Err(err) if err.kind == GitErrorKind::MergeConflict || err.kind == GitErrorKind::RebaseInProgress => {
-                self.toast("There are conflicts to resolve");
+                if self.is_current(repo_id) {
+                    self.toast("There are conflicts to resolve");
+                }
             }
-            Err(err) => self.error(fail, &err),
+            Err(err) => self.repo_error(repo_id, fail, &err),
         }
     }
 
     // --------------------------------------------------------------- compare
 
     pub fn compare(&mut self, branch: Option<String>) {
+        self.compare_gen += 1;
+        let compare_gen = self.compare_gen;
         let Some(r) = self.repo_mut() else { return };
         let Some(branch) = branch else {
             r.compare = None;
@@ -571,30 +598,33 @@ impl Engine {
                 (ahead, behind)
             },
             move |e, (ahead, behind)| {
-                if let Some(c) = e.repo_mut().filter(|r| r.id == id).and_then(|r| r.compare.as_mut()).filter(|c| c.branch == branch) {
-                    c.ahead = Arc::new(ahead);
-                    c.behind = Arc::new(behind);
+                if e.is_current(id) && e.compare_gen == compare_gen {
+                    if let Some(c) = e.repo_mut_if(id).and_then(|r| r.compare.as_mut()).filter(|c| c.branch == branch) {
+                        c.ahead = Arc::new(ahead);
+                        c.behind = Arc::new(behind);
+                        e.preview_merge(branch, compare_gen);
+                    }
                 }
-                e.preview_merge(branch.clone());
             },
         );
     }
 
-    pub fn preview_merge(&mut self, branch: String) {
+    pub fn preview_merge(&mut self, branch: String, compare_gen: u64) {
         let Some(r) = self.repo() else { return };
+        if r.compare.as_ref().is_none_or(|c| c.branch != branch) {
+            return;
+        }
         let runner = self.runner.clone();
         let wd = r.paths.workdir.clone();
         let id = r.id;
         let b2 = branch.clone();
         self.spawn(async move { ops::merge_preview(&runner, &wd, &b2).await }, move |e, res| {
-            let Some(rs) = e.repo_mut().filter(|r| r.id == id) else { return };
+            if e.compare_gen != compare_gen {
+                return;
+            }
+            let Some(c) = e.repo_mut_if(id).and_then(|r| r.compare.as_mut()).filter(|c| c.branch == branch) else { return };
             match res {
-                Ok(p) => {
-                    let c = rs.compare.get_or_insert_with(|| CompareState { branch: branch.clone(), ..Default::default() });
-                    if c.branch == branch {
-                        c.preview = Some(p);
-                    }
-                }
+                Ok(p) => c.preview = Some(p),
                 Err(err) => tracing::warn!(error = %err.message, "merge preview failed"),
             }
         });

@@ -53,7 +53,12 @@ esac
 }
 
 fn setup(settings: Settings) -> Env {
+    setup_with(settings, false, |_, _| {})
+}
+
+fn setup_with(mut settings: Settings, helpers: bool, configure: impl FnOnce(&mut Settings, &Path)) -> Env {
     let home = tempfile::tempdir().unwrap();
+    configure(&mut settings, home.path());
     let cfg = home.path().join(".gitconfig");
     std::fs::write(
         &cfg,
@@ -76,7 +81,7 @@ fn setup(settings: Settings) -> Env {
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
     let ctrl = Controller::start_on(
         rt.handle().clone(),
-        ControllerConfig { dirs, exe, settings, settings_error: None, in_memory_db: true, git_env: env.clone(), helpers: false, os_integration: false },
+        ControllerConfig { dirs, exe, settings, settings_error: None, in_memory_db: true, git_env: env.clone(), helpers, os_integration: false },
         Arc::new(|| {}),
     );
     Env { _home: home, repo: std::fs::canonicalize(&repo).unwrap(), env, ctrl, _rt: rt }
@@ -508,7 +513,6 @@ fn stash_abort_keeps_symlink_target() {
 
 #[cfg(unix)]
 #[test]
-#[ignore = "review R-8: re-selecting a repo during a commit deletes its temp index and commits an empty tree"]
 fn reselecting_repo_during_commit_keeps_temp_index() {
     let e = setup(Settings::default());
     e.write("keep.txt", "keep me\n");
@@ -530,7 +534,6 @@ fn reselecting_repo_during_commit_keeps_temp_index() {
 
 #[cfg(unix)]
 #[test]
-#[ignore = "review R-9: a commit's completion acts on the repo selected when it finishes"]
 fn commit_completion_does_not_touch_other_repo() {
     let e = setup(Settings::default());
     let other = e.other_repo(&[("o.txt", "o\n")]);
@@ -541,6 +544,7 @@ fn commit_completion_does_not_touch_other_repo() {
     e.ctrl.send(Action::Commit { summary: "In A".into(), description: "".into(), amend: false, co_authors: vec![] });
     std::thread::sleep(Duration::from_millis(500));
     e.add_and_select(&other);
+    e.ctrl.send(Action::SaveDraft { summary: "Draft in B".into(), description: "Keep this".into() });
     e.wait_for_commit("In A");
     std::thread::sleep(Duration::from_millis(300));
     e._rt.block_on(e.ctrl.flush());
@@ -548,10 +552,14 @@ fn commit_completion_does_not_touch_other_repo() {
     let r = s.repo.as_ref().unwrap();
     assert_eq!(r.paths.workdir, other, "still on B");
     assert!(r.undo.is_none(), "A's Undo banner was attached to B: {:?}", r.undo);
+    assert_eq!(r.draft, ("Draft in B".into(), "Keep this".into()));
+    assert!(r.message_restore.is_none());
+    e.select_path(&e.repo);
+    e.select_path(&other);
+    assert_eq!(e.ctrl.snapshot().repo.as_ref().unwrap().draft, ("Draft in B".into(), "Keep this".into()));
 }
 
 #[test]
-#[ignore = "review R-16: confirming 'discard without backup' after a repo switch discards in the new repo"]
 fn discard_prompt_does_not_follow_repo_switch() {
     let e = setup(Settings::default());
     let other = e.other_repo(&[("notes.txt", "B committed\n")]);
@@ -568,4 +576,289 @@ fn discard_prompt_does_not_follow_repo_switch() {
     e.ctrl.send(Action::ConfirmPrompt { dont_ask_again: false });
     e.idle();
     assert_eq!(std::fs::read_to_string(other.join("notes.txt")).unwrap(), "B precious edit\n", "B's file was discarded without backup");
+}
+
+// ------------------------------------------------------------------
+// Phase 1A: per-repo FIFO write queue.
+
+impl Env {
+    fn busy_label(&self) -> Option<String> {
+        self._rt.block_on(self.ctrl.flush());
+        self.ctrl.snapshot().repo.as_ref().and_then(|r| r.busy.as_ref().map(|b| b.label.clone()))
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn back_to_back_ops_run_in_order_and_stay_busy() {
+    let e = setup(Settings::default());
+    e.open();
+    e.slow_pre_commit_hook(2);
+    e.write("a.txt", "changed\n");
+    e.refresh();
+    e.ctrl.send(Action::Commit { summary: "c1".into(), description: "".into(), amend: false, co_authors: vec![] });
+    e.ctrl.send(Action::Commit { summary: "c2".into(), description: "".into(), amend: true, co_authors: vec![] });
+    e.wait_for_commit("c1");
+    // c1's completion must not clear the indicator while c2 still runs.
+    std::thread::sleep(Duration::from_millis(300));
+    assert_eq!(e.busy_label().as_deref(), Some("Amending"), "busy cleared while the amend is still running");
+    e.wait_for_commit("c2");
+    e.idle();
+    // FIFO: the amend rewrote c1, not "first".
+    assert_eq!(e.git(&["log", "--format=%s"]), "c2\nfirst\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn reselecting_repo_during_op_keeps_busy() {
+    let e = setup(Settings::default());
+    let other = e.other_repo(&[("o.txt", "o\n")]);
+    e.open();
+    e.slow_pre_commit_hook(3);
+    e.write("a.txt", "changed\n");
+    e.refresh();
+    e.ctrl.send(Action::Commit { summary: "slow".into(), description: "".into(), amend: false, co_authors: vec![] });
+    std::thread::sleep(Duration::from_millis(500));
+    e.add_and_select(&other);
+    assert_eq!(e.busy_label(), None, "A's op shows on B");
+    e.select_path(&e.repo);
+    assert_eq!(e.busy_label().as_deref(), Some("Committing"), "busy lost on reselect");
+    e.wait_for_commit("slow");
+    e.idle();
+}
+
+#[cfg(unix)]
+#[test]
+fn remove_repo_waits_for_running_commit_and_deletes_discards() {
+    let e = setup(Settings::default());
+    e.open();
+    let id = e.ctrl.snapshot().repos[0].record.id;
+    e.write("a.txt", "precious edit\n");
+    e.refresh();
+    e.ctrl.send(Action::DiscardFiles(vec!["a.txt".into()]));
+    e.idle();
+    let discards = e._home.path().join("data").join("discarded").join(id.to_string());
+    assert!(discards.is_dir(), "no discard backup at {}", discards.display());
+
+    e.slow_pre_commit_hook(2);
+    e.write("a.txt", "changed\n");
+    e.refresh();
+    e.ctrl.send(Action::Commit { summary: "in flight".into(), description: "".into(), amend: false, co_authors: vec![] });
+    std::thread::sleep(Duration::from_millis(500));
+    e.ctrl.send(Action::RemoveRepo { id, move_to_trash: false });
+    std::thread::sleep(Duration::from_millis(500));
+    e._rt.block_on(e.ctrl.flush());
+    assert!(e.ctrl.snapshot().repos.is_empty());
+    assert!(discards.is_dir(), "removal ran before the commit finished");
+    e.wait_for_commit("in flight");
+    let start = std::time::Instant::now();
+    while discards.exists() && start.elapsed() < T {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert!(!discards.exists(), "discard backups left behind");
+}
+
+// ------------------------------------------------------------------
+// Phase 1B: repo-scoped completions and prompts.
+
+#[cfg(unix)]
+fn write_executable(path: &Path, script: &str) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::write(path, script).unwrap();
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+fn wait_for_path(path: &Path) {
+    let start = std::time::Instant::now();
+    while !path.exists() && start.elapsed() < T {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert!(path.exists(), "{} never appeared", path.display());
+}
+
+#[cfg(unix)]
+fn with_git_wrapper(script: &str) -> Env {
+    let e = setup_with(Settings::default(), false, |settings, home| {
+        let wrapper = home.join("git-wrapper");
+        write_executable(&wrapper, script);
+        settings.git.path = Some(wrapper);
+    });
+    e.open();
+    e.wait("Git wrapper configured", |s| s.git.path.as_ref().is_some_and(|path| path.ends_with("git-wrapper")));
+    e
+}
+
+#[cfg(unix)]
+#[test]
+fn stash_and_continue_stays_with_its_repo() {
+    let e = with_git_wrapper(
+        r#"#!/bin/sh
+case " $* " in
+  *" stash push "*)
+    if [ -f .git/pause-stash ]; then
+      touch .git/stash-started
+      while [ ! -f .git/resume-stash ]; do sleep 0.01; done
+      git "$@"
+      rc=$?
+      touch .git/stash-done
+      exit "$rc"
+    fi
+    ;;
+esac
+exec git "$@"
+"#,
+    );
+    let other = e.other_repo(&[]);
+    git(&e.env, &other, &["switch", "-c", "feature"]);
+    git(&e.env, &other, &["commit", "-q", "--allow-empty", "-m", "feature"]);
+    git(&e.env, &other, &["switch", "main"]);
+    let other_head = git(&e.env, &other, &["rev-parse", "HEAD"]);
+    e.add_and_select(&other);
+    e.select_path(&e.repo);
+    e.git(&["branch", "feature"]);
+    e.write(".git/pause-stash", "");
+    e.write("a.txt", "dirty\n");
+    e.ctrl.send(Action::RefreshStatus);
+    e.wait("dirty repo", |s| s.repo.as_ref().is_some_and(|r| r.status.is_dirty()));
+    e.ctrl.send(Action::MergeBranch { branch: "feature".into(), squash: false });
+    e.wait("stash offered", |s| matches!(s.prompt, Some(Prompt::StashBeforeOperation { .. })));
+    e.ctrl.send(Action::ConfirmPrompt { dont_ask_again: false });
+    wait_for_path(&e.repo.join(".git/stash-started"));
+    e.select_path(&other);
+    e.write(".git/resume-stash", "");
+    wait_for_path(&e.repo.join(".git/stash-done"));
+    assert!(e.git(&["stash", "list"]).contains("!!gh-rustop<main>"));
+    // Stay on `other` while A's completion runs, then confirm `other` wasn't merged.
+    e.idle();
+    assert_eq!(git(&e.env, &other, &["rev-parse", "HEAD"]), other_head);
+}
+
+#[cfg(unix)]
+#[test]
+fn helper_ipc_answer_promotes_queued_repo_prompt() {
+    use gh_rustop_state::platform::ipc::{HelperRequest, HelperResponse, read_msg, write_msg};
+    use std::os::unix::net::UnixStream;
+
+    let e = setup_with(Settings::default(), true, |settings, _| {
+        settings.behaviour.switch_changes = store::settings::SwitchChanges::Ask;
+    });
+    e.git(&["branch", "feature"]);
+    e.open();
+    write_executable(
+        &e.repo.join(".git/hooks/pre-commit"),
+        r#"#!/bin/sh
+printf '%s\n%s\n' "$GH_RUSTOP_HELPER_ENDPOINT" "$GH_RUSTOP_HELPER_TOKEN" > .git/helper-env.tmp
+mv .git/helper-env.tmp .git/helper-env
+attempts=0
+while [ ! -f .git/resume-commit ] && [ "$attempts" -lt 1000 ]; do
+  sleep 0.01
+  attempts=$((attempts + 1))
+done
+"#,
+    );
+    e.write("a.txt", "change\n");
+    e.ctrl.send(Action::RefreshStatus);
+    e.wait("dirty repo", |s| s.repo.as_ref().is_some_and(|r| r.status.is_dirty()));
+    e.ctrl.send(Action::Commit { summary: "helper test".into(), description: String::new(), amend: false, co_authors: vec![] });
+    wait_for_path(&e.repo.join(".git/helper-env"));
+    let credentials = e.read(".git/helper-env");
+    let mut lines = credentials.lines();
+    let mut stream = UnixStream::connect(lines.next().unwrap()).unwrap();
+    stream.set_read_timeout(Some(T)).unwrap();
+    let request = HelperRequest::Askpass { prompt: "Git question".into() };
+    write_msg(&mut stream, &serde_json::json!({ "token": lines.next().unwrap(), "request": request })).unwrap();
+    e.wait("helper prompt", |s| matches!(s.prompt, Some(Prompt::Askpass { .. })));
+    let Some(Prompt::Askpass { request_id, .. }) = e.ctrl.snapshot().prompt else { panic!("helper prompt missing") };
+    e.ctrl.send(Action::SwitchBranch("feature".into()));
+    e.ctrl.send(Action::AnswerAskpass { request_id, answer: Some("answer".into()) });
+    assert_eq!(read_msg::<_, HelperResponse>(&mut stream).unwrap(), HelperResponse::Text("answer".into()));
+    e.wait("queued switch prompt", |s| matches!(s.prompt, Some(Prompt::SwitchWithChanges { .. })));
+    e.write(".git/resume-commit", "");
+    e.wait_for_commit("helper test");
+}
+
+#[test]
+fn init_repo_runs_publish_after_opening() {
+    let e = setup(Settings::default());
+    let path = e._home.path().join("new-repo");
+    e.ctrl.send(Action::InitRepo {
+        path: path.clone(),
+        readme: true,
+        gitignore: None,
+        license: None,
+        publish: Some(PublishOptions { name: "new-repo".into(), description: String::new(), private: true, org: None }),
+    });
+    // Reaching the publish path on the opened repo gives the sign-in error without making a network call.
+    e.wait("publish requested after open", |s| {
+        s.repo.as_ref().is_some_and(|r| r.paths.workdir.ends_with("new-repo"))
+            && s.errors.iter().any(|e| e.title == "Couldn't publish" && e.fix == Some(ErrorFix::SignInAgain))
+    });
+    assert_eq!(git(&e.env, &path, &["log", "-1", "--format=%s"]).trim(), "Initial commit");
+}
+
+#[cfg(unix)]
+#[test]
+fn closing_compare_during_preview_does_not_reopen_it() {
+    let e = with_git_wrapper(
+        r#"#!/bin/sh
+case " $* " in
+  *" merge-tree "*)
+    touch .git/preview-started
+    while [ ! -f .git/resume-preview ]; do sleep 0.01; done
+    git "$@"
+    result=$?
+    touch .git/preview-completed
+    exit "$result"
+    ;;
+esac
+exec git "$@"
+"#,
+    );
+    e.ctrl.send(Action::CreateBranchFrom { name: "feature".into(), oid: e.git(&["rev-parse", "HEAD"]).trim().into(), checkout: false });
+    e.wait("feature loaded", |s| s.repo.as_ref().is_some_and(|r| r.branches.iter().any(|b| b.name == "feature")));
+    e.ctrl.send(Action::Compare(Some("feature".into())));
+    wait_for_path(&e.repo.join(".git/preview-started"));
+    e.ctrl.send(Action::Compare(None));
+    e.wait("compare closed", |s| s.repo.as_ref().is_some_and(|r| r.compare.is_none()));
+    e.write(".git/resume-preview", "");
+    wait_for_path(&e.repo.join(".git/preview-completed"));
+    e.idle();
+    assert!(e.ctrl.snapshot().repo.as_ref().unwrap().compare.is_none());
+}
+
+#[cfg(unix)]
+#[test]
+fn switching_repos_rejects_the_previous_refs_snapshot() {
+    let e = with_git_wrapper(
+        r#"#!/bin/sh
+case " $* " in
+  *" log -g "*" refs/stash "*)
+    if mv .git/pause-refs .git/refs-started 2>/dev/null; then
+      attempts=0
+      while [ ! -f .git/resume-refs ] && [ "$attempts" -lt 500 ]; do
+        sleep 0.01
+        attempts=$((attempts + 1))
+      done
+    fi
+    ;;
+esac
+exec git "$@"
+"#,
+    );
+    let other = e.other_repo(&[]);
+    e.add_and_select(&other);
+    e.select_path(&e.repo);
+    e.wait("refs loaded", |s| s.repo.as_ref().is_some_and(|r| !r.branches.is_empty()));
+    e.write(".git/pause-refs", "");
+    e.ctrl.send(Action::CreateTag { name: "refresh-refs".into(), oid: e.git(&["rev-parse", "HEAD"]).trim().into() });
+    wait_for_path(&e.repo.join(".git/refs-started"));
+    e.select_path(&other);
+    e.git(&["branch", "new-ref"]);
+    e.select_path(&e.repo);
+    let has_new_ref = |s: &AppState| s.repo.as_ref().is_some_and(|r| r.branches.iter().any(|b| b.name == "new-ref"));
+    e.wait("new refs snapshot", has_new_ref);
+    e.write(".git/resume-refs", "");
+    e.idle();
+    assert!(has_new_ref(&e.ctrl.snapshot()));
 }

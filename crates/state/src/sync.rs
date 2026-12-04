@@ -7,6 +7,7 @@ use gh_rustop_git::errors::{GitError, GitErrorKind, SuggestedFix};
 use gh_rustop_git::ops::{self, PullMode, PushOptions};
 use gh_rustop_git::{ObjectId, backup, history};
 use gh_rustop_platform::ipc::HelperPermissions;
+use gh_rustop_store::RepoId;
 use gh_rustop_store::settings::PullStrategy;
 
 use crate::Action;
@@ -62,8 +63,8 @@ impl Engine {
                 }
                 Ok(())
             },
-            move |e, r| {
-                if let Some(rs) = e.repo_mut() {
+            move |e, repo_id, r| {
+                if let Some(rs) = e.repo_mut_if(repo_id) {
                     rs.last_fetch = Some(Instant::now());
                     match &r {
                         Ok(()) => rs.fetch_failures = 0,
@@ -71,11 +72,15 @@ impl Engine {
                     }
                 }
                 match r {
-                    Ok(()) => e.refresh_pull_requests(false),
-                    Err(err) if user => e.network_error("Couldn't fetch", &err),
+                    Ok(()) => {
+                        if e.is_current(repo_id) {
+                            e.refresh_pull_requests(false);
+                        }
+                    }
+                    Err(err) if user => e.network_error(repo_id, "Couldn't fetch", &err),
                     Err(err) => {
                         if err.kind == GitErrorKind::AuthenticationFailed && e.token.is_some() {
-                            e.network_error("Couldn't fetch", &err);
+                            e.network_error(repo_id, "Couldn't fetch", &err);
                         } else {
                             tracing::info!(error = %err.message, "background fetch failed");
                         }
@@ -86,8 +91,12 @@ impl Engine {
     }
 
     /// Auth failures offer "Sign in again" for github.com (§8.3).
-    pub fn network_error(&mut self, title: &str, err: &GitError) {
-        if err.kind == GitErrorKind::AuthenticationFailed && self.repo().map(|r| r.is_github).unwrap_or(false) {
+    pub fn network_error(&mut self, repo_id: RepoId, title: &str, err: &GitError) {
+        let is_github = self.repo_if(repo_id).map_or_else(
+            || self.state.repo_entry(repo_id).is_some_and(|entry| entry.record.remote_keys.iter().any(|k| k.starts_with("github.com/"))),
+            |r| r.is_github,
+        );
+        if err.kind == GitErrorKind::AuthenticationFailed && is_github {
             let id = self.id();
             self.state.errors.push(ErrorBanner {
                 id,
@@ -97,7 +106,7 @@ impl Engine {
                 fix: Some(ErrorFix::SignInAgain),
             });
         } else {
-            self.error(title, err);
+            self.repo_error(repo_id, title, err);
         }
     }
 
@@ -141,7 +150,7 @@ impl Engine {
                         (None, _, PullStrategy::Merge) => PullMode::Merge,
                         (None, _, PullStrategy::Rebase) => PullMode::Rebase,
                         (None, _, PullStrategy::Ask) => {
-                            self.state.prompt = Some(Prompt::PullDiverged);
+                            self.set_prompt(Prompt::PullDiverged, Some(id));
                             return;
                         }
                     }
@@ -168,21 +177,23 @@ impl Engine {
                     ops::pull(&ctx.runner, ctx.wd(), &remote, &up_branch, mode, progress, &net).await
                 }
             },
-            move |e, r| {
-                if mode == PullMode::Rebase {
+            move |e, repo_id, r| {
+                if mode == PullMode::Rebase && e.is_current(repo_id) {
                     e.load_backups();
                 }
                 match r {
                     Ok(()) => {
-                        if let Some(rs) = e.repo_mut() {
+                        if let Some(rs) = e.repo_mut_if(repo_id) {
                             rs.last_fetch = Some(Instant::now());
+                            e.refresh_pull_requests(false);
                         }
-                        e.refresh_pull_requests(false);
                     }
                     Err(err) if err.kind == GitErrorKind::MergeConflict || err.kind == GitErrorKind::RebaseInProgress => {
-                        e.toast("There are conflicts to resolve")
+                        if e.is_current(repo_id) {
+                            e.toast("There are conflicts to resolve");
+                        }
                     }
-                    Err(err) => e.network_error("Couldn't pull", &err),
+                    Err(err) => e.network_error(repo_id, "Couldn't pull", &err),
                 }
             },
         );
@@ -218,9 +229,13 @@ impl Engine {
             "Pushing",
             net_perms(true),
             move |ctx| async move { ops::push(&ctx.runner, ctx.wd(), &remote, &local, &up_branch, &PushOptions::default(), progress, &net).await },
-            |e, r| match r {
-                Ok(_) => e.refresh_pull_requests(false),
-                Err(err) => e.network_error("Couldn't push", &err),
+            |e, repo_id, r| match r {
+                Ok(_) => {
+                    if e.is_current(repo_id) {
+                        e.refresh_pull_requests(false);
+                    }
+                }
+                Err(err) => e.network_error(repo_id, "Couldn't push", &err),
             },
         );
     }
@@ -231,6 +246,7 @@ impl Engine {
         let Some(head) = r.head.as_ref().and_then(|h| h.oid()).and_then(|o| ObjectId::from_hex(o.as_bytes()).ok()) else { return };
         let Ok(up) = ObjectId::from_hex(upstream_oid.as_bytes()) else { return };
         let paths = r.paths.clone();
+        let repo_id = r.id;
         self.spawn_blocking(
             move || {
                 let ids = history::commits_between(&paths, up, head, 50).unwrap_or_default();
@@ -243,8 +259,11 @@ impl Engine {
                     .collect::<Vec<_>>()
             },
             move |e, overwritten| {
+                if !e.is_current(repo_id) {
+                    return;
+                }
                 if e.state.settings.behaviour.confirm_force_push || !overwritten.is_empty() {
-                    e.state.prompt = Some(Prompt::ForcePush { upstream_oid, overwritten });
+                    e.set_prompt(Prompt::ForcePush { upstream_oid, overwritten }, Some(repo_id));
                 } else {
                     e.force_push(upstream_oid);
                 }
@@ -287,18 +306,24 @@ impl Engine {
                 }
                 r.map(|_| None)
             },
-            |e, r| {
-                e.load_backups();
+            |e, repo_id, r| {
+                if e.is_current(repo_id) {
+                    e.load_backups();
+                }
                 match r {
                     Ok(None) => {
                         e.toast("Force pushed");
-                        e.refresh_pull_requests(false);
+                        if e.is_current(repo_id) {
+                            e.refresh_pull_requests(false);
+                        }
                     }
                     Ok(Some(new_up)) => {
-                        e.toast("Someone pushed new commits meanwhile. Check them before force pushing.");
-                        e.prompt_force_push(new_up);
+                        if e.is_current(repo_id) {
+                            e.toast("Someone pushed new commits meanwhile. Check them before force pushing.");
+                            e.prompt_force_push(new_up);
+                        }
                     }
-                    Err(err) => e.network_error("Couldn't force push", &err),
+                    Err(err) => e.network_error(repo_id, "Couldn't force push", &err),
                 }
             },
         );
@@ -334,19 +359,24 @@ impl Engine {
                 let opts = PushOptions { set_upstream: true, force_with_lease: None };
                 ops::push(&ctx.runner, ctx.wd(), &remote, &branch, &branch, &opts, progress, &net).await
             },
-            move |e, r| match r {
-                Ok(_) => {
+            move |e, repo_id, r| match r {
+                Ok(_) if e.is_current(repo_id) => {
                     e.state.errors.retain(|x| !matches!(x.fix, Some(ErrorFix::Git(SuggestedFix::PublishBranch, _))));
                     if let Some(a) = then {
                         // Refs must be re-read before the follow-up runs.
                         let tx = e.tx.clone();
                         tokio::spawn(async move {
                             tokio::time::sleep(std::time::Duration::from_millis(200)).await;
-                            let _ = tx.send(crate::controller::Msg::Action(a));
+                            let _ = tx.send(crate::controller::Msg::Apply(Box::new(move |e| {
+                                if e.is_current(repo_id) {
+                                    e.handle(a);
+                                }
+                            })));
                         });
                     }
                 }
-                Err(err) => e.network_error("Couldn't publish the branch", &err),
+                Ok(_) => {}
+                Err(err) => e.network_error(repo_id, "Couldn't publish the branch", &err),
             },
         );
     }

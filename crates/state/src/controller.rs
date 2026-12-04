@@ -2,18 +2,20 @@
 //! publishes snapshots. All state changes happen on one task, so handlers
 //! never race; background work sends its results back as closures.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
-use gh_rustop_git::errors::{GitError, GitErrorKind};
+use gh_rustop_git::errors::{GitError, GitErrorKind, SuggestedFix};
 use gh_rustop_git::runner::{GitRunner, HelperConfig};
 use gh_rustop_github::GitHub;
 use gh_rustop_platform::dirs::AppDirs;
 use gh_rustop_platform::ipc::{HelperPermissions, HelperRequest, HelperResponse, HelperServer, TokenGuard};
-use gh_rustop_store::{Settings, Store};
+use gh_rustop_store::{RepoId, Settings, Store};
 use parking_lot::RwLock;
 use tokio::sync::mpsc;
 use tokio::task::AbortHandle;
@@ -22,6 +24,37 @@ use crate::Action;
 use crate::model::*;
 
 pub(crate) type Apply = Box<dyn FnOnce(&mut Engine) + Send>;
+pub(crate) type OnRepoOpen = Box<dyn FnOnce(&mut Engine, RepoId) + Send>;
+
+/// A queued write: runs to completion, then hands back its result handler.
+type Job = Pin<Box<dyn Future<Output = Apply> + Send>>;
+
+/// Which write queue a job runs on (§5.3). Repos are keyed by their common
+/// Git dir, so linked worktrees share one queue.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum QueueKey {
+    Repo(PathBuf),
+    /// `git config --global` writes.
+    GlobalConfig,
+}
+
+/// One queued or running write. The front entry is the running one.
+#[derive(Debug, Clone)]
+pub(crate) struct Pending {
+    pub seq: u64,
+    pub repo_id: Option<RepoId>,
+    /// `None` for silent maintenance writes (no busy indicator).
+    pub label: Option<String>,
+    pub started: Instant,
+    pub progress: Option<gh_rustop_git::progress::Progress>,
+}
+
+/// A FIFO write queue: a worker task runs jobs one at a time, in the order
+/// they were enqueued on the engine task.
+pub(crate) struct WriteQueue {
+    tx: mpsc::UnboundedSender<(u64, Job)>,
+    pending: VecDeque<Pending>,
+}
 
 pub(crate) enum Msg {
     Action(Action),
@@ -50,6 +83,7 @@ pub struct Controller {
     tx: mpsc::UnboundedSender<Msg>,
     shared: Arc<RwLock<Arc<AppState>>>,
     runtime: tokio::runtime::Handle,
+    next_helper_id: Arc<AtomicU64>,
     _rt: Option<Arc<tokio::runtime::Runtime>>,
 }
 
@@ -76,7 +110,7 @@ impl Controller {
             let _ = cfg.dirs.ensure();
             Store::open(&cfg.dirs.database()).or_else(|_| Store::open_in_memory()).expect("database")
         };
-        let ctrl = Self { tx: tx.clone(), shared: shared.clone(), runtime: runtime.clone(), _rt: None };
+        let ctrl = Self { tx: tx.clone(), shared: shared.clone(), runtime: runtime.clone(), next_helper_id: Arc::default(), _rt: None };
         let helper = if cfg.helpers {
             let h = ctrl.clone();
             HelperServer::start(Arc::new(move |req| h.helper_request(req))).ok()
@@ -96,10 +130,27 @@ impl Controller {
             shared,
             notify,
             queues: HashMap::new(),
+            repo_common_dirs: HashMap::new(),
+            cleaned_git_dirs: HashSet::new(),
+            next_seq: 0,
             status_task: None,
+            refs_task: None,
             diff_task: None,
+            history_diff_task: None,
             search_task: None,
             search_cancel: None,
+            open_gen: 0,
+            opening_repo: None,
+            pending_open_callbacks: Vec::new(),
+            refs_gen: 0,
+            status_gen: 0,
+            diff_gen: 0,
+            history_diff_gen: 0,
+            backups_gen: 0,
+            search_gen: 0,
+            identity_gen: 0,
+            co_authors_gen: 0,
+            compare_gen: 0,
             github: GitHub::new(None),
             token: None,
             helper,
@@ -107,6 +158,8 @@ impl Controller {
             dirs: cfg.dirs,
             next_id: 1,
             pending_helpers: HashMap::new(),
+            prompt_repo: None,
+            prompt_queue: VecDeque::new(),
             watcher: None,
             refresh_scheduled: false,
             tick_task: None,
@@ -137,9 +190,17 @@ impl Controller {
     /// Called on the helper endpoint's thread; blocks until the user answers.
     fn helper_request(&self, req: HelperRequest) -> HelperResponse {
         let (rtx, rrx) = std::sync::mpsc::channel();
-        let req2 = req.clone();
-        let _ = self.tx.send(Msg::Apply(Box::new(move |e: &mut Engine| e.on_helper_request(req2, rtx))));
-        rrx.recv_timeout(Duration::from_secs(600)).unwrap_or(HelperResponse::Cancelled)
+        let id = self.next_helper_id.fetch_add(1, Ordering::Relaxed);
+        let _ = self.tx.send(Msg::Apply(Box::new(move |e: &mut Engine| e.on_helper_request(id, req, rtx))));
+        match rrx.recv_timeout(Duration::from_secs(600)) {
+            Ok(response) => response,
+            Err(err) => {
+                if err == std::sync::mpsc::RecvTimeoutError::Timeout {
+                    let _ = self.tx.send(Msg::Apply(Box::new(move |e: &mut Engine| e.answer_helper(id, HelperResponse::Cancelled))));
+                }
+                HelperResponse::Cancelled
+            }
+        }
     }
 
     /// Waits until the controller has processed everything sent so far
@@ -173,18 +234,40 @@ pub(crate) struct Engine {
     pub tx: mpsc::UnboundedSender<Msg>,
     shared: Arc<RwLock<Arc<AppState>>>,
     notify: Arc<dyn Fn() + Send + Sync>,
-    queues: HashMap<PathBuf, Arc<tokio::sync::Mutex<()>>>,
+    queues: HashMap<QueueKey, WriteQueue>,
+    /// Cached `common_dir` of each repo, for queueing writes to repos that
+    /// aren't selected.
+    pub repo_common_dirs: HashMap<RepoId, PathBuf>,
+    /// Git dirs whose stale temp indexes were cleaned this session.
+    pub cleaned_git_dirs: HashSet<PathBuf>,
+    next_seq: u64,
     pub status_task: Option<AbortHandle>,
+    pub refs_task: Option<AbortHandle>,
     pub diff_task: Option<AbortHandle>,
+    pub history_diff_task: Option<AbortHandle>,
     pub search_task: Option<AbortHandle>,
     pub search_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    pub open_gen: u64,
+    pub opening_repo: Option<RepoId>,
+    pub pending_open_callbacks: Vec<OnRepoOpen>,
+    pub refs_gen: u64,
+    pub status_gen: u64,
+    pub diff_gen: u64,
+    pub history_diff_gen: u64,
+    pub backups_gen: u64,
+    pub search_gen: u64,
+    pub identity_gen: u64,
+    pub co_authors_gen: u64,
+    pub compare_gen: u64,
     pub github: GitHub,
     pub token: Option<String>,
     pub helper: Option<HelperServer>,
     pub exe: PathBuf,
     pub dirs: AppDirs,
     pub next_id: u64,
-    pub pending_helpers: HashMap<u64, std::sync::mpsc::Sender<HelperResponse>>,
+    pending_helpers: HashMap<u64, std::sync::mpsc::Sender<HelperResponse>>,
+    pub prompt_repo: Option<RepoId>,
+    pub prompt_queue: VecDeque<(Prompt, Option<RepoId>)>,
     pub watcher: Option<crate::watch::RepoWatcher>,
     pub refresh_scheduled: bool,
     pub tick_task: Option<AbortHandle>,
@@ -196,6 +279,14 @@ pub(crate) struct Engine {
     pub os_integration: bool,
     pub followup_attempts: HashMap<i64, u32>,
     dirty: bool,
+}
+
+impl Drop for Engine {
+    fn drop(&mut self) {
+        for (_, reply) in self.pending_helpers.drain() {
+            let _ = reply.send(HelperResponse::Cancelled);
+        }
+    }
 }
 
 /// Everything a background Git operation needs, cheap to clone.
@@ -266,8 +357,89 @@ impl Engine {
         self.spawn(async move { tokio::task::spawn_blocking(f).await.expect("blocking task") }, apply)
     }
 
-    pub fn queue_for(&mut self, common_dir: &Path) -> Arc<tokio::sync::Mutex<()>> {
-        self.queues.entry(common_dir.to_path_buf()).or_default().clone()
+    /// Queues a write on `key` (§5.3). Jobs on one key run strictly in the
+    /// order they're enqueued; `apply` then runs on the engine task. A
+    /// labelled job shows as the repo's busy indicator while queued/running.
+    pub fn enqueue_write<T: Send + 'static>(
+        &mut self,
+        key: QueueKey,
+        repo_id: Option<RepoId>,
+        label: Option<&str>,
+        fut: impl Future<Output = T> + Send + 'static,
+        apply: impl FnOnce(&mut Engine, T) + Send + 'static,
+    ) {
+        self.next_seq += 1;
+        let seq = self.next_seq;
+        let job: Job = Box::pin(async move {
+            let t = fut.await;
+            Box::new(move |e: &mut Engine| apply(e, t)) as Apply
+        });
+        let etx = self.tx.clone();
+        let q = self.queues.entry(key.clone()).or_insert_with(|| WriteQueue { tx: spawn_queue_worker(key, etx), pending: VecDeque::new() });
+        q.pending.push_back(Pending { seq, repo_id, label: label.map(String::from), started: Instant::now(), progress: None });
+        if q.tx.send((seq, job)).is_err() {
+            // The worker is gone (runtime shutting down): forget the job.
+            q.pending.retain(|p| p.seq != seq);
+        }
+        self.sync_busy();
+    }
+
+    /// A queued job finished (or panicked): drop its entry, and the queue
+    /// itself once empty so its worker exits.
+    pub(crate) fn finish_write(&mut self, key: &QueueKey, seq: u64) {
+        if let Some(q) = self.queues.get_mut(key) {
+            q.pending.retain(|p| p.seq != seq);
+            if q.pending.is_empty() {
+                self.queues.remove(key);
+            }
+        }
+        self.sync_busy();
+    }
+
+    /// Derives the selected repo's busy indicator from its write queue.
+    pub(crate) fn sync_busy(&mut self) {
+        let Some(r) = self.state.repo.as_deref_mut() else { return };
+        let key = QueueKey::Repo(r.paths.common_dir.clone());
+        r.busy = self.queues.get(&key).and_then(|q| q.pending.iter().find(|p| p.label.is_some())).map(|p| Busy {
+            label: p.label.clone().unwrap_or_default(),
+            progress: p.progress.clone(),
+            started: p.started,
+        });
+    }
+
+    /// The repo's common Git dir (its queue key), cached.
+    pub fn common_dir_of(&mut self, id: RepoId) -> Option<PathBuf> {
+        if let Some(d) = self.repo_common_dirs.get(&id) {
+            return Some(d.clone());
+        }
+        let d = match self.state.repo.as_ref().filter(|r| r.id == id) {
+            Some(r) => r.paths.common_dir.clone(),
+            None => {
+                let entry = self.state.repo_entry(id)?;
+                gh_rustop_git::repo::open(&entry.record.path).ok()?.common_dir
+            }
+        };
+        self.repo_common_dirs.insert(id, d.clone());
+        Some(d)
+    }
+
+    /// Runs blocking work on `key`'s queue when known, else off-queue.
+    pub fn write_blocking<T: Send + 'static>(
+        &mut self,
+        key: Option<QueueKey>,
+        repo_id: Option<RepoId>,
+        label: Option<&str>,
+        f: impl FnOnce() -> Result<T, String> + Send + 'static,
+        apply: impl FnOnce(&mut Engine, Result<T, String>) + Send + 'static,
+    ) {
+        match key {
+            Some(key) => {
+                self.enqueue_write(key, repo_id, label, async move { tokio::task::spawn_blocking(f).await.unwrap_or_else(|e| Err(e.to_string())) }, apply)
+            }
+            None => {
+                self.spawn_blocking(f, apply);
+            }
+        }
     }
 
     pub fn op_ctx(&self) -> Option<OpCtx> {
@@ -303,52 +475,54 @@ impl Engine {
         label: &str,
         perms: HelperPermissions,
         f: F,
-        done: impl FnOnce(&mut Engine, Result<T, GitError>) + Send + 'static,
+        done: impl FnOnce(&mut Engine, RepoId, Result<T, GitError>) + Send + 'static,
     ) where
         F: FnOnce(OpCtx) -> Fut + Send + 'static,
         Fut: Future<Output = Result<T, GitError>> + Send + 'static,
     {
         let Some(mut ctx) = self.op_ctx() else { return };
+        let refresh_runner = self.runner.clone();
+        let wd = ctx.paths.workdir.clone();
         let (runner, guard) = self.helper_runner(perms);
         ctx.runner = runner;
-        let queue = self.queue_for(&ctx.paths.common_dir.clone());
+        let common_dir = ctx.paths.common_dir.clone();
         let repo_id = ctx.repo_id;
-        if let Some(r) = self.state.repo.as_mut() {
-            r.busy = Some(Busy { label: label.to_string(), progress: None, started: Instant::now() });
-        }
+        self.repo_common_dirs.insert(repo_id, common_dir.clone());
         let label = label.to_string();
-        self.spawn(
+        let label2 = label.clone();
+        self.enqueue_write(
+            QueueKey::Repo(common_dir),
+            Some(repo_id),
+            Some(&label),
             async move {
-                let _lock = queue.lock().await;
                 let r = f(ctx).await;
                 drop(guard);
+                // Inside the queue, so it can't race the next write's index.lock.
+                gh_rustop_git::commit::refresh_index(&refresh_runner, &wd).await;
                 r
             },
             move |e, r| {
-                if let Some(repo) = e.state.repo.as_mut() {
-                    if repo.id == repo_id {
-                        repo.busy = None;
-                    }
-                }
                 if let Err(err) = &r {
-                    tracing::info!(op = %label, error = %err.message, "operation failed");
+                    tracing::info!(op = %label2, error = %err.message, "operation failed");
                 }
-                done(e, r);
-                if e.state.repo.as_ref().map(|r| r.id) == Some(repo_id) {
-                    e.refresh_after_write();
+                done(e, repo_id, r);
+                if e.is_current(repo_id) {
+                    e.refresh_status();
+                    e.refresh_refs();
                 }
             },
         );
     }
 
+    /// Progress for the running (front) labelled write of `repo_id`.
     pub fn set_progress(&mut self, repo_id: i64, p: gh_rustop_git::progress::Progress) {
-        if let Some(r) = self.state.repo.as_mut() {
-            if r.id == repo_id {
-                if let Some(b) = r.busy.as_mut() {
-                    b.progress = Some(p);
-                }
+        let Some(cd) = self.repo_common_dirs.get(&repo_id).cloned() else { return };
+        if let Some(front) = self.queues.get_mut(&QueueKey::Repo(cd)).and_then(|q| q.pending.front_mut()) {
+            if front.repo_id == Some(repo_id) && front.label.is_some() {
+                front.progress = Some(p);
             }
         }
+        self.sync_busy();
     }
 
     /// A progress callback that forwards Git's progress to the busy state.
@@ -368,7 +542,15 @@ impl Engine {
     }
 
     pub fn error(&mut self, title: &str, err: &GitError) {
-        let fix = err.fix().map(|f| ErrorFix::Git(f, err.path.as_ref().map(PathBuf::from)));
+        self.git_error(title, err, true);
+    }
+
+    pub fn repo_error(&mut self, repo_id: RepoId, title: &str, err: &GitError) {
+        self.git_error(title, err, self.is_current(repo_id));
+    }
+
+    fn git_error(&mut self, title: &str, err: &GitError, allow_repo_fix: bool) {
+        let fix = err.fix().map(|f| ErrorFix::Git(f, err.path.as_ref().map(PathBuf::from))).filter(|f| allow_repo_fix || !Self::fix_uses_selected_repo(f));
         let id = self.id();
         let output = err.git_output().map(|s| gh_rustop_platform::redact::redact(&s));
         self.state.errors.push(ErrorBanner {
@@ -378,6 +560,28 @@ impl Engine {
             git_output: output,
             fix,
         });
+    }
+
+    fn fix_uses_selected_repo(fix: &ErrorFix) -> bool {
+        matches!(
+            fix,
+            ErrorFix::RetrySync
+                | ErrorFix::UndoCommit
+                | ErrorFix::Git(
+                    SuggestedFix::RemoveIndexLock
+                        | SuggestedFix::PullThenPush
+                        | SuggestedFix::PublishBranch
+                        | SuggestedFix::ResolveConflicts
+                        | SuggestedFix::ContinueOrAbortRebase
+                        | SuggestedFix::StashChanges,
+                    _
+                )
+        )
+    }
+
+    pub fn clear_repo_feedback(&mut self) {
+        self.state.errors.retain(|error| !error.fix.as_ref().is_some_and(Self::fix_uses_selected_repo));
+        self.state.notices.retain(|notice| !notice.actions.iter().any(|(_, action)| *action == Action::UndoLastCommit));
     }
 
     pub fn error_text(&mut self, title: &str, message: &str, fix: Option<ErrorFix>) {
@@ -411,8 +615,16 @@ impl Engine {
         self.state.repo.as_deref()
     }
 
-    pub fn is_current(&self, repo_id: i64) -> bool {
-        self.state.repo.as_ref().map(|r| r.id) == Some(repo_id)
+    pub fn repo_if(&self, id: RepoId) -> Option<&RepoState> {
+        self.repo().filter(|r| r.id == id)
+    }
+
+    pub fn repo_mut_if(&mut self, id: RepoId) -> Option<&mut RepoState> {
+        self.repo_mut().filter(|r| r.id == id)
+    }
+
+    pub fn is_current(&self, repo_id: RepoId) -> bool {
+        self.repo_if(repo_id).is_some()
     }
 
     pub(crate) fn handle(&mut self, a: Action) {
@@ -515,7 +727,10 @@ impl Engine {
 
             SwitchBranch(b) => self.switch_to(SwitchTarget::Branch(b), None),
             SwitchTo { target, bring_changes } => {
-                self.state.prompt = None;
+                if self.discard_stale_prompt() {
+                    return;
+                }
+                self.clear_prompt_if(|p| matches!(p, Prompt::SwitchWithChanges { .. }));
                 self.switch_to(target, Some(bring_changes))
             }
             CreateBranch { name, from_current } => self.create_branch(name, from_current),
@@ -524,12 +739,15 @@ impl Engine {
             MergeBranch { branch, squash } => self.merge_branch(branch, squash),
             RebaseOnto(b) => self.rebase_onto(b),
             Compare(b) => self.compare(b),
-            PreviewMerge(b) => self.preview_merge(b),
+            PreviewMerge(b) => self.preview_merge(b, self.compare_gen),
 
             Fetch => self.fetch(true),
             Pull => self.pull(None),
             PullWith { rebase, remember } => {
-                self.state.prompt = None;
+                if self.discard_stale_prompt() {
+                    return;
+                }
+                self.clear_prompt_if(|p| matches!(p, Prompt::PullDiverged));
                 if remember {
                     if let Some(r) = self.repo() {
                         let _ = self.store.set_answer(r.id, "pull", Some(if rebase { "rebase" } else { "merge" }));
@@ -539,7 +757,10 @@ impl Engine {
             }
             Push => self.push(),
             ForcePush { upstream_oid } => {
-                self.state.prompt = None;
+                if self.discard_stale_prompt() {
+                    return;
+                }
+                self.clear_prompt_if(|p| matches!(p, Prompt::ForcePush { .. }));
                 self.force_push(upstream_oid)
             }
             PublishBranch => self.publish_branch(None),
@@ -579,7 +800,10 @@ impl Engine {
             RefreshPullRequests => self.refresh_pull_requests(true),
             CheckoutPullRequest(n) => self.checkout_pr(n, None),
             CheckoutPullRequestAs { number, branch } => {
-                self.state.prompt = None;
+                if self.discard_stale_prompt() {
+                    return;
+                }
+                self.clear_prompt_if(|p| matches!(p, Prompt::PrBranchName { .. }));
                 self.checkout_pr(number, Some(branch))
             }
             RerunFailedChecks(n) => self.rerun_failed_checks(n),
@@ -617,13 +841,78 @@ impl Engine {
         }
     }
 
-    fn dismiss_prompt(&mut self) {
-        if let Some(p) = self.state.prompt.take() {
-            match p {
-                Prompt::EditMessage { request_id, .. } | Prompt::Askpass { request_id, .. } => self.answer_helper(request_id, HelperResponse::Cancelled),
-                Prompt::SchemeOwnedByOther { .. } => {}
-                _ => {}
+    fn helper_prompt_id(p: &Prompt) -> Option<u64> {
+        match p {
+            Prompt::EditMessage { request_id, .. } | Prompt::Askpass { request_id, .. } => Some(*request_id),
+            _ => None,
+        }
+    }
+
+    fn is_helper_prompt(p: &Prompt) -> bool {
+        Self::helper_prompt_id(p).is_some()
+    }
+
+    pub fn set_prompt(&mut self, prompt: Prompt, repo_id: Option<RepoId>) {
+        let incoming_helper = Self::is_helper_prompt(&prompt);
+        let current_helper = self.state.prompt.as_ref().is_some_and(Self::is_helper_prompt);
+        if current_helper {
+            self.prompt_queue.push_back((prompt, repo_id));
+        } else if incoming_helper {
+            if let Some(prev) = self.state.prompt.take() {
+                let prev_repo = self.prompt_repo.take();
+                self.prompt_queue.push_front((prev, prev_repo));
             }
+            self.state.prompt = Some(prompt);
+            self.prompt_repo = repo_id;
+        } else {
+            self.state.prompt = Some(prompt);
+            self.prompt_repo = repo_id;
+        }
+    }
+
+    pub fn clear_prompt_if(&mut self, pred: impl FnOnce(&Prompt) -> bool) {
+        if self.state.prompt.as_ref().is_some_and(pred) {
+            self.take_prompt();
+        }
+    }
+
+    pub fn take_prompt(&mut self) -> Option<(Prompt, Option<RepoId>)> {
+        let prompt = self.state.prompt.take()?;
+        let repo_id = self.prompt_repo.take();
+        self.promote_queued_prompt();
+        Some((prompt, repo_id))
+    }
+
+    fn promote_queued_prompt(&mut self) {
+        if let Some(idx) = self.prompt_queue.iter().position(|(p, _)| Self::is_helper_prompt(p)) {
+            if let Some((prompt, repo_id)) = self.prompt_queue.remove(idx) {
+                self.state.prompt = Some(prompt);
+                self.prompt_repo = repo_id;
+            }
+            return;
+        }
+        while let Some((prompt, repo_id)) = self.prompt_queue.pop_front() {
+            if repo_id.is_none() || repo_id == self.state.selected {
+                self.state.prompt = Some(prompt);
+                self.prompt_repo = repo_id;
+                break;
+            }
+        }
+    }
+
+    pub fn discard_stale_prompt(&mut self) -> bool {
+        if self.prompt_repo.is_some_and(|id| !self.is_current(id)) {
+            self.take_prompt();
+            return true;
+        }
+        false
+    }
+
+    fn dismiss_prompt(&mut self) {
+        if let Some(id) = self.state.prompt.as_ref().and_then(Self::helper_prompt_id) {
+            self.answer_helper(id, HelperResponse::Cancelled);
+        } else {
+            self.take_prompt();
         }
     }
 
@@ -642,31 +931,28 @@ impl Engine {
 
     // -------------------------------------------------------- helpers IPC
 
-    pub fn on_helper_request(&mut self, req: HelperRequest, reply: std::sync::mpsc::Sender<HelperResponse>) {
+    fn on_helper_request(&mut self, id: u64, req: HelperRequest, reply: std::sync::mpsc::Sender<HelperResponse>) {
         match req {
             HelperRequest::Credential { action, input } => {
                 let _ = reply.send(self.credential_answer(&action, &input));
             }
             HelperRequest::Askpass { prompt } => {
-                let id = self.id();
                 self.pending_helpers.insert(id, reply);
-                self.state.prompt = Some(Prompt::Askpass { request_id: id, prompt });
+                self.set_prompt(Prompt::Askpass { request_id: id, prompt }, None);
             }
             HelperRequest::Editor { initial, .. } => {
-                let id = self.id();
                 self.pending_helpers.insert(id, reply);
-                self.state.prompt = Some(Prompt::EditMessage { request_id: id, initial });
+                self.set_prompt(Prompt::EditMessage { request_id: id, initial }, None);
             }
         }
     }
 
     fn answer_helper(&mut self, id: u64, resp: HelperResponse) {
-        if matches!(&self.state.prompt, Some(Prompt::EditMessage { request_id, .. } | Prompt::Askpass { request_id, .. }) if *request_id == id) {
-            self.state.prompt = None;
-        }
         if let Some(tx) = self.pending_helpers.remove(&id) {
             let _ = tx.send(resp);
         }
+        self.prompt_queue.retain(|(p, _)| Self::helper_prompt_id(p) != Some(id));
+        self.clear_prompt_if(|p| Self::helper_prompt_id(p) == Some(id));
     }
 
     /// `git credential` protocol: supply the token for github.com only.
@@ -759,21 +1045,53 @@ impl Engine {
         self.dirty = true;
     }
 
-    pub fn scheduled_refresh(&mut self) {
-        if self.refresh_scheduled {
+    pub fn scheduled_refresh(&mut self, repo_id: RepoId, open_gen: u64) {
+        if self.refresh_scheduled || self.open_gen != open_gen || !self.is_current(repo_id) {
             return;
         }
         self.refresh_scheduled = true;
         let tx = self.tx.clone();
         tokio::spawn(async move {
             tokio::time::sleep(Duration::from_millis(150)).await;
-            let _ = tx.send(Msg::Apply(Box::new(|e: &mut Engine| {
+            let _ = tx.send(Msg::Apply(Box::new(move |e: &mut Engine| {
+                if e.open_gen != open_gen || !e.is_current(repo_id) {
+                    return;
+                }
                 e.refresh_scheduled = false;
                 e.refresh_status();
                 e.refresh_refs();
             })));
         });
     }
+}
+
+/// The worker behind one `WriteQueue`. Each job runs in its own task so a
+/// panic still reports completion and doesn't wedge the queue. It exits
+/// once the engine drops the queue (no sender left).
+fn spawn_queue_worker(key: QueueKey, engine: mpsc::UnboundedSender<Msg>) -> mpsc::UnboundedSender<(u64, Job)> {
+    let (tx, mut rx) = mpsc::unbounded_channel::<(u64, Job)>();
+    tokio::spawn(async move {
+        while let Some((seq, job)) = rx.recv().await {
+            let apply = match tokio::spawn(job).await {
+                Ok(a) => Some(a),
+                Err(err) => {
+                    tracing::error!(error = %err, "queued write panicked");
+                    None
+                }
+            };
+            let key = key.clone();
+            let msg = Msg::Apply(Box::new(move |e: &mut Engine| {
+                e.finish_write(&key, seq);
+                if let Some(a) = apply {
+                    a(e);
+                }
+            }));
+            if engine.send(msg).is_err() {
+                break;
+            }
+        }
+    });
+    tx
 }
 
 /// Converts any error into a `GitError` for display.
@@ -783,4 +1101,118 @@ pub(crate) fn other(e: impl std::fmt::Display) -> GitError {
 
 pub(crate) fn now() -> i64 {
     chrono::Utc::now().timestamp()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicBool;
+
+    fn controller(dir: &Path) -> Controller {
+        let dirs = AppDirs { config: dir.join("config"), data: dir.join("data"), cache: dir.join("cache") };
+        Controller::start_on(
+            tokio::runtime::Handle::current(),
+            ControllerConfig {
+                dirs,
+                exe: PathBuf::new(),
+                settings: Settings::default(),
+                settings_error: None,
+                in_memory_db: true,
+                git_env: Vec::new(),
+                helpers: false,
+                os_integration: false,
+            },
+            Arc::new(|| {}),
+        )
+    }
+
+    #[tokio::test]
+    async fn helper_prompt_survives_incoming_prompts_and_unblocks_requests() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctrl = controller(dir.path());
+        let (answer_tx, answer_rx) = std::sync::mpsc::channel();
+        let (dismiss_tx, dismiss_rx) = std::sync::mpsc::channel();
+        let (queued_tx, queued_rx) = std::sync::mpsc::channel();
+        assert!(
+            ctrl.tx
+                .send(Msg::Apply(Box::new(move |e| {
+                    e.on_helper_request(1, HelperRequest::Askpass { prompt: "First question".into() }, answer_tx);
+                    e.set_prompt(Prompt::SchemeOwnedByOther { owner: "Other app".into() }, None);
+                    e.on_helper_request(2, HelperRequest::Editor { initial: "Draft".into(), file_name: "MERGE_MSG".into() }, dismiss_tx);
+                    e.on_helper_request(3, HelperRequest::Askpass { prompt: "Queued question".into() }, queued_tx);
+                    e.answer_helper(3, HelperResponse::Cancelled);
+                })))
+                .is_ok()
+        );
+        ctrl.send(Action::ConfirmAddFoundRepo);
+        ctrl.send(Action::ConfirmPrompt { dont_ask_again: false });
+        ctrl.flush().await;
+        let timeout = Duration::from_secs(2);
+        assert!(matches!(ctrl.snapshot().prompt, Some(Prompt::Askpass { request_id: 1, .. })));
+        assert_eq!(queued_rx.try_recv().unwrap(), HelperResponse::Cancelled);
+
+        ctrl.send(Action::AnswerAskpass { request_id: 1, answer: Some("answer".into()) });
+        // Helper prompts take priority over non-helper prompts so Git isn't blocked behind an unrelated modal.
+        assert!(ctrl.wait_for(timeout, |s| matches!(s.prompt, Some(Prompt::EditMessage { request_id: 2, .. }))).await);
+        assert_eq!(answer_rx.try_recv().unwrap(), HelperResponse::Text("answer".into()));
+        ctrl.send(Action::DismissPrompt);
+        assert!(ctrl.wait_for(timeout, |s| matches!(s.prompt, Some(Prompt::SchemeOwnedByOther { .. }))).await);
+        assert_eq!(dismiss_rx.try_recv().unwrap(), HelperResponse::Cancelled);
+        ctrl.send(Action::DismissPrompt);
+        assert!(ctrl.wait_for(timeout, |s| s.prompt.is_none()).await);
+    }
+
+    #[tokio::test]
+    async fn helper_prompt_preempts_and_restores_normal_prompt() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctrl = controller(dir.path());
+        let (tx, rx) = std::sync::mpsc::channel();
+        assert!(
+            ctrl.tx
+                .send(Msg::Apply(Box::new(move |e| {
+                    e.set_prompt(Prompt::SchemeOwnedByOther { owner: "Other app".into() }, None);
+                    e.on_helper_request(1, HelperRequest::Askpass { prompt: "Passphrase".into() }, tx);
+                })))
+                .is_ok()
+        );
+        ctrl.flush().await;
+        assert!(matches!(ctrl.snapshot().prompt, Some(Prompt::Askpass { request_id: 1, .. })));
+        ctrl.send(Action::AnswerAskpass { request_id: 1, answer: Some("secret".into()) });
+        let timeout = Duration::from_secs(2);
+        assert!(ctrl.wait_for(timeout, |s| matches!(s.prompt, Some(Prompt::SchemeOwnedByOther { .. }))).await);
+        assert_eq!(rx.try_recv().unwrap(), HelperResponse::Text("secret".into()));
+    }
+
+    #[tokio::test]
+    async fn deselecting_repo_cancels_refs_and_search() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctrl = controller(dir.path());
+        let refs = tokio::spawn(std::future::pending::<()>());
+        let search = tokio::spawn(std::future::pending::<()>());
+        let refs_abort = refs.abort_handle();
+        let search_abort = search.abort_handle();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_flag = cancel.clone();
+        let path = dir.path().join("other");
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        assert!(
+            ctrl.tx
+                .send(Msg::Apply(Box::new(move |e| {
+                    let id = e.store.add_repo(&path, "other", None, &[]).unwrap();
+                    let record = e.store.repo_by_path(&path).unwrap().unwrap();
+                    e.state.repos = Arc::new(vec![RepoEntry { record, missing: false, summary: Default::default() }]);
+                    e.state.selected = Some(id + 1);
+                    e.refs_task = Some(refs_abort);
+                    e.search_task = Some(search_abort);
+                    e.search_cancel = Some(cancel_flag);
+                    e.select_repo(id);
+                    let _ = tx.send((e.refs_task.is_none(), e.search_task.is_none(), e.search_cancel.is_none()));
+                })))
+                .is_ok()
+        );
+        assert_eq!(rx.await.unwrap(), (true, true, true));
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(tokio::time::timeout(Duration::from_secs(2), refs).await.unwrap().unwrap_err().is_cancelled());
+        assert!(tokio::time::timeout(Duration::from_secs(2), search).await.unwrap().unwrap_err().is_cancelled());
+    }
 }

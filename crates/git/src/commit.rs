@@ -80,13 +80,27 @@ impl Drop for TempIndex {
 
 pub const TEMP_INDEX_PREFIX: &str = "gh-rustop-index-";
 
+/// Temp indexes modified more recently than this may belong to a running
+/// commit (this or another gh-rustop instance) and are left alone.
+pub const TEMP_INDEX_MIN_AGE: std::time::Duration = std::time::Duration::from_secs(3600);
+
 /// Deletes temporary index files left behind by a crash (§5.5 step 8).
+/// Skips any modified within the last hour (R-8).
 pub fn cleanup_temp_indexes(git_dir: &Path) {
-    if let Ok(rd) = std::fs::read_dir(git_dir) {
-        for e in rd.flatten() {
-            if e.file_name().to_string_lossy().starts_with(TEMP_INDEX_PREFIX) {
-                let _ = std::fs::remove_file(e.path());
-            }
+    cleanup_temp_indexes_older_than(git_dir, TEMP_INDEX_MIN_AGE);
+}
+
+pub fn cleanup_temp_indexes_older_than(git_dir: &Path, min_age: std::time::Duration) {
+    let Ok(rd) = std::fs::read_dir(git_dir) else { return };
+    let now = std::time::SystemTime::now();
+    for e in rd.flatten() {
+        if !e.file_name().to_string_lossy().starts_with(TEMP_INDEX_PREFIX) {
+            continue;
+        }
+        // Unknown or future mtimes count as fresh.
+        let old_enough = e.metadata().and_then(|m| m.modified()).ok().and_then(|t| now.duration_since(t).ok()).map(|age| age >= min_age).unwrap_or(false);
+        if old_enough {
+            let _ = std::fs::remove_file(e.path());
         }
     }
 }

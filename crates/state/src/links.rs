@@ -84,8 +84,7 @@ impl Engine {
     pub fn open_request(&mut self, req: OpenRepoRequest) {
         let key = req.key();
         if let Some(id) = self.state.repos.iter().find(|r| r.record.remote_keys.contains(&key)).map(|r| r.record.id) {
-            self.select_repo(id);
-            self.run_followup(id, req);
+            self.select_repo_then(id, Some(Box::new(move |e, id| e.run_followup(id, req))));
             return;
         }
         // Look in the default clone folder for a matching repo on disk.
@@ -94,7 +93,7 @@ impl Engine {
         self.spawn_blocking(
             move || base.and_then(|b| find_on_disk(&b, &key)),
             move |e, found| match found {
-                Some(path) => e.state.prompt = Some(Prompt::AddFoundRepo { path, request: req2 }),
+                Some(path) => e.set_prompt(Prompt::AddFoundRepo { path, request: req2 }, None),
                 None => {
                     // Never clone without confirmation: fill in the dialog.
                     e.open_clone_dialog(req2.clone_url(), Some(req2));
@@ -104,7 +103,10 @@ impl Engine {
     }
 
     pub fn confirm_add_found_repo(&mut self) {
-        let Some(Prompt::AddFoundRepo { path, request }) = self.state.prompt.take() else { return };
+        if !matches!(self.state.prompt, Some(Prompt::AddFoundRepo { .. })) {
+            return;
+        }
+        let Some((Prompt::AddFoundRepo { path, request }, _)) = self.take_prompt() else { return };
         self.add_local_repo_then(path, true, move |e, id| e.run_followup(id, request));
     }
 
@@ -114,10 +116,11 @@ impl Engine {
         if req.pr.is_none() && req.branch.is_none() && req.filepath.is_none() {
             return;
         }
-        let ready = self.repo().map(|r| r.id == id && !r.branches.is_empty() && r.status_loaded).unwrap_or(false);
-        if !ready {
-            // Try again shortly (selection and refs load in the background).
+        let Some(r) = self.repo_if(id) else { return };
+        if r.branches.is_empty() || !r.status_loaded {
+            // Try again shortly while refs and status load in the background.
             let tx = self.tx.clone();
+            let open_gen = self.open_gen;
             let attempts = self.followup_attempts.entry(id).or_insert(0);
             *attempts += 1;
             if *attempts > 100 {
@@ -126,7 +129,11 @@ impl Engine {
             }
             tokio::spawn(async move {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-                let _ = tx.send(crate::controller::Msg::Apply(Box::new(move |e: &mut Engine| e.run_followup(id, req))));
+                let _ = tx.send(crate::controller::Msg::Apply(Box::new(move |e: &mut Engine| {
+                    if e.open_gen == open_gen {
+                        e.run_followup(id, req);
+                    }
+                })));
             });
             return;
         }
@@ -173,9 +180,13 @@ impl Engine {
             move |ctx| async move {
                 gh_rustop_git::ops::fetch_refspec(&ctx.runner, ctx.wd(), &remote, &format!("+refs/pull/{n}/head:refs/heads/{l2}"), &net).await
             },
-            move |e, r| match r {
-                Ok(()) => e.switch_to(SwitchTarget::Branch(local), None),
-                Err(err) => e.network_error("Couldn't fetch the pull request", &err),
+            move |e, repo_id, r| match r {
+                Ok(()) => {
+                    if e.is_current(repo_id) {
+                        e.switch_to(SwitchTarget::Branch(local), None);
+                    }
+                }
+                Err(err) => e.network_error(repo_id, "Couldn't fetch the pull request", &err),
             },
         );
     }
@@ -190,9 +201,13 @@ impl Engine {
             move |ctx| async move {
                 gh_rustop_git::ops::fetch_refspec(&ctx.runner, ctx.wd(), &r2, &format!("+refs/heads/{b2}:refs/remotes/{r2}/{b2}"), &net).await
             },
-            move |e, r| match r {
-                Ok(()) => e.switch_to(SwitchTarget::Track(branch.clone(), format!("refs/remotes/{remote}/{branch}")), None),
-                Err(err) => e.network_error("Couldn't fetch the branch", &err),
+            move |e, repo_id, r| match r {
+                Ok(()) => {
+                    if e.is_current(repo_id) {
+                        e.switch_to(SwitchTarget::Track(branch.clone(), format!("refs/remotes/{remote}/{branch}")), None);
+                    }
+                }
+                Err(err) => e.network_error(repo_id, "Couldn't fetch the branch", &err),
             },
         );
     }
@@ -236,7 +251,7 @@ impl Engine {
     }
 
     pub fn use_scheme_anyway(&mut self) {
-        self.state.prompt = None;
+        self.clear_prompt_if(|p| matches!(p, Prompt::SchemeOwnedByOther { .. }));
         self.state.notices.retain(|n| !n.actions.iter().any(|a| a.1 == Action::UseSchemeAnyway));
         let exe = self.exe.clone();
         self.spawn_blocking(
@@ -250,7 +265,7 @@ impl Engine {
 
     /// "Keep GitHub Desktop" turns the toggle off (§7.3).
     pub fn keep_other_scheme_owner(&mut self) {
-        self.state.prompt = None;
+        self.clear_prompt_if(|p| matches!(p, Prompt::SchemeOwnedByOther { .. }));
         self.state.notices.retain(|n| !n.actions.iter().any(|a| a.1 == Action::KeepOtherSchemeOwner));
         let mut s = (*self.state.settings).clone();
         s.advanced.handle_links = false;

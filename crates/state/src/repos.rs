@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use gh_rustop_git::backup::Backup;
 use gh_rustop_git::conflict::{self, OperationKind};
 use gh_rustop_git::errors::GitError;
 use gh_rustop_git::refs::{Branch, Head, RefLabels, Remote, Tag};
@@ -14,7 +15,7 @@ use gh_rustop_platform::{launch, url};
 use gh_rustop_store::{RepoId, RepoRecord, RepoSummary};
 
 use crate::Action;
-use crate::controller::{Engine, Msg, now, other};
+use crate::controller::{Engine, Msg, OnRepoOpen, QueueKey, now, other};
 use crate::model::*;
 
 impl RepoState {
@@ -219,7 +220,17 @@ impl Engine {
                     })
                     .collect::<Vec<_>>()
             },
-            |e, entries| e.state.repos = Arc::new(entries),
+            |e, mut entries: Vec<RepoEntry>| {
+                // A summary set since the read started is newer than the row.
+                for ent in entries.iter_mut() {
+                    if let Some(cur) = e.state.repo_entry(ent.record.id) {
+                        if cur.summary.updated_at > ent.summary.updated_at {
+                            ent.summary = cur.summary.clone();
+                        }
+                    }
+                }
+                e.state.repos = Arc::new(entries)
+            },
         );
     }
 
@@ -251,11 +262,12 @@ impl Engine {
                         v.sort_by_key(|a| a.record.name.to_lowercase());
                         e.state.repos = Arc::new(v);
                     }
-                    if select {
-                        e.select_repo(id);
-                    }
                     e.refresh_summary_of(id);
-                    then(e, id);
+                    if select {
+                        e.select_repo_then(id, Some(Box::new(then)));
+                    } else {
+                        then(e, id);
+                    }
                 }
                 Err(err) => e.error("Couldn't add this repository", &err),
             },
@@ -298,48 +310,107 @@ impl Engine {
 
     pub fn remove_repo(&mut self, id: RepoId, move_to_trash: bool) {
         let Some(entry) = self.state.repo_entry(id).cloned() else { return };
+        let common_dir = self.common_dir_of(id);
+        self.summary_refreshed.remove(&id);
+        self.followup_attempts.remove(&id);
+        self.repo_common_dirs.remove(&id);
         if self.state.selected == Some(id) {
             self.deselect_repo();
         }
         let mut v = (*self.state.repos).clone();
         v.retain(|r| r.record.id != id);
         self.state.repos = Arc::new(v);
-        let store = self.store.clone();
-        self.spawn_blocking(
+        // Delete the DB row synchronously so reload_repo_list or a re-add
+        // cannot resurrect the removed repo while filesystem cleanup is queued.
+        if let Err(err) = self.store.remove_repo(id) {
+            tracing::warn!(error = %err, "couldn't remove the repo from the database");
+        }
+        let next = self.state.repos.first().map(|r| r.record.id);
+        if self.state.selected.is_none() {
+            if let Some(n) = next {
+                self.select_repo(n);
+            }
+        }
+        let discarded = self.dirs.discarded().join(id.to_string());
+        // Behind any running write to this repo, so the folder isn't trashed
+        // under a commit or rebase.
+        self.write_blocking(
+            common_dir.map(QueueKey::Repo),
+            Some(id),
+            None,
             move || {
-                let _ = store.remove_repo(id);
+                match std::fs::remove_dir_all(&discarded) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+                    Err(err) => tracing::warn!(error = %err, "couldn't delete the repo's discard backups"),
+                }
                 if move_to_trash { launch::move_to_trash(&entry.record.path).map_err(|e| e.to_string()) } else { Ok(()) }
             },
             |e, r| {
                 if let Err(msg) = r {
                     e.error_text("Couldn't move the folder to the Trash", &msg, None);
                 }
-                let next = e.state.repos.first().map(|r| r.record.id);
-                if e.state.selected.is_none() {
-                    if let Some(n) = next {
-                        e.select_repo(n);
-                    }
-                }
             },
         );
     }
 
     fn deselect_repo(&mut self) {
+        if let Some(id) = self.state.selected {
+            self.followup_attempts.remove(&id);
+        }
         self.state.repo = None;
         self.state.selected = None;
+        self.opening_repo = None;
+        self.pending_open_callbacks.clear();
+        self.open_gen += 1;
+        self.refs_gen += 1;
+        self.status_gen += 1;
+        self.diff_gen += 1;
+        self.history_diff_gen += 1;
+        self.backups_gen += 1;
+        self.identity_gen += 1;
+        self.co_authors_gen += 1;
+        self.compare_gen += 1;
+        self.cancel_history_search();
+        self.prompt_queue.retain(|(_, repo_id)| repo_id.is_none());
+        if self.prompt_repo.is_some() {
+            self.take_prompt();
+        }
+        self.clear_repo_feedback();
         self.watcher = None;
-        for t in [self.status_task.take(), self.diff_task.take(), self.search_task.take()].into_iter().flatten() {
+        self.refresh_scheduled = false;
+        for t in [self.status_task.take(), self.diff_task.take(), self.history_diff_task.take(), self.refs_task.take()].into_iter().flatten() {
             t.abort();
         }
     }
 
     pub fn select_repo(&mut self, id: RepoId) {
-        if self.state.selected == Some(id) && self.state.repo.is_some() {
-            return;
+        self.select_repo_then(id, None);
+    }
+
+    pub fn select_repo_then(&mut self, id: RepoId, on_open: Option<OnRepoOpen>) {
+        if self.state.selected == Some(id) {
+            if self.state.repo.is_some() {
+                if let Some(on_open) = on_open {
+                    on_open(self, id);
+                }
+                return;
+            }
+            if self.opening_repo == Some(id) {
+                if let Some(on_open) = on_open {
+                    self.pending_open_callbacks.push(on_open);
+                }
+                return;
+            }
         }
         let Some(entry) = self.state.repo_entry(id).cloned() else { return };
         self.deselect_repo();
         self.state.selected = Some(id);
+        self.opening_repo = Some(id);
+        if let Some(on_open) = on_open {
+            self.pending_open_callbacks.push(on_open);
+        }
+        let generation = self.open_gen;
         let store = self.store.clone();
         let path = entry.record.path.clone();
         let _ = store.set_ui("selected_repo", &id);
@@ -352,18 +423,22 @@ impl Engine {
                     ));
                 }
                 let paths = repo::open(&path)?;
-                commit::cleanup_temp_indexes(&paths.git_dir);
                 let _ = store.touch_repo(id);
                 let problem = repo::check_format(&paths);
                 Ok((paths, problem))
             },
             move |e, r| {
-                if e.state.selected != Some(id) {
+                if e.state.selected != Some(id) || e.open_gen != generation {
                     return;
                 }
+                e.opening_repo = None;
+                let callbacks: Vec<OnRepoOpen> = std::mem::take(&mut e.pending_open_callbacks);
                 match r {
                     Ok((paths, problem)) => {
                         set_missing(e, id, false);
+                        let common_dir = paths.common_dir.clone();
+                        let git_dir = paths.git_dir.clone();
+                        e.repo_common_dirs.insert(id, common_dir.clone());
                         let mut rs = RepoState::new(id, paths, entry.record.name.clone());
                         rs.is_github = entry.record.remote_keys.iter().any(|k| k.starts_with("github.com/"));
                         rs.format_problem = problem.map(|p| match p {
@@ -372,6 +447,21 @@ impl Engine {
                         });
                         let read_only = rs.format_problem.is_some();
                         e.state.repo = Some(Box::new(rs));
+                        // Writes still queued from before a reselect stay visible.
+                        e.sync_busy();
+                        // Leftover temp indexes from a crash: once per session,
+                        // behind any running write that may own one (R-8).
+                        if e.cleaned_git_dirs.insert(git_dir.clone()) {
+                            e.enqueue_write(
+                                QueueKey::Repo(common_dir),
+                                Some(id),
+                                None,
+                                async move {
+                                    let _ = tokio::task::spawn_blocking(move || commit::cleanup_temp_indexes(&git_dir)).await;
+                                },
+                                |_, ()| {},
+                            );
+                        }
                         if read_only {
                             return;
                         }
@@ -386,6 +476,9 @@ impl Engine {
                         let stale = e.state.settings.behaviour.fetch_interval_minutes > 0;
                         if stale {
                             e.fetch(false);
+                        }
+                        for on_open in callbacks {
+                            on_open(e, id);
                         }
                     }
                     Err(err) => {
@@ -404,7 +497,11 @@ impl Engine {
         match t {
             Tab::History => self.ensure_history(),
             Tab::PullRequests => self.refresh_pull_requests(false),
-            Tab::Changes => {}
+            Tab::Changes => {
+                if let Some(path) = self.repo().filter(|r| r.diff.is_none()).and_then(|r| r.selected_file.clone()) {
+                    self.load_diff(path, false);
+                }
+            }
         }
     }
 
@@ -419,6 +516,8 @@ impl Engine {
         let paths = r.paths.clone();
         let repo_id = r.id;
         let store = self.store.clone();
+        self.status_gen += 1;
+        let generation = self.status_gen;
         if let Some(t) = self.status_task.take() {
             t.abort();
         }
@@ -448,7 +547,7 @@ impl Engine {
                 Ok::<_, GitError>((status, op, scans, other, head))
             },
             move |e, r| {
-                if !e.is_current(repo_id) {
+                if !e.is_current(repo_id) || e.status_gen != generation {
                     return;
                 }
                 match r {
@@ -525,8 +624,10 @@ impl Engine {
             }
         }
         // Reload the open diff (selection survives only while unchanged).
-        if let Some(p) = selected {
-            self.load_diff(p, false);
+        if self.state.tab == Tab::Changes {
+            if let Some(p) = selected {
+                self.load_diff(p, false);
+            }
         }
         if branch_changed {
             self.on_branch_changed();
@@ -553,11 +654,18 @@ impl Engine {
     }
 
     pub fn on_head_changed(&mut self) {
-        if let Some(r) = self.repo_mut() {
+        self.compare_gen += 1;
+        self.co_authors_gen += 1;
+        self.cancel_history_search();
+        let compare_branch = self.repo_mut().and_then(|r| {
             r.history = None;
-        }
+            r.compare.take().map(|c| c.branch)
+        });
         if self.state.tab == Tab::History {
             self.ensure_history();
+        }
+        if let Some(branch) = compare_branch {
+            self.compare(Some(branch));
         }
     }
 
@@ -569,7 +677,12 @@ impl Engine {
         let paths = r.paths.clone();
         let repo_id = r.id;
         let runner = self.runner.clone();
-        self.spawn(
+        self.refs_gen += 1;
+        let generation = self.refs_gen;
+        if let Some(task) = self.refs_task.take() {
+            task.abort();
+        }
+        self.refs_task = Some(self.spawn(
             async move {
                 let p2 = paths.clone();
                 let snap = tokio::task::spawn_blocking(move || -> Result<RefsSnapshot, GitError> {
@@ -587,7 +700,7 @@ impl Engine {
                 Ok::<_, GitError>((snap, stashes))
             },
             move |e, r| {
-                if !e.is_current(repo_id) {
+                if !e.is_current(repo_id) || e.refs_gen != generation {
                     return;
                 }
                 match r {
@@ -595,7 +708,7 @@ impl Engine {
                     Err(err) => tracing::warn!(error = %err.message, "reading refs failed"),
                 }
             },
-        );
+        ));
     }
 
     fn apply_refs(&mut self, snap: RefsSnapshot, stashes: Vec<ops::StashEntry>) {
@@ -672,10 +785,10 @@ impl Engine {
             e.summary = s.clone();
         }
         self.state.repos = Arc::new(v);
-        let store = self.store.clone();
-        tokio::task::spawn_blocking(move || {
-            let _ = store.save_summary(id, &s);
-        });
+        // Synchronous, so writes land in order (R-100).
+        if let Err(err) = self.store.save_summary(id, &s) {
+            tracing::warn!(error = %err, "couldn't save the repo summary");
+        }
     }
 
     fn refresh_summary_of(&mut self, id: RepoId) {
@@ -725,22 +838,6 @@ impl Engine {
         });
     }
 
-    /// After any of our own writes (§5.6).
-    pub fn refresh_after_write(&mut self) {
-        if let Some(r) = self.repo() {
-            let runner = self.runner.clone();
-            let wd = r.paths.workdir.clone();
-            let tx = self.tx.clone();
-            tokio::spawn(async move {
-                commit::refresh_index(&runner, &wd).await;
-                let _ = tx.send(Msg::Apply(Box::new(|e: &mut Engine| {
-                    e.refresh_status();
-                    e.refresh_refs();
-                })));
-            });
-        }
-    }
-
     // ----------------------------------------------------------- watching
 
     pub fn start_watching(&mut self) {
@@ -752,6 +849,8 @@ impl Engine {
             return;
         };
         let conflict_files: Vec<PathBuf> = r.conflicts.as_ref().map(|c| c.files.iter().map(|f| r.paths.workdir.join(&f.path)).collect()).unwrap_or_default();
+        let repo_id = r.id;
+        let open_gen = self.open_gen;
         let tx = self.tx.clone();
         let pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
         match crate::watch::RepoWatcher::start(&r.paths, &conflict_files, move || {
@@ -762,7 +861,7 @@ impl Engine {
             let p = pending.clone();
             let _ = tx.send(Msg::Apply(Box::new(move |e: &mut Engine| {
                 p.store(false, Ordering::Release);
-                e.scheduled_refresh();
+                e.scheduled_refresh(repo_id, open_gen);
             })));
         }) {
             Ok(w) => self.watcher = Some(w),
@@ -841,8 +940,7 @@ impl Engine {
             Ok(()) => {
                 e.state.errors.retain(|x| !matches!(x.fix, Some(ErrorFix::Git(gh_rustop_git::errors::SuggestedFix::TrustFolder, _))));
                 if let Some(id) = e.state.selected {
-                    e.state.repo = None;
-                    e.state.selected = None;
+                    e.deselect_repo();
                     e.select_repo(id);
                 }
             }
@@ -958,6 +1056,9 @@ impl Engine {
     pub fn load_git_identity(&mut self) {
         let runner = self.runner.clone();
         let wd = self.repo().map(|r| r.paths.workdir.clone());
+        let repo_id = self.state.selected;
+        self.identity_gen += 1;
+        let generation = self.identity_gen;
         self.spawn(
             async move {
                 let home = std::env::temp_dir();
@@ -973,7 +1074,11 @@ impl Engine {
                 }
                 id
             },
-            |e, id| e.state.identity = Some(id),
+            move |e, id| {
+                if e.identity_gen == generation && e.state.selected == repo_id {
+                    e.state.identity = Some(id);
+                }
+            },
         );
     }
 
@@ -984,29 +1089,45 @@ impl Engine {
             self.error_text("Couldn't save your name and email", "Both a name and an email are needed.", None);
             return;
         }
-        let runner = self.runner.clone();
-        let wd = if repo {
-            match self.repo() {
-                Some(r) => r.paths.workdir.clone(),
-                None => return,
-            }
-        } else {
-            std::env::temp_dir()
-        };
-        let scope = if repo { ops::ConfigScope::Local } else { ops::ConfigScope::Global };
-        self.spawn(
-            async move {
-                ops::config_set(&runner, &wd, scope, "user.name", &name).await?;
-                ops::config_set(&runner, &wd, scope, "user.email", &email).await
-            },
-            |e, r| match r {
-                Ok(()) => {
-                    e.toast("Saved your name and email");
+        let done = |e: &mut Engine, repo_id: Option<RepoId>, r: Result<(), GitError>| match r {
+            Ok(()) => {
+                e.toast("Saved your name and email");
+                if repo_id.is_none_or(|id| e.is_current(id)) {
                     e.load_git_identity();
                 }
-                Err(err) => e.error("Couldn't save your name and email", &err),
+            }
+            Err(err) => match repo_id {
+                Some(id) => e.repo_error(id, "Couldn't save your name and email", &err),
+                None => e.error("Couldn't save your name and email", &err),
             },
-        );
+        };
+        if repo {
+            if self.repo().is_none() {
+                return;
+            }
+            self.run_op(
+                "Saving identity",
+                Default::default(),
+                move |ctx| async move {
+                    ops::config_set(&ctx.runner, ctx.wd(), ops::ConfigScope::Local, "user.name", &name).await?;
+                    ops::config_set(&ctx.runner, ctx.wd(), ops::ConfigScope::Local, "user.email", &email).await
+                },
+                move |e, repo_id, r| done(e, Some(repo_id), r),
+            );
+        } else {
+            let runner = self.runner.clone();
+            let wd = std::env::temp_dir();
+            self.enqueue_write(
+                QueueKey::GlobalConfig,
+                None,
+                None,
+                async move {
+                    ops::config_set(&runner, &wd, ops::ConfigScope::Global, "user.name", &name).await?;
+                    ops::config_set(&runner, &wd, ops::ConfigScope::Global, "user.email", &email).await
+                },
+                move |e, r| done(e, None, r),
+            );
+        }
     }
 
     pub fn write_commit_graph(&mut self) {
@@ -1014,12 +1135,14 @@ impl Engine {
             "Writing commit-graph",
             Default::default(),
             |ctx| async move { ops::write_commit_graph(&ctx.runner, ctx.wd()).await },
-            |e, r| match r {
+            |e, repo_id, r| match r {
                 Ok(()) => {
                     e.toast("History will load faster from now on");
-                    e.on_head_changed();
+                    if e.is_current(repo_id) {
+                        e.on_head_changed();
+                    }
                 }
-                Err(err) => e.error("Couldn't write the commit-graph", &err),
+                Err(err) => e.repo_error(repo_id, "Couldn't write the commit-graph", &err),
             },
         );
     }
@@ -1038,7 +1161,13 @@ impl Engine {
             return;
         };
         let store = self.store.clone();
-        self.spawn_blocking(
+        let key = self.common_dir_of(rec.repo_id).map(QueueKey::Repo);
+        let label = (self.state.selected == Some(rec.repo_id)).then_some("Restoring discarded changes");
+        let repo_id = rec.repo_id;
+        self.write_blocking(
+            key,
+            Some(repo_id),
+            label,
             move || -> Result<usize, String> {
                 let mut n = 0;
                 for f in &rec.files {
@@ -1062,13 +1191,15 @@ impl Engine {
                 let _ = std::fs::remove_dir_all(&rec.folder);
                 Ok(n)
             },
-            |e, r| {
+            move |e, r| {
                 match r {
                     Ok(n) => e.toast(format!("Restored {n} file(s)")),
                     Err(msg) => e.error_text("Couldn't restore the discarded changes", &msg, None),
                 }
                 e.load_discards();
-                e.refresh_status();
+                if e.is_current(repo_id) {
+                    e.refresh_status();
+                }
             },
         );
     }
@@ -1079,34 +1210,53 @@ impl Engine {
         let store = self.store.clone();
         let runner = self.runner.clone();
         let wd = r.paths.workdir.clone();
-        self.spawn(
-            async move {
+        let common_dir = r.paths.common_dir.clone();
+        self.backups_gen += 1;
+        let generation = self.backups_gen;
+        self.spawn_blocking(
+            move || {
                 let rows = store.backups(id).unwrap_or_default();
-                let mut v: Vec<gh_rustop_git::backup::Backup> = rows
+                let mut v: Vec<Backup> = rows
                     .into_iter()
                     .filter_map(|(bid, action, refs_json, created)| {
-                        Some(gh_rustop_git::backup::Backup { id: bid, action, refs: serde_json::from_str(&refs_json).ok()?, created_at: created })
+                        Some(Backup { id: bid, action, refs: serde_json::from_str(&refs_json).ok()?, created_at: created })
                     })
                     .collect();
                 v.sort_by_key(|d| std::cmp::Reverse(d.created_at));
                 // Prune: 30 days or more than 50 per repo (§9.3).
-                for pid in gh_rustop_git::backup::to_prune(&v, now(), 30 * 86400, 50) {
-                    if let Some(b) = v.iter().find(|b| b.id == pid) {
-                        let _ = gh_rustop_git::backup::delete_refs(&runner, &wd, b).await;
-                    }
-                    let _ = store.delete_backup(&pid);
-                }
-                v.retain(|b| store.backups(id).map(|rows| rows.iter().any(|r| r.0 == b.id)).unwrap_or(true));
-                v
+                let prune: HashSet<String> = gh_rustop_git::backup::to_prune(&v, now(), 30 * 86400, 50).into_iter().collect();
+                let (pruned, kept): (Vec<Backup>, Vec<Backup>) = v.into_iter().partition(|b| prune.contains(&b.id));
+                (kept, pruned)
             },
-            move |e, v| {
-                if let Some(r) = e.repo_mut() {
-                    if r.id == id {
-                        r.backups = Arc::new(v);
-                    }
+            move |e, (kept, pruned)| {
+                if e.backups_gen != generation {
+                    return;
                 }
+                let Some(r) = e.repo_mut_if(id) else { return };
+                r.backups = Arc::new(kept);
+                if pruned.is_empty() {
+                    return;
+                }
+                let store = e.store.clone();
+                e.enqueue_write(QueueKey::Repo(common_dir), Some(id), None, async move { prune_backups(&runner, &wd, &store, &pruned).await }, |_, ()| {});
             },
         );
+    }
+}
+
+/// Deletes pruned backups' refs, then their rows. A row whose refs couldn't
+/// be deleted is kept, so the refs aren't orphaned (R-63); the next load
+/// retries.
+pub(crate) async fn prune_backups(runner: &gh_rustop_git::GitRunner, wd: &Path, store: &gh_rustop_store::Store, pruned: &[Backup]) {
+    for b in pruned {
+        match gh_rustop_git::backup::delete_refs(runner, wd, b).await {
+            Ok(()) => {
+                if let Err(err) = store.delete_backup(&b.id) {
+                    tracing::warn!(backup = %b.id, error = %err, "couldn't delete a pruned backup's row");
+                }
+            }
+            Err(err) => tracing::warn!(backup = %b.id, error = %err.message, "couldn't delete a pruned backup's refs; keeping it"),
+        }
     }
 }
 
@@ -1163,5 +1313,57 @@ fn scan(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
             continue;
         }
         scan(&e.path(), depth + 1, out);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gh_rustop_git::backup::BackedUpRef;
+    use gh_rustop_store::Store;
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = std::process::Command::new("git")
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .args(["-c", "user.name=T", "-c", "user.email=t@example.com"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+    }
+
+    fn backup(id: &str) -> Backup {
+        Backup {
+            id: id.into(),
+            action: "Test".into(),
+            refs: vec![BackedUpRef { name: "refs/heads/main".into(), old: Some("0".repeat(40)), new: None }],
+            created_at: 0,
+        }
+    }
+
+    // R-63: a row whose refs couldn't be deleted stays, so the refs aren't
+    // orphaned; refs that are already gone don't block deleting the row.
+    #[tokio::test]
+    async fn prune_keeps_row_when_refs_fail() {
+        let dir = tempfile::tempdir().unwrap();
+        let wd = dir.path().join("repo");
+        std::fs::create_dir_all(&wd).unwrap();
+        git(&wd, &["init", "-q", "-b", "main"]);
+        git(&wd, &["commit", "-q", "--allow-empty", "-m", "x"]);
+        let store = Store::open_in_memory().unwrap();
+        let id = store.add_repo(&wd, "repo", None, &[]).unwrap();
+        let (ok, bad) = (backup("ok"), backup("bad"));
+        for b in [&ok, &bad] {
+            store.save_backup(id, &b.id, &b.action, &b.refs, 0).unwrap();
+        }
+        let runner = gh_rustop_git::GitRunner::new("git").with_env("GIT_CONFIG_NOSYSTEM", "1").with_env("GIT_CONFIG_GLOBAL", "/dev/null");
+        // `ok`'s refs don't exist: deleting them succeeds and drops the row.
+        prune_backups(&runner, &wd, &store, std::slice::from_ref(&ok)).await;
+        // `bad` runs where Git can't work: the row must stay.
+        prune_backups(&runner, &dir.path().join("missing"), &store, std::slice::from_ref(&bad)).await;
+        let left: Vec<String> = store.backups(id).unwrap().into_iter().map(|r| r.0).collect();
+        assert_eq!(left, vec!["bad".to_string()]);
     }
 }

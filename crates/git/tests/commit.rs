@@ -378,3 +378,30 @@ async fn rename_selection_does_not_commit_recreated_old_path() {
     let tree = f.git(&["ls-tree", "--name-only", "HEAD"]).await;
     assert!(!tree.lines().any(|l| l == "old.txt"), "unselected old.txt was committed: {tree}");
 }
+
+// R-8: a fresh temp index may belong to a running commit (possibly in another
+// instance), so cleanup only removes stale ones.
+#[tokio::test]
+async fn cleanup_temp_indexes_skips_fresh_files() {
+    let f = Fixture::new().await;
+    let tmp = f.paths.git_dir.join(format!("{}test", commit::TEMP_INDEX_PREFIX));
+    std::fs::write(&tmp, b"index").unwrap();
+    commit::cleanup_temp_indexes(&f.paths.git_dir);
+    assert!(tmp.exists(), "a fresh temp index was deleted");
+    commit::cleanup_temp_indexes_older_than(&f.paths.git_dir, std::time::Duration::ZERO);
+    assert!(!tmp.exists(), "a stale temp index was kept");
+}
+
+// Pruning a backup whose refs are already gone must succeed, so its row is
+// deleted rather than retried forever.
+#[tokio::test]
+async fn delete_backup_refs_that_are_already_gone() {
+    use gh_rustop_git::backup;
+    let f = Fixture::new().await;
+    f.write("a.txt", "a\n");
+    f.commit_all("first").await;
+    let b = backup::create(&f.runner, f.wd(), "Test", &["refs/heads/main".to_string()]).await.unwrap();
+    backup::delete_refs(&f.runner, f.wd(), &b).await.unwrap();
+    assert_eq!(f.git(&["for-each-ref", backup::BACKUP_PREFIX]).await.trim(), "");
+    backup::delete_refs(&f.runner, f.wd(), &b).await.expect("deleting missing refs succeeds");
+}

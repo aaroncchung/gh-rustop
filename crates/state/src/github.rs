@@ -333,7 +333,7 @@ impl Engine {
                     e.state.clone = None;
                     e.add_local_repo_then(dest, true, move |e, id| {
                         if let Some(p) = parent {
-                            e.state.prompt = Some(Prompt::AddUpstream { repo_id: id, url: p });
+                            e.set_prompt(Prompt::AddUpstream { repo_id: id, url: p }, Some(id));
                         }
                         if let Some(f) = followup {
                             e.run_followup(id, f);
@@ -352,10 +352,10 @@ impl Engine {
     }
 
     pub fn add_upstream_remote(&mut self, repo_id: RepoId, u: String) {
-        if self.state.selected != Some(repo_id) {
+        if !self.is_current(repo_id) {
             return;
         }
-        self.state.prompt = None;
+        self.clear_prompt_if(|p| matches!(p, Prompt::AddUpstream { repo_id: id, .. } if *id == repo_id));
         let net = self.network_config();
         self.run_op(
             "Adding upstream",
@@ -364,9 +364,13 @@ impl Engine {
                 ops::add_remote(&ctx.runner, ctx.wd(), "upstream", &u).await?;
                 ops::fetch(&ctx.runner, ctx.wd(), Some("upstream"), None, &net).await
             },
-            |e, r| match r {
-                Ok(()) => e.refresh_pull_requests(true),
-                Err(err) => e.network_error("Couldn't add the upstream remote", &err),
+            |e, repo_id, r| match r {
+                Ok(()) => {
+                    if e.is_current(repo_id) {
+                        e.refresh_pull_requests(true);
+                    }
+                }
+                Err(err) => e.network_error(repo_id, "Couldn't add the upstream remote", &err),
             },
         );
     }
@@ -374,38 +378,41 @@ impl Engine {
     // ------------------------------------------------------------ publish
 
     pub fn publish_repo(&mut self, o: PublishOptions) {
+        let Some(r) = self.repo() else { return };
         if self.token.is_none() {
             self.error_text("Couldn't publish", "Sign in to GitHub first.", Some(ErrorFix::SignInAgain));
             return;
         }
-        let Some(r) = self.repo() else { return };
         if r.remotes.iter().any(|x| x.name == "origin") {
             self.error_text("Couldn't publish", "This repository already has an origin remote.", None);
             return;
         }
         let gh = self.github.clone();
         let net = self.network_config();
-        let branch = r.current_branch().map(String::from);
-        let has_commits = r.head.as_ref().map(|h| !h.is_unborn()).unwrap_or(false);
         self.run_op(
             "Publishing repository",
             HelperPermissions { credential: true, askpass: true, editor: false },
             move |ctx| async move {
+                // A newly opened repository may still be loading its first refs snapshot.
+                if refs::remotes(&ctx.paths)?.iter().any(|r| r.name == "origin") {
+                    return Err(GitError::new(GitErrorKind::InvalidArgument, "This repository already has an origin remote."));
+                }
+                let head = refs::head(&ctx.paths)?;
                 let repo = match gh.create_repository(&o.name, o.private, o.org.as_deref(), &o.description).await {
                     Ok(r) => r,
                     Err(e) => return Err(GitError::new(GitErrorKind::Other, e.to_string())),
                 };
                 ops::add_remote(&ctx.runner, ctx.wd(), "origin", &repo.clone_url).await?;
                 // If the push fails the repo and remote stay; Push retries (F1).
-                if let (Some(b), true) = (branch, has_commits) {
+                if let Some(b) = head.branch().filter(|_| !head.is_unborn()) {
                     let opts = ops::PushOptions { set_upstream: true, force_with_lease: None };
-                    ops::push(&ctx.runner, ctx.wd(), "origin", &b, &b, &opts, None, &net).await?;
+                    ops::push(&ctx.runner, ctx.wd(), "origin", b, b, &opts, None, &net).await?;
                 }
                 Ok(repo.html_url)
             },
-            |e, r| match r {
+            |e, repo_id, r| match r {
                 Ok(u) => e.toast(format!("Published to {u}")),
-                Err(err) => e.network_error("Couldn't publish the repository", &err),
+                Err(err) => e.network_error(repo_id, "Couldn't publish the repository", &err),
             },
         );
     }
@@ -482,7 +489,7 @@ impl Engine {
         };
         if let Some(existing) = r.branches.iter().find(|b| !b.is_remote && b.name == local) {
             if existing.upstream.is_some() && existing.upstream != expected_upstream && name_override.is_none() {
-                self.state.prompt = Some(Prompt::PrBranchName { number, suggestion: format!("{local}-2") });
+                self.set_prompt(Prompt::PrBranchName { number, suggestion: format!("{local}-2") }, Some(r.id));
                 return;
             }
             if r.current_branch() != Some(local.as_str()) {
@@ -531,9 +538,13 @@ impl Engine {
                     }
                 }
             },
-            |e, r| match r {
-                Ok(target) => e.switch_to(target, None),
-                Err(err) => e.network_error("Couldn't check out the pull request", &err),
+            |e, repo_id, r| match r {
+                Ok(target) => {
+                    if e.is_current(repo_id) {
+                        e.switch_to(target, None);
+                    }
+                }
+                Err(err) => e.network_error(repo_id, "Couldn't check out the pull request", &err),
             },
         );
     }
@@ -579,7 +590,9 @@ impl Engine {
                     Some(err) => e.api_error("Couldn't re-run the checks", &err),
                     None => e.toast("Re-running failed checks"),
                 }
-                e.refresh_pull_requests(true);
+                if e.is_current(id) {
+                    e.refresh_pull_requests(true);
+                }
             },
         );
     }

@@ -17,9 +17,9 @@ impl Engine {
                 ops::checkout_side(&ctx.runner, ctx.wd(), &path, ours).await?;
                 ops::stage_paths(&ctx.runner, ctx.wd(), std::slice::from_ref(&path)).await
             },
-            |e, r| {
+            |e, repo_id, r| {
                 if let Err(err) = r {
-                    e.error("Couldn't use that version", &err)
+                    e.repo_error(repo_id, "Couldn't use that version", &err)
                 }
             },
         );
@@ -44,9 +44,9 @@ impl Engine {
                     ops::remove_path(&ctx.runner, ctx.wd(), &path).await
                 }
             },
-            |e, r| {
+            |e, repo_id, r| {
                 if let Err(err) = r {
-                    e.error("Couldn't resolve the file", &err)
+                    e.repo_error(repo_id, "Couldn't resolve the file", &err)
                 }
             },
         );
@@ -115,19 +115,25 @@ impl Engine {
                     }
                 }
             },
-            |e, r| match r {
+            |e, repo_id, r| match r {
                 Ok(msg) => {
                     if let Some(m) = msg {
                         let (s, d) = gh_rustop_git::history::split_message(&m);
                         let nonce = e.id();
-                        if let Some(rs) = e.repo_mut() {
+                        if let Some(rs) = e.repo_mut_if(repo_id) {
                             rs.message_restore = Some((s, d, nonce));
                         }
                     }
-                    e.load_backups();
+                    if e.is_current(repo_id) {
+                        e.load_backups();
+                    }
                 }
-                Err(err) if err.kind == GitErrorKind::MergeConflict => e.toast("More conflicts to resolve"),
-                Err(err) => e.error("Couldn't continue", &err),
+                Err(err) if err.kind == GitErrorKind::MergeConflict => {
+                    if e.is_current(repo_id) {
+                        e.toast("More conflicts to resolve");
+                    }
+                }
+                Err(err) => e.repo_error(repo_id, "Couldn't continue", &err),
             },
         );
     }
@@ -157,9 +163,9 @@ impl Engine {
                 let _ = ctx.store.set_operation::<OperationKind>(ctx.repo_id, None);
                 Ok(())
             },
-            |e, r| match r {
+            |e, repo_id, r| match r {
                 Ok(()) => e.toast("Aborted"),
-                Err(err) => e.error("Couldn't abort", &err),
+                Err(err) => e.repo_error(repo_id, "Couldn't abort", &err),
             },
         );
     }
@@ -171,10 +177,14 @@ impl Engine {
             "Skipping",
             HelperPermissions { editor: true, askpass: true, ..Default::default() },
             move |ctx| async move { conflict::skip_operation(&ctx.runner, ctx.wd(), &op).await },
-            |e, r| match r {
+            |e, repo_id, r| match r {
                 Ok(()) => {}
-                Err(err) if err.kind == GitErrorKind::MergeConflict => e.toast("More conflicts to resolve"),
-                Err(err) => e.error("Couldn't skip", &err),
+                Err(err) if err.kind == GitErrorKind::MergeConflict => {
+                    if e.is_current(repo_id) {
+                        e.toast("More conflicts to resolve");
+                    }
+                }
+                Err(err) => e.repo_error(repo_id, "Couldn't skip", &err),
             },
         );
     }
@@ -192,9 +202,9 @@ impl Engine {
                 ctx.runner.cmd(ctx.wd()).args(["mergetool", "--no-prompt", "--"]).arg(gh_rustop_git::runner::literal_pathspec(&path)).run().await?;
                 Ok(())
             },
-            |e, r| {
+            |e, repo_id, r| {
                 if let Err(err) = r {
-                    e.error("Couldn't open the merge tool", &err)
+                    e.repo_error(repo_id, "Couldn't open the merge tool", &err)
                 }
             },
         );

@@ -76,6 +76,9 @@ impl Engine {
         r.selected_file = path.clone();
         if path.is_none() {
             r.diff = None;
+            if self.state.tab == Tab::Changes {
+                self.begin_diff_read();
+            }
         }
         if let Some(p) = path {
             self.load_diff(p, false);
@@ -85,6 +88,22 @@ impl Engine {
     fn diff_opts(&self, force_large: bool) -> DiffOptions {
         let ctx = self.repo().map(|r| r.diff_context).unwrap_or(3);
         DiffOptions { ignore_whitespace: self.state.settings.diffs.hide_whitespace, context: ctx, force_large }
+    }
+
+    pub fn begin_diff_read(&mut self) -> u64 {
+        self.diff_gen += 1;
+        if let Some(task) = self.diff_task.take() {
+            task.abort();
+        }
+        self.diff_gen
+    }
+
+    pub fn begin_history_diff_read(&mut self) -> u64 {
+        self.history_diff_gen += 1;
+        if let Some(task) = self.history_diff_task.take() {
+            task.abort();
+        }
+        self.history_diff_gen
     }
 
     pub fn load_diff(&mut self, path: String, force_large: bool) {
@@ -99,9 +118,7 @@ impl Engine {
         if large_lines == 0 {
             opts.force_large = true;
         }
-        if let Some(t) = self.diff_task.take() {
-            t.abort();
-        }
+        let generation = self.begin_diff_read();
         self.diff_task = Some(self.spawn(
             async move {
                 let untracked = fc.kind == ChangeKind::Untracked;
@@ -115,7 +132,7 @@ impl Engine {
                 Ok::<_, GitError>((fc, d, images))
             },
             move |e, res| {
-                if !e.is_current(repo_id) {
+                if !e.is_current(repo_id) || e.diff_gen != generation {
                     return;
                 }
                 match res {
@@ -229,11 +246,11 @@ impl Engine {
         if backup {
             let bytes: u64 = files.iter().map(|f| std::fs::metadata(r.paths.workdir.join(&f.path)).map(|m| m.len()).unwrap_or(0)).sum();
             if bytes > DISCARD_BACKUP_LIMIT {
-                self.state.prompt = Some(Prompt::DiscardWithoutBackup { paths, bytes });
+                self.set_prompt(Prompt::DiscardWithoutBackup { paths, bytes }, Some(r.id));
                 return;
             }
         }
-        self.state.prompt = None;
+        self.clear_prompt_if(|p| matches!(p, Prompt::DiscardWithoutBackup { paths: pending, .. } if *pending == paths));
         let dest = self.dirs.discarded();
         self.run_op(
             "Discarding changes",
@@ -244,15 +261,15 @@ impl Engine {
                 }
                 ops::discard_files(&ctx.runner, ctx.wd(), &files, has_head).await
             },
-            move |e, r| match r {
+            move |e, repo_id, r| match r {
                 Ok(()) => {
-                    if let Some(rs) = e.repo_mut() {
+                    if let Some(rs) = e.repo_mut_if(repo_id) {
                         for p in &paths {
                             rs.selection.remove(p);
                         }
                     }
                 }
-                Err(err) => e.error("Couldn't discard the changes", &err),
+                Err(err) => e.repo_error(repo_id, "Couldn't discard the changes", &err),
             },
         );
     }
@@ -271,20 +288,25 @@ impl Engine {
                 backup_files(&ctx, &dest, std::slice::from_ref(&path))?;
                 ops::apply_reverse(&ctx.runner, ctx.wd(), patch).await
             },
-            |e, r| {
+            |e, repo_id, r| {
                 if let Err(err) = r {
-                    e.error("Couldn't discard those lines", &err);
+                    e.repo_error(repo_id, "Couldn't discard those lines", &err);
                 }
             },
         );
     }
 
     pub fn ignore(&mut self, pattern: String) {
-        let Some(r) = self.repo() else { return };
-        if let Err(err) = ops::append_gitignore(&r.paths.workdir, &pattern) {
-            self.error_text("Couldn't update .gitignore", &err.to_string(), None);
-        }
-        self.refresh_status();
+        self.run_op(
+            "Updating .gitignore",
+            HelperPermissions::default(),
+            move |ctx| async move { ops::append_gitignore(ctx.wd(), &pattern).map_err(other) },
+            |e, _, r| {
+                if let Err(err) = r {
+                    e.error_text("Couldn't update .gitignore", &err.message, None);
+                }
+            },
+        );
     }
 
     // ------------------------------------------------------------- commit
@@ -336,12 +358,11 @@ impl Engine {
                     Ok((commit::create_commit(&ctx.runner, &ctx.paths, &req).await?, None))
                 }
             },
-            move |e, r| match r {
+            move |e, repo_id, r| match r {
                 Ok((out, backup)) => {
-                    let id = e.repo().map(|r| r.id).unwrap_or_default();
-                    let _ = e.store.save_draft(id, &branch, &gh_rustop_store::Draft::default());
+                    let _ = e.store.save_draft(repo_id, &branch, &gh_rustop_store::Draft::default());
                     let nonce = e.id();
-                    if let Some(rs) = e.repo_mut() {
+                    if let Some(rs) = e.repo_mut_if(repo_id) {
                         for p in &out.committed_paths {
                             rs.selection.remove(p);
                         }
@@ -352,28 +373,30 @@ impl Engine {
                             None => UndoBanner::Commit { summary: summary2.clone() },
                         });
                     }
-                    if backup.is_some() {
+                    if backup.is_some() && e.is_current(repo_id) {
                         e.load_backups();
                     }
                     if let Some((pending, err)) = out.pending_sync {
-                        let _ = e.store.set_pending_sync(id, Some(&pending));
-                        let eid = e.id();
-                        e.state.errors.push(ErrorBanner {
-                            id: eid,
-                            title: "The commit was made, but the staging area couldn't be updated".into(),
-                            message: gh_rustop_platform::redact::redact(&err.message),
-                            git_output: err.git_output().map(|s| gh_rustop_platform::redact::redact(&s)),
-                            fix: Some(ErrorFix::RetrySync),
-                        });
+                        let _ = e.store.set_pending_sync(repo_id, Some(&pending));
+                        if e.is_current(repo_id) {
+                            let eid = e.id();
+                            e.state.errors.push(ErrorBanner {
+                                id: eid,
+                                title: "The commit was made, but the staging area couldn't be updated".into(),
+                                message: gh_rustop_platform::redact::redact(&err.message),
+                                git_output: err.git_output().map(|s| gh_rustop_platform::redact::redact(&s)),
+                                fix: Some(ErrorFix::RetrySync),
+                            });
+                        }
                     }
-                    if let Some(commit::CommitWarning::ParentMismatch { .. }) = out.warning {
+                    if e.is_current(repo_id) && matches!(out.warning, Some(commit::CommitWarning::ParentMismatch { .. })) {
                         e.notice(
                             "Another tool made a commit while gh-rustop was committing. Your commit may undo its changes.",
                             vec![("Undo commit".into(), Action::UndoLastCommit)],
                         );
                     }
                 }
-                Err(err) => e.error(if amend { "Couldn't amend the commit" } else { "Couldn't commit" }, &err),
+                Err(err) => e.repo_error(repo_id, if amend { "Couldn't amend the commit" } else { "Couldn't commit" }, &err),
             },
         );
     }
@@ -383,16 +406,16 @@ impl Engine {
             "Undoing last commit",
             HelperPermissions::default(),
             |ctx| async move { commit::undo_last_commit(&ctx.runner, &ctx.paths).await },
-            |e, r| match r {
+            |e, repo_id, r| match r {
                 Ok(out) => {
                     let (s, d) = gh_rustop_git::history::split_message(&out.message);
                     let nonce = e.id();
-                    if let Some(rs) = e.repo_mut() {
+                    if let Some(rs) = e.repo_mut_if(repo_id) {
                         rs.undo = None;
                         rs.message_restore = Some((s, d, nonce));
                     }
                 }
-                Err(err) => e.error("Couldn't undo the commit", &err),
+                Err(err) => e.repo_error(repo_id, "Couldn't undo the commit", &err),
             },
         );
     }
@@ -410,16 +433,18 @@ impl Engine {
             if restore { "Restoring backup" } else { "Undoing" },
             HelperPermissions::default(),
             move |ctx| async move { undo_backup_op(&ctx, &b, current.as_deref(), restore, dirty).await },
-            move |e, r| match r {
+            move |e, repo_id, r| match r {
                 Ok(msg) => {
-                    if let Some(rs) = e.repo_mut() {
+                    if let Some(rs) = e.repo_mut_if(repo_id) {
                         rs.undo = None;
                     }
                     e.toast(msg);
-                    e.load_backups();
-                    e.on_head_changed();
+                    if e.is_current(repo_id) {
+                        e.load_backups();
+                        e.on_head_changed();
+                    }
                 }
-                Err(err) => e.error(if restore { "Couldn't restore the backup" } else { "Couldn't undo" }, &err),
+                Err(err) => e.repo_error(repo_id, if restore { "Couldn't restore the backup" } else { "Couldn't undo" }, &err),
             },
         );
     }
@@ -429,10 +454,10 @@ impl Engine {
         r.draft = (summary.clone(), description.clone());
         let id = r.id;
         let branch = r.current_branch().unwrap_or("").to_string();
-        let store = self.store.clone();
-        tokio::task::spawn_blocking(move || {
-            let _ = store.save_draft(id, &branch, &gh_rustop_store::Draft { summary, description });
-        });
+        // Synchronous, so a later clear (after a commit) can't be overtaken (R-100).
+        if let Err(err) = self.store.save_draft(id, &branch, &gh_rustop_store::Draft { summary, description }) {
+            tracing::warn!(error = %err, "couldn't save the draft");
+        }
     }
 
     pub fn retry_pending_sync(&mut self, user: bool) {
@@ -445,17 +470,19 @@ impl Engine {
             "Updating the staging area",
             HelperPermissions::default(),
             move |ctx| async move { commit::retry_pending_sync(&ctx.runner, ctx.wd(), &pending).await },
-            move |e, r| match r {
+            move |e, repo_id, r| match r {
                 Ok(outcome) => {
-                    let _ = e.store.set_pending_sync::<PendingSync>(id, None);
-                    e.state.errors.retain(|x| x.fix != Some(ErrorFix::RetrySync));
+                    let _ = e.store.set_pending_sync::<PendingSync>(repo_id, None);
+                    if e.is_current(repo_id) {
+                        e.state.errors.retain(|x| x.fix != Some(ErrorFix::RetrySync));
+                    }
                     if outcome == RetryOutcome::Dropped && user {
                         e.toast("The staging area changed since, so it was left as it is");
                     }
                 }
                 Err(err) => {
                     if user {
-                        e.error("Couldn't update the staging area", &err)
+                        e.repo_error(repo_id, "Couldn't update the staging area", &err)
                     }
                 }
             },
@@ -472,10 +499,10 @@ impl Engine {
             "Stashing changes",
             HelperPermissions::default(),
             move |ctx| async move { ops::stash_push(&ctx.runner, ctx.wd(), &ops::stash_marker(&branch)).await },
-            |e, r| match r {
+            |e, repo_id, r| match r {
                 Ok(Some(_)) => e.toast("Changes stashed"),
                 Ok(None) => e.toast("Nothing to stash"),
-                Err(err) => e.error("Couldn't stash the changes", &err),
+                Err(err) => e.repo_error(repo_id, "Couldn't stash the changes", &err),
             },
         );
     }
@@ -497,13 +524,16 @@ impl Engine {
         let Some(head) = r.head.as_ref().and_then(|h| h.oid()).and_then(|o| gh_rustop_git::ObjectId::from_hex(o.as_bytes()).ok()) else { return };
         let paths = r.paths.clone();
         let id = r.id;
+        self.co_authors_gen += 1;
+        let generation = self.co_authors_gen;
         self.spawn_blocking(
             move || gh_rustop_git::history::recent_authors(&paths, head, 2000).unwrap_or_default(),
             move |e, v| {
-                if let Some(r) = e.repo_mut() {
-                    if r.id == id {
-                        r.co_author_candidates = Arc::new(v);
-                    }
+                if e.co_authors_gen != generation {
+                    return;
+                }
+                if let Some(r) = e.repo_mut_if(id) {
+                    r.co_author_candidates = Arc::new(v);
                 }
             },
         );

@@ -58,7 +58,7 @@ impl Engine {
                 SwitchChanges::Leave if current.is_some() => false,
                 SwitchChanges::Bring => true,
                 _ => {
-                    self.state.prompt = Some(Prompt::SwitchWithChanges { target });
+                    self.set_prompt(Prompt::SwitchWithChanges { target }, Some(r.id));
                     return;
                 }
             },
@@ -106,18 +106,20 @@ impl Engine {
                 }
                 r
             },
-            move |e, r| match r {
-                Ok(Some((out, b))) => e.after_rewrite(Ok((out, b)), "Cherry-picked the commits", "Couldn't cherry-pick"),
+            move |e, repo_id, r| match r {
+                Ok(Some((out, b))) => e.after_rewrite(repo_id, Ok((out, b)), "Cherry-picked the commits", "Couldn't cherry-pick"),
                 Ok(None) => {
-                    if matches!(target, SwitchTarget::Detached(_)) {
+                    if matches!(target, SwitchTarget::Detached(_)) && e.is_current(repo_id) {
                         e.toast("You're not on a branch now (detached HEAD). Create a branch to keep new commits.");
                     }
                 }
                 Err(err) if err.kind == GitErrorKind::MergeConflict => {
-                    e.load_backups();
-                    e.toast("There are conflicts to resolve");
+                    if e.is_current(repo_id) {
+                        e.load_backups();
+                        e.toast("There are conflicts to resolve");
+                    }
                 }
-                Err(err) => e.error("Couldn't switch branches", &err),
+                Err(err) => e.repo_error(repo_id, "Couldn't switch branches", &err),
             },
         );
     }
@@ -156,9 +158,9 @@ impl Engine {
                 }
                 Ok(())
             },
-            |e, r| {
+            |e, repo_id, r| {
                 if let Err(err) = r {
-                    e.error("Couldn't create the branch", &err)
+                    e.repo_error(repo_id, "Couldn't create the branch", &err)
                 }
             },
         );
@@ -173,9 +175,9 @@ impl Engine {
             "Renaming branch",
             HelperPermissions::default(),
             move |ctx| async move { ops::rename_branch(&ctx.runner, ctx.wd(), &old, &new).await },
-            |e, r| {
+            |e, repo_id, r| {
                 if let Err(err) = r {
-                    e.error("Couldn't rename the branch", &err)
+                    e.repo_error(repo_id, "Couldn't rename the branch", &err)
                 }
             },
         );
@@ -205,12 +207,14 @@ impl Engine {
                 }
                 Ok(())
             },
-            |e, r| match r {
+            |e, repo_id, r| match r {
                 Ok(()) => {
-                    e.load_backups();
+                    if e.is_current(repo_id) {
+                        e.load_backups();
+                    }
                     e.toast("Branch deleted. It can be restored from the backups list.");
                 }
-                Err(err) => e.error("Couldn't delete the branch", &err),
+                Err(err) => e.repo_error(repo_id, "Couldn't delete the branch", &err),
             },
         );
     }
@@ -240,24 +244,28 @@ impl Engine {
                 }
                 Ok((out, msg))
             },
-            move |e, r| match r {
+            move |e, repo_id, r| match r {
                 Ok((_, Some(m))) => {
                     let (s, d) = gh_rustop_git::history::split_message(&m);
                     let nonce = e.id();
-                    if let Some(rs) = e.repo_mut() {
+                    if let Some(rs) = e.repo_mut_if(repo_id) {
                         rs.message_restore = Some((s, d, nonce));
                         rs.compare = None;
                     }
                     e.toast("Squashed the changes. Review and commit them.");
                 }
                 Ok((_, None)) => {
-                    if let Some(rs) = e.repo_mut() {
+                    if let Some(rs) = e.repo_mut_if(repo_id) {
                         rs.compare = None;
                     }
                     e.toast("Merged")
                 }
-                Err(err) if err.kind == GitErrorKind::MergeConflict => e.toast("There are conflicts to resolve"),
-                Err(err) => e.error("Couldn't merge", &err),
+                Err(err) if err.kind == GitErrorKind::MergeConflict => {
+                    if e.is_current(repo_id) {
+                        e.toast("There are conflicts to resolve");
+                    }
+                }
+                Err(err) => e.repo_error(repo_id, "Couldn't merge", &err),
             },
         );
     }
@@ -275,11 +283,11 @@ impl Engine {
             "Rebasing",
             HelperPermissions { editor: true, askpass: true, ..Default::default() },
             move |ctx| async move { with_backup(&ctx, "Rebase", vec![branch], || ops::rebase_onto(&ctx.runner, ctx.wd(), &base, progress)).await },
-            |e, r| {
-                if let Some(rs) = e.repo_mut() {
+            |e, repo_id, r| {
+                if let Some(rs) = e.repo_mut_if(repo_id) {
                     rs.compare = None;
                 }
-                e.after_rewrite(r, "Rebased the branch", "Couldn't rebase")
+                e.after_rewrite(repo_id, r, "Rebased the branch", "Couldn't rebase")
             },
         );
     }
@@ -308,12 +316,14 @@ impl Engine {
                 }
                 Ok(())
             },
-            |e, r| match r {
+            |e, repo_id, r| match r {
                 Ok(()) => e.toast("Restored the stashed changes"),
                 Err(err) if err.kind == GitErrorKind::MergeConflict => {
-                    e.toast("The stashed changes conflict. Resolve them, or abort to undo.");
+                    if e.is_current(repo_id) {
+                        e.toast("The stashed changes conflict. Resolve them, or abort to undo.");
+                    }
                 }
-                Err(err) => e.error("Couldn't restore the stash", &err),
+                Err(err) => e.repo_error(repo_id, "Couldn't restore the stash", &err),
             },
         );
     }
@@ -323,9 +333,13 @@ impl Engine {
             "Dropping stash",
             HelperPermissions::default(),
             move |ctx| async move { drop_stash_backed_up(&ctx, &oid).await },
-            |e, r| match r {
-                Ok(()) => e.load_backups(),
-                Err(err) => e.error("Couldn't drop the stash", &err),
+            |e, repo_id, r| match r {
+                Ok(()) => {
+                    if e.is_current(repo_id) {
+                        e.load_backups();
+                    }
+                }
+                Err(err) => e.repo_error(repo_id, "Couldn't drop the stash", &err),
             },
         );
     }
@@ -333,7 +347,16 @@ impl Engine {
     // ----------------------------------------------------------- prompts
 
     pub fn confirm_prompt(&mut self, dont_ask_again: bool) {
-        let Some(p) = self.state.prompt.take() else { return };
+        if self.discard_stale_prompt() {
+            return;
+        }
+        match &self.state.prompt {
+            Some(Prompt::AddFoundRepo { .. }) => return self.confirm_add_found_repo(),
+            Some(Prompt::SchemeOwnedByOther { .. }) => return self.use_scheme_anyway(),
+            Some(Prompt::StashBeforeOperation { .. } | Prompt::RewritePushed { .. } | Prompt::DiscardWithoutBackup { .. } | Prompt::AddUpstream { .. }) => {}
+            _ => return,
+        }
+        let Some((p, prompt_repo)) = self.take_prompt() else { return };
         match p {
             Prompt::StashBeforeOperation { then, .. } => {
                 let Some(branch) = self.repo().and_then(|r| r.current_branch()).map(String::from) else {
@@ -344,31 +367,27 @@ impl Engine {
                     "Stashing changes",
                     HelperPermissions::default(),
                     move |ctx| async move { ops::stash_push(&ctx.runner, ctx.wd(), &ops::stash_marker(&branch)).await },
-                    move |e, r| match r {
-                        Ok(_) => e.run_confirmed(*then),
-                        Err(err) => e.error("Couldn't stash the changes", &err),
+                    move |e, repo_id, r| match r {
+                        Ok(_) => {
+                            if e.is_current(repo_id) {
+                                e.run_confirmed(*then);
+                            }
+                        }
+                        Err(err) => e.repo_error(repo_id, "Couldn't stash the changes", &err),
                     },
                 );
             }
             Prompt::RewritePushed { then } => {
                 if dont_ask_again {
-                    if let Some(id) = self.repo().map(|r| r.id) {
+                    if let Some(id) = prompt_repo {
                         let _ = self.store.set_answer(id, "rewrite_pushed", Some("dont_warn"));
                     }
                 }
                 self.run_confirmed(*then);
             }
             Prompt::DiscardWithoutBackup { paths, .. } => self.discard_files(paths, false),
-            Prompt::AddFoundRepo { path, request } => {
-                self.state.prompt = Some(Prompt::AddFoundRepo { path, request });
-                self.confirm_add_found_repo();
-            }
             Prompt::AddUpstream { repo_id, url } => self.add_upstream_remote(repo_id, url),
-            Prompt::SchemeOwnedByOther { owner } => {
-                self.state.prompt = Some(Prompt::SchemeOwnedByOther { owner });
-                self.use_scheme_anyway();
-            }
-            other => self.state.prompt = Some(other),
+            _ => {}
         }
     }
 
