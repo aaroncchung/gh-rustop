@@ -8,13 +8,13 @@ Read-only bug review of the whole workspace, split into units by risk. Briefs ar
 | Phase | Unit | Model · effort | Status |
 |---|---|---|---|
 | 0 | Automated checks (clippy pedantic, tests, layering) | — | running |
-| 1 · wave 1 | B Commit flow | Gemini 4 Neon · high | pending |
-| 1 · wave 1 | B′ Commit flow (second opinion) | GPT-6.2 Sol · high | pending |
-| 1 · wave 1 | E1 Links, IPC, launching | Gemini 4 Neon · high | pending |
-| 1 · wave 1 | E1′ Links, IPC, launching (second opinion) | GPT-6.2 Sol · high | pending |
-| 1 · wave 1 | A Running Git | Gemini 4 Neon · high | pending |
-| 1 · wave 1 | C1 History rewrites and Undo | Gemini 4 Neon · high | pending |
-| 2 | X Cross-crate invariants | Claude Opus 5.5 · high | pending |
+| 1 · wave 1 | B Commit flow | Gemini 4 Neon · high | running |
+| 1 · wave 1 | B′ Commit flow (second opinion) | GPT-6.2 Sol · high | running |
+| 1 · wave 1 | E1 Links, IPC, launching | Gemini 4 Neon · high | running |
+| 1 · wave 1 | E1′ Links, IPC, launching (second opinion) | GPT-6.2 Sol · high | done · 14 findings (1 critical, 4 high) |
+| 1 · wave 1 | A Running Git | Gemini 4 Neon · high | running |
+| 1 · wave 1 | C1 History rewrites and Undo | Gemini 4 Neon · high | running |
+| 2 | X Cross-crate invariants | Claude Opus 5.5 · high | running |
 | 1 · wave 2 | D Controller, concurrency, storage | Gemini 4 Neon · high | pending |
 | 1 · wave 2 | C2 Branches, sync, conflicts | GPT-6.2 Sol · high | pending |
 | 1 · wave 2 | E2 GitHub, auth, secrets | GPT-6.2 Sol · high | pending |
