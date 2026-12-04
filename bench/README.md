@@ -57,4 +57,19 @@ Record the exact specs here when running the gating benchmarks:
 ## Results
 
 <!-- results:start -->
+
+| Metric | 2026-12-04 linux (quick) |
+|---|---:|
+| `P1.first_start_ms` | 133.0 |
+| `P10.diff_lines.5k` | 5001.0 |
+| `P10.diff_plain_ms.5k` | 3.1 |
+| `P2.warm_start_ms` | 89.0 |
+| `P3.idle_pss_mb` | 85.3 |
+| `P3.idle_rss_mb` | 97.7 |
+| `P7.status_ms.conflict` | 2.7 |
+| `P7.status_ms.dirty` | 35.6 |
+| `P7.status_ms.small` | 2.2 |
+| `P8.history_first_page_ms.dirty` | 0.4 |
+| `P8.history_first_page_ms.small` | 4.6 |
+
 <!-- results:end -->

@@ -1,0 +1,24 @@
+{
+  "date": "2026-12-04",
+  "os": "linux",
+  "quick": true,
+  "git": "git version 2.53.0",
+  "metrics": {
+    "P1.first_start_ms": 133.0,
+    "P10.diff_lines.5k": 5001.0,
+    "P10.diff_plain_ms.5k": 3.1026510000000003,
+    "P2.warm_start_ms": 89.0,
+    "P3.idle_pss_mb": 85.345703125,
+    "P3.idle_rss_mb": 97.734375,
+    "P7.status_ms.conflict": 2.695467,
+    "P7.status_ms.dirty": 35.625813,
+    "P7.status_ms.small": 2.2155310000000004,
+    "P8.history_first_page_ms.dirty": 0.40912099999999996,
+    "P8.history_first_page_ms.small": 4.551507
+  },
+  "notes": [
+    "medium/large not given (pass --repo medium=<cargo checkout> --repo large=<linux checkout>); their targets weren't measured",
+    "P1 here is the first start on a fresh profile; a true cold start needs a reboot (or dropped caches) first",
+    "P4 (busy session) needs the debug IPC command, which isn't implemented yet"
+  ]
+}
