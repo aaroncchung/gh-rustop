@@ -1,0 +1,23 @@
+[package]
+name = "gh-rustop-state"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+gh-rustop-git.workspace = true
+gh-rustop-github.workspace = true
+gh-rustop-store.workspace = true
+gh-rustop-platform.workspace = true
+tokio.workspace = true
+parking_lot.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+chrono.workspace = true
+notify.workspace = true
+rand.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+tokio = { workspace = true, features = ["test-util"] }

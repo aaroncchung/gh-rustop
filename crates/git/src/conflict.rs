@@ -1,0 +1,276 @@
+//! Detecting in-progress operations and scanning conflict markers (F5).
+
+use std::path::Path;
+
+use serde::{Deserialize, Serialize};
+
+use crate::errors::GitError;
+use crate::repo::RepoPaths;
+use crate::runner::{GitRunner, literal_pathspec};
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum OperationKind {
+    Merge { merge_head: String },
+    SquashMerge,
+    Rebase { step: Option<u32>, total: Option<u32>, onto: Option<String>, head_name: Option<String>, stopped_at: Option<String> },
+    CherryPick { head: String },
+    Revert { head: String },
+    /// A stash apply/pop started by gh-rustop (saved in the database).
+    StashApply { stash_oid: String, pop: bool },
+    /// Unmerged entries with no other clue: Abort only (`git reset --merge`).
+    Unknown,
+}
+
+impl OperationKind {
+    pub fn label(&self) -> &'static str {
+        match self {
+            OperationKind::Merge { .. } => "Merge",
+            OperationKind::SquashMerge => "Squash merge",
+            OperationKind::Rebase { .. } => "Rebase",
+            OperationKind::CherryPick { .. } => "Cherry-pick",
+            OperationKind::Revert { .. } => "Revert",
+            OperationKind::StashApply { .. } => "Stash",
+            OperationKind::Unknown => "Conflicts",
+        }
+    }
+
+    pub fn supports_skip(&self) -> bool {
+        matches!(self, OperationKind::Rebase { .. } | OperationKind::CherryPick { .. })
+    }
+}
+
+fn read_trim(p: &Path) -> Option<String> {
+    std::fs::read_to_string(p).ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty())
+}
+
+/// Reads the state files from the git dir. `has_unmerged` comes from status;
+/// `saved` is gh-rustop's own record for squash merges and stash applies.
+pub fn detect_operation(paths: &RepoPaths, has_unmerged: bool, saved: Option<&OperationKind>) -> Option<OperationKind> {
+    let g = &paths.git_dir;
+    for dir in ["rebase-merge", "rebase-apply"] {
+        let d = g.join(dir);
+        if d.is_dir() {
+            let (step, total) = if dir == "rebase-merge" {
+                (read_trim(&d.join("msgnum")), read_trim(&d.join("end")))
+            } else {
+                (read_trim(&d.join("next")), read_trim(&d.join("last")))
+            };
+            // `git am` also uses rebase-apply; treat it as a rebase only when
+            // it says so.
+            if dir == "rebase-apply" && d.join("applying").exists() {
+                continue;
+            }
+            return Some(OperationKind::Rebase {
+                step: step.and_then(|s| s.parse().ok()),
+                total: total.and_then(|s| s.parse().ok()),
+                onto: read_trim(&d.join("onto")),
+                head_name: read_trim(&d.join("head-name")).map(|h| h.trim_start_matches("refs/heads/").to_string()),
+                stopped_at: read_trim(&d.join("stopped-sha")),
+            });
+        }
+    }
+    if let Some(h) = read_trim(&g.join("MERGE_HEAD")) {
+        return Some(OperationKind::Merge { merge_head: h.lines().next().unwrap_or_default().to_string() });
+    }
+    if let Some(h) = read_trim(&g.join("CHERRY_PICK_HEAD")) {
+        return Some(OperationKind::CherryPick { head: h });
+    }
+    if let Some(h) = read_trim(&g.join("REVERT_HEAD")) {
+        return Some(OperationKind::Revert { head: h });
+    }
+    if let Some(s) = saved {
+        return Some(s.clone());
+    }
+    if has_unmerged {
+        if g.join("SQUASH_MSG").exists() {
+            return Some(OperationKind::SquashMerge);
+        }
+        return Some(OperationKind::Unknown);
+    }
+    // A squash merge without conflicts leaves SQUASH_MSG and staged changes;
+    // it's not "in progress" from our point of view.
+    None
+}
+
+/// Reads `SQUASH_MSG` with Git's comment lines removed.
+pub fn read_squash_msg(paths: &RepoPaths, comment_char: &str) -> Option<String> {
+    let s = std::fs::read_to_string(paths.git_dir.join("SQUASH_MSG")).ok()?;
+    Some(strip_comments(&s, comment_char))
+}
+
+pub fn strip_comments(s: &str, comment: &str) -> String {
+    let kept: Vec<&str> = s.lines().filter(|l| !l.starts_with(comment)).collect();
+    kept.join("\n").trim().to_string()
+}
+
+/// Conflict marker size from the `conflict-marker-size` attribute.
+pub async fn marker_size(runner: &GitRunner, wd: &Path, path: &str) -> usize {
+    let out = runner.cmd(wd).args(["check-attr", "conflict-marker-size", "--"]).arg(path).run().await;
+    out.ok()
+        .and_then(|o| o.stdout_str().rsplit(": ").next().and_then(|v| v.trim().parse().ok()))
+        .unwrap_or(7)
+}
+
+/// True if the content still contains conflict markers. Only lines that
+/// start with a marker count (F5).
+pub fn has_conflict_markers(content: &[u8], size: usize) -> bool {
+    let open = vec![b'<'; size];
+    let mid = vec![b'='; size];
+    let close = vec![b'>'; size];
+    let is_marker = |line: &[u8], m: &[u8], needs_space: bool| {
+        line.starts_with(m)
+            && match line.get(m.len()) {
+                None => true,
+                Some(b' ') | Some(b'\r') => true,
+                Some(_) => !needs_space && false,
+            }
+    };
+    let mut saw_open = false;
+    let mut saw_mid = false;
+    for line in content.split(|b| *b == b'\n') {
+        if is_marker(line, &open, true) {
+            saw_open = true;
+        } else if saw_open && is_marker(line, &mid, false) {
+            saw_mid = true;
+        } else if saw_mid && is_marker(line, &close, true) {
+            return true;
+        }
+    }
+    saw_open
+}
+
+pub fn looks_binary(content: &[u8]) -> bool {
+    content.iter().take(8000).any(|b| *b == 0)
+}
+
+/// Resolution state of one conflicted path (F5 resolving rules).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Resolution {
+    Unresolved,
+    /// No markers left (text files only).
+    MarkersGone,
+    /// The file is binary or not text: the user must pick a side.
+    NeedsSide,
+    /// The file was deleted from the working tree.
+    Deleted,
+}
+
+pub async fn scan_conflicted_file(runner: &GitRunner, wd: &Path, path: &str) -> Result<Resolution, GitError> {
+    let full = wd.join(path);
+    let Ok(content) = std::fs::read(&full) else { return Ok(Resolution::Deleted) };
+    if looks_binary(&content) {
+        return Ok(Resolution::NeedsSide);
+    }
+    // Files Git doesn't treat as text (e.g. `-text`/`binary` attributes).
+    let attr = runner.cmd(wd).args(["check-attr", "text", "diff", "--"]).arg(path).run().await.ok();
+    if let Some(a) = attr {
+        let s = a.stdout_str();
+        if s.contains("diff: unset") || s.contains("text: unset") {
+            return Ok(Resolution::NeedsSide);
+        }
+    }
+    let size = marker_size(runner, wd, path).await;
+    Ok(if has_conflict_markers(&content, size) { Resolution::Unresolved } else { Resolution::MarkersGone })
+}
+
+/// The two sides' display names (F5 table), never "ours"/"theirs".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SideNames {
+    pub ours: String,
+    pub theirs: String,
+}
+
+pub fn side_names(op: &OperationKind, current_branch: Option<&str>, other: Option<&str>) -> SideNames {
+    let cur = current_branch.unwrap_or("current branch").to_string();
+    match op {
+        OperationKind::Merge { .. } | OperationKind::SquashMerge => {
+            SideNames { ours: cur, theirs: other.unwrap_or("the merged branch").to_string() }
+        }
+        // During a rebase "ours" is the base plus commits already replayed,
+        // and "theirs" is the commit being replayed (`other` = its summary).
+        OperationKind::Rebase { onto, .. } => SideNames {
+            ours: onto.as_ref().map(|o| format!("the base ({})", &o[..o.len().min(7)])).unwrap_or_else(|| "the base".into()),
+            theirs: other.map(|s| format!("\"{s}\"")).unwrap_or_else(|| "the commit being replayed".into()),
+        },
+        OperationKind::CherryPick { .. } => SideNames { ours: cur, theirs: other.unwrap_or("the commit being picked").into() },
+        OperationKind::Revert { head } => SideNames { ours: cur, theirs: format!("before {}", &head[..head.len().min(7)]) },
+        OperationKind::StashApply { .. } => SideNames { ours: cur, theirs: "your stashed changes".into() },
+        OperationKind::Unknown => SideNames { ours: cur, theirs: "the other side".into() },
+    }
+}
+
+/// Continue/abort/skip commands (F5 recovery table).
+pub async fn continue_operation(runner: &GitRunner, wd: &Path, op: &OperationKind, resolved: &[String]) -> Result<(), GitError> {
+    crate::ops::stage_paths(runner, wd, resolved).await?;
+    match op {
+        OperationKind::Merge { .. } => {
+            runner.cmd(wd).args(["commit", "--no-edit"]).run().await?;
+        }
+        OperationKind::Rebase { .. } => {
+            runner.cmd(wd).config("commit.cleanup", "whitespace").args(["rebase", "--continue"]).run().await?;
+        }
+        OperationKind::CherryPick { .. } => {
+            runner.cmd(wd).config("commit.cleanup", "whitespace").args(["cherry-pick", "--continue"]).run().await?;
+        }
+        OperationKind::Revert { .. } => {
+            runner.cmd(wd).config("commit.cleanup", "whitespace").args(["revert", "--continue"]).run().await?;
+        }
+        OperationKind::SquashMerge => {
+            // Unstage the resolved tree; the caller reads SQUASH_MSG first
+            // and removes it afterwards.
+            runner.cmd(wd).args(["reset", "-q"]).run().await?;
+        }
+        OperationKind::StashApply { .. } => {
+            let mut cmd = runner.cmd(wd).args(["reset", "-q", "--"]);
+            for p in resolved {
+                cmd = cmd.arg(literal_pathspec(p));
+            }
+            if !resolved.is_empty() {
+                cmd.run().await?;
+            }
+        }
+        OperationKind::Unknown => {}
+    }
+    Ok(())
+}
+
+pub async fn abort_operation(runner: &GitRunner, wd: &Path, op: &OperationKind) -> Result<(), GitError> {
+    let args: &[&str] = match op {
+        OperationKind::Merge { .. } => &["merge", "--abort"],
+        OperationKind::Rebase { .. } => &["rebase", "--abort"],
+        OperationKind::CherryPick { .. } => &["cherry-pick", "--abort"],
+        OperationKind::Revert { .. } => &["revert", "--abort"],
+        OperationKind::SquashMerge | OperationKind::StashApply { .. } | OperationKind::Unknown => &["reset", "--merge"],
+    };
+    runner.cmd(wd).args(args).run().await?;
+    Ok(())
+}
+
+pub async fn skip_operation(runner: &GitRunner, wd: &Path, op: &OperationKind) -> Result<(), GitError> {
+    match op {
+        OperationKind::Rebase { .. } => runner.cmd(wd).args(["rebase", "--skip"]).run().await?,
+        OperationKind::CherryPick { .. } => runner.cmd(wd).args(["cherry-pick", "--skip"]).run().await?,
+        _ => return Err(crate::ops::not_supported("Skip isn't available for this operation.")),
+    };
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn markers() {
+        let c = b"a\n<<<<<<< HEAD\nx\n=======\ny\n>>>>>>> branch\nb\n";
+        assert!(has_conflict_markers(c, 7));
+        assert!(!has_conflict_markers(b"a\n  <<<<<<< not at start\n", 7));
+        assert!(!has_conflict_markers(b"========\nunderline\n", 7));
+        assert!(has_conflict_markers(b"<<<<<<<<<<\nx\n==========\ny\n>>>>>>>>>> b\n", 10));
+        assert!(!has_conflict_markers(b"resolved\n", 7));
+    }
+
+    #[test]
+    fn strips_comments() {
+        assert_eq!(strip_comments("Squashed commit\n# comment\n\nbody", "#"), "Squashed commit\n\nbody");
+    }
+}

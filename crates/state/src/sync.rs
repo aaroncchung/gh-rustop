@@ -1,0 +1,360 @@
+//! Fetch, pull, push, force push and publish (F4).
+
+use std::time::Instant;
+
+use gh_rustop_git::backup::BackedUpRef;
+use gh_rustop_git::errors::{GitError, GitErrorKind, SuggestedFix};
+use gh_rustop_git::ops::{self, PullMode, PushOptions};
+use gh_rustop_git::{ObjectId, backup, history};
+use gh_rustop_platform::ipc::HelperPermissions;
+use gh_rustop_store::settings::PullStrategy;
+
+use crate::Action;
+use crate::changes::save_backup;
+use crate::controller::Engine;
+use crate::model::*;
+
+fn net_perms(user: bool) -> HelperPermissions {
+    HelperPermissions { credential: true, askpass: user, editor: false }
+}
+
+impl Engine {
+    /// Remotes to fetch: the current branch's upstream remote (or origin),
+    /// plus the PR base remote if different.
+    fn fetch_remotes(&self) -> Vec<String> {
+        let Some(r) = self.repo() else { return vec![] };
+        let mut v = Vec::new();
+        let primary = r
+            .current_branch_info()
+            .and_then(|b| b.upstream_remote.clone())
+            .or_else(|| r.remotes.iter().find(|x| x.name == "origin").map(|x| x.name.clone()))
+            .or_else(|| r.remotes.first().map(|x| x.name.clone()));
+        if let Some(p) = primary {
+            v.push(p);
+        }
+        if let Some(b) = &r.prs.base_remote {
+            if !v.contains(b) {
+                v.push(b.clone());
+            }
+        }
+        v
+    }
+
+    pub fn fetch(&mut self, user: bool) {
+        let remotes = self.fetch_remotes();
+        if remotes.is_empty() {
+            if user {
+                self.toast("This repository has no remotes to fetch from");
+            }
+            return;
+        }
+        if !user && self.repo().map(|r| r.busy.is_some()).unwrap_or(true) {
+            return;
+        }
+        let progress = if user { self.progress_fn() } else { None };
+        let net = self.network_config();
+        self.run_op(
+            "Fetching",
+            net_perms(user),
+            move |ctx| async move {
+                for r in &remotes {
+                    ops::fetch(&ctx.runner, ctx.wd(), Some(r), progress.clone(), &net).await?;
+                }
+                Ok(())
+            },
+            move |e, r| {
+                if let Some(rs) = e.repo_mut() {
+                    rs.last_fetch = Some(Instant::now());
+                    match &r {
+                        Ok(()) => rs.fetch_failures = 0,
+                        Err(_) => rs.fetch_failures += 1,
+                    }
+                }
+                match r {
+                    Ok(()) => e.refresh_pull_requests(false),
+                    Err(err) if user => e.network_error("Couldn't fetch", &err),
+                    Err(err) => {
+                        if err.kind == GitErrorKind::AuthenticationFailed && e.token.is_some() {
+                            e.network_error("Couldn't fetch", &err);
+                        } else {
+                            tracing::info!(error = %err.message, "background fetch failed");
+                        }
+                    }
+                }
+            },
+        );
+    }
+
+    /// Auth failures offer "Sign in again" for github.com (§8.3).
+    pub fn network_error(&mut self, title: &str, err: &GitError) {
+        if err.kind == GitErrorKind::AuthenticationFailed && self.repo().map(|r| r.is_github).unwrap_or(false) {
+            let id = self.id();
+            self.state.errors.push(ErrorBanner {
+                id,
+                title: title.to_string(),
+                message: "GitHub didn't accept your credentials. Sign in again to continue.".into(),
+                git_output: err.git_output().map(|s| gh_rustop_platform::redact::redact(&s)),
+                fix: Some(ErrorFix::SignInAgain),
+            });
+        } else {
+            self.error(title, err);
+        }
+    }
+
+    pub fn pull(&mut self, rebase: Option<bool>) {
+        let Some(r) = self.repo() else { return };
+        let Some(info) = r.current_branch_info().cloned() else {
+            self.error_text("Couldn't pull", "Pulling needs a branch to be checked out.", None);
+            return;
+        };
+        let (Some(remote), Some(up_branch)) = (info.upstream_remote.clone(), info.upstream_branch.clone()) else {
+            self.error(
+                "Couldn't pull",
+                &GitError::new(GitErrorKind::NoUpstream, format!("{} hasn't been published yet.", info.name)),
+            );
+            return;
+        };
+        let id = r.id;
+        let wd = r.paths.workdir.clone();
+        let diverged = info.ahead > 0 && info.behind > 0;
+        let mode = if !diverged {
+            PullMode::FastForward
+        } else {
+            match rebase {
+                Some(true) => PullMode::Rebase,
+                Some(false) => PullMode::Merge,
+                None => {
+                    // pull.rebase from Git config, then our remembered answer,
+                    // then the setting.
+                    let cfg = std::process::Command::new(self.runner.git_path())
+                        .current_dir(&wd)
+                        .envs(self.git_env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+                        .args(["config", "--get", "pull.rebase"])
+                        .output()
+                        .ok()
+                        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                        .filter(|s| !s.is_empty());
+                    let remembered = self.store.answer(id, "pull").ok().flatten();
+                    match (cfg.as_deref(), remembered.as_deref(), self.state.settings.behaviour.pull_strategy) {
+                        (Some("false"), _, _) => PullMode::Merge,
+                        (Some(_), _, _) => PullMode::Rebase,
+                        (None, Some("rebase"), _) => PullMode::Rebase,
+                        (None, Some("merge"), _) => PullMode::Merge,
+                        (None, _, PullStrategy::Merge) => PullMode::Merge,
+                        (None, _, PullStrategy::Rebase) => PullMode::Rebase,
+                        (None, _, PullStrategy::Ask) => {
+                            self.state.prompt = Some(Prompt::PullDiverged);
+                            return;
+                        }
+                    }
+                }
+            }
+        };
+        if diverged && !self.confirmed && !self.require_clean("Pull", Action::PullWith { rebase: mode == PullMode::Rebase, remember: false }) {
+            return;
+        }
+        let progress = self.progress_fn();
+        let net = self.network_config();
+        let branch_ref = format!("refs/heads/{}", info.name);
+        self.run_op(
+            "Pulling",
+            HelperPermissions { credential: true, askpass: true, editor: true },
+            move |ctx| async move {
+                if mode == PullMode::Rebase {
+                    crate::changes::with_backup(&ctx, "Pull with rebase", vec![branch_ref], || async {
+                        ops::pull(&ctx.runner, ctx.wd(), &remote, &up_branch, mode, progress, &net).await
+                    })
+                    .await
+                    .map(|_| ())
+                } else {
+                    ops::pull(&ctx.runner, ctx.wd(), &remote, &up_branch, mode, progress, &net).await
+                }
+            },
+            move |e, r| {
+                if mode == PullMode::Rebase {
+                    e.load_backups();
+                }
+                match r {
+                    Ok(()) => {
+                        if let Some(rs) = e.repo_mut() {
+                            rs.last_fetch = Some(Instant::now());
+                        }
+                        e.refresh_pull_requests(false);
+                    }
+                    Err(err) if err.kind == GitErrorKind::MergeConflict || err.kind == GitErrorKind::RebaseInProgress => {
+                        e.toast("There are conflicts to resolve")
+                    }
+                    Err(err) => e.network_error("Couldn't pull", &err),
+                }
+            },
+        );
+    }
+
+    pub fn push(&mut self) {
+        let Some(r) = self.repo() else { return };
+        let Some(info) = r.current_branch_info().cloned() else {
+            self.error_text("Couldn't push", "Pushing needs a branch to be checked out.", None);
+            return;
+        };
+        let (Some(remote), Some(up_branch), Some(upstream)) = (info.upstream_remote.clone(), info.upstream_branch.clone(), info.upstream.clone()) else {
+            self.publish_branch(None);
+            return;
+        };
+        if info.behind > 0 {
+            if info.ahead == 0 {
+                self.error(
+                    "Couldn't push",
+                    &GitError::new(GitErrorKind::PushRejectedNonFastForward, "The remote branch has commits you don't have yet. Pull first."),
+                );
+                return;
+            }
+            // Diverged: offer a force push listing what it overwrites (F4).
+            let Some(up) = r.branches.iter().find(|b| b.full_name == upstream).cloned() else { return };
+            self.prompt_force_push(up.oid);
+            return;
+        }
+        let progress = self.progress_fn();
+        let net = self.network_config();
+        let local = info.name.clone();
+        self.run_op(
+            "Pushing",
+            net_perms(true),
+            move |ctx| async move { ops::push(&ctx.runner, ctx.wd(), &remote, &local, &up_branch, &PushOptions::default(), progress, &net).await },
+            |e, r| match r {
+                Ok(_) => e.refresh_pull_requests(false),
+                Err(err) => e.network_error("Couldn't push", &err),
+            },
+        );
+    }
+
+    /// Builds the force-push confirmation from the upstream OID we know now.
+    pub fn prompt_force_push(&mut self, upstream_oid: String) {
+        let Some(r) = self.repo() else { return };
+        let Some(head) = r.head.as_ref().and_then(|h| h.oid()).and_then(|o| ObjectId::from_hex(o.as_bytes()).ok()) else { return };
+        let Ok(up) = ObjectId::from_hex(upstream_oid.as_bytes()) else { return };
+        let paths = r.paths.clone();
+        self.spawn_blocking(
+            move || {
+                let ids = history::commits_between(&paths, up, head, 50).unwrap_or_default();
+                let repo = paths.open_gix().ok();
+                ids.into_iter()
+                    .map(|id| {
+                        let s = repo.as_ref().and_then(|r| history::commit_info_of(r, id).ok()).map(|c| c.summary).unwrap_or_default();
+                        (id.to_string(), s)
+                    })
+                    .collect::<Vec<_>>()
+            },
+            move |e, overwritten| {
+                if e.state.settings.behaviour.confirm_force_push || !overwritten.is_empty() {
+                    e.state.prompt = Some(Prompt::ForcePush { upstream_oid, overwritten });
+                } else {
+                    e.force_push(upstream_oid);
+                }
+            },
+        );
+    }
+
+    pub fn force_push(&mut self, expected: String) {
+        let Some(r) = self.repo() else { return };
+        let Some(info) = r.current_branch_info().cloned() else { return };
+        let (Some(remote), Some(up_branch), Some(upstream)) = (info.upstream_remote.clone(), info.upstream_branch.clone(), info.upstream.clone()) else {
+            return;
+        };
+        let progress = self.progress_fn();
+        let net = self.network_config();
+        let local = info.name.clone();
+        self.run_op(
+            "Force pushing",
+            net_perms(true),
+            move |ctx| async move {
+                // Keep the overwritten remote commits reachable (§9.3).
+                let b = backup::create_with_values(
+                    &ctx.runner,
+                    ctx.wd(),
+                    "Force push",
+                    vec![BackedUpRef { name: upstream.clone(), old: Some(expected.clone()), new: None }],
+                )
+                .await?;
+                save_backup(&ctx, &b);
+                let opts = PushOptions { set_upstream: false, force_with_lease: Some(expected.clone()) };
+                let r = ops::push(&ctx.runner, ctx.wd(), &remote, &local, &up_branch, &opts, progress, &net).await;
+                if let Err(err) = &r {
+                    let out = format!("{} {}", err.message, err.git_output().unwrap_or_default());
+                    if out.contains("stale info") || out.contains("fetch first") {
+                        // The lease failed: fetch and ask again with the new commits.
+                        ops::fetch(&ctx.runner, ctx.wd(), Some(&remote), None, &net).await?;
+                        let now = gh_rustop_git::commit::rev_parse_opt(&ctx.runner, ctx.wd(), &upstream).await?;
+                        return Ok(Some(now.unwrap_or_default()));
+                    }
+                }
+                r.map(|_| None)
+            },
+            |e, r| {
+                e.load_backups();
+                match r {
+                    Ok(None) => {
+                        e.toast("Force pushed");
+                        e.refresh_pull_requests(false);
+                    }
+                    Ok(Some(new_up)) => {
+                        e.toast("Someone pushed new commits meanwhile. Check them before force pushing.");
+                        e.prompt_force_push(new_up);
+                    }
+                    Err(err) => e.network_error("Couldn't force push", &err),
+                }
+            },
+        );
+    }
+
+    /// Pushes the current branch with `--set-upstream` (F4). `then` runs
+    /// afterwards (Create PR publishes first).
+    pub fn publish_branch(&mut self, then: Option<Action>) {
+        let Some(r) = self.repo() else { return };
+        let Some(branch) = r.current_branch().map(String::from) else {
+            self.error_text("Couldn't publish", "Publishing needs a branch to be checked out.", None);
+            return;
+        };
+        let remote = r
+            .remotes
+            .iter()
+            .find(|x| x.name == "origin")
+            .or_else(|| r.remotes.first())
+            .map(|x| x.name.clone());
+        let Some(remote) = remote else {
+            if self.token.is_some() {
+                self.error_text("Couldn't publish the branch", "This repository isn't on GitHub yet. Publish the repository first.", None);
+            } else {
+                self.error_text("Couldn't publish the branch", "This repository has no remote. Sign in to publish it to GitHub.", Some(ErrorFix::SignInAgain));
+            }
+            return;
+        };
+        if r.head.as_ref().map(|h| h.is_unborn()).unwrap_or(true) {
+            self.error_text("Couldn't publish the branch", "Make a commit first.", None);
+            return;
+        }
+        let progress = self.progress_fn();
+        let net = self.network_config();
+        self.run_op(
+            "Publishing branch",
+            net_perms(true),
+            move |ctx| async move {
+                let opts = PushOptions { set_upstream: true, force_with_lease: None };
+                ops::push(&ctx.runner, ctx.wd(), &remote, &branch, &branch, &opts, progress, &net).await
+            },
+            move |e, r| match r {
+                Ok(_) => {
+                    e.state.errors.retain(|x| !matches!(x.fix, Some(ErrorFix::Git(SuggestedFix::PublishBranch, _))));
+                    if let Some(a) = then {
+                        // Refs must be re-read before the follow-up runs.
+                        let tx = e.tx.clone();
+                        tokio::spawn(async move {
+                            tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+                            let _ = tx.send(crate::controller::Msg::Action(a));
+                        });
+                    }
+                }
+                Err(err) => e.network_error("Couldn't publish the branch", &err),
+            },
+        );
+    }
+}

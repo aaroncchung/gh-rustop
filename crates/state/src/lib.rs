@@ -1,0 +1,28 @@
+//! Application state and the controller that changes it (§5.1 `state`).
+//!
+//! The UI reads `Arc<AppState>` snapshots and sends `Action`s; everything
+//! else (Git, GitHub, the database) happens on the controller's runtime.
+
+mod action;
+mod controller;
+mod model;
+mod watch;
+
+mod branches;
+mod changes;
+mod conflicts;
+mod github;
+mod history;
+pub mod links;
+mod repos;
+mod sync;
+
+pub use action::{Action, PublishOptions};
+pub use controller::{Controller, ControllerConfig};
+pub use model::*;
+
+pub use gh_rustop_git as git;
+pub use gh_rustop_github as gh;
+pub use gh_rustop_platform as platform;
+pub use gh_rustop_store as store;
+pub mod templates;
