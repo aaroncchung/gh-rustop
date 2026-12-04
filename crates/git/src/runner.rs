@@ -379,8 +379,11 @@ fn find_git(configured: Option<&Path>) -> Option<PathBuf> {
 /// running is found (§5.4). Falls back to the process environment.
 #[cfg(windows)]
 fn windows_registry_path() -> Option<OsString> {
+    use std::os::windows::process::CommandExt;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
     let read = |args: &[&str]| -> Option<String> {
-        let out = std::process::Command::new("reg").args(args).output().ok()?;
+        let out = std::process::Command::new("reg").args(args).creation_flags(CREATE_NO_WINDOW).output().ok()?;
         let s = String::from_utf8_lossy(&out.stdout).into_owned();
         s.lines().find_map(|l| l.split_once("REG_EXPAND_SZ").or_else(|| l.split_once("REG_SZ")).map(|(_, v)| v.trim().to_string()))
     };

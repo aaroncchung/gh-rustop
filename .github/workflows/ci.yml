@@ -125,12 +125,16 @@ jobs:
             libdbus-1-dev pkg-config
       - name: Build .deb
         if: runner.os == 'Linux'
+        env:
+          GH_RUSTOP_OAUTH_CLIENT_ID: ${{ vars.GH_RUSTOP_OAUTH_CLIENT_ID }}
         run: |
           cargo install cargo-deb --locked
           cargo deb -p gh-rustop
           cd target/debian && sha256sum *.deb > SHA256SUMS
       - name: Build release binary
         if: runner.os == 'Windows'
+        env:
+          GH_RUSTOP_OAUTH_CLIENT_ID: ${{ vars.GH_RUSTOP_OAUTH_CLIENT_ID }}
         run: |
           cargo build --release -p gh-rustop
           cd target/release

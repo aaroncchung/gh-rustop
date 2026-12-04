@@ -219,17 +219,26 @@ pub enum LaunchError {
     UnsafeBatchArgument,
 }
 
-fn spawn_detached(program: &Path, args: &[String], cwd: Option<&Path>) -> Result<(), LaunchError> {
+fn spawn_detached_with(program: &Path, args: &[String], cwd: Option<&Path>, new_console: bool) -> Result<(), LaunchError> {
     let mut cmd = Command::new(program);
-    cmd.args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    cmd.args(args);
+    // On Windows, a new interactive console needs its own standard handles;
+    // redirecting them to NUL leaves cmd.exe/PowerShell without a usable prompt.
+    if !(cfg!(windows) && new_console) {
+        cmd.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+    }
     if let Some(c) = cwd {
         cmd.current_dir(c);
     }
     #[cfg(windows)]
     {
         use std::os::windows::process::CommandExt;
-        cmd.creation_flags(0x0800_0000 | 0x0000_0008); // CREATE_NO_WINDOW | DETACHED_PROCESS
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+        cmd.creation_flags(if new_console { CREATE_NEW_CONSOLE } else { CREATE_NO_WINDOW });
     }
+    #[cfg(not(windows))]
+    let _ = new_console;
     match cmd.spawn() {
         Ok(mut child) => {
             // Reap it in the background so it doesn't linger as a zombie.
@@ -243,6 +252,10 @@ fn spawn_detached(program: &Path, args: &[String], cwd: Option<&Path>) -> Result
     }
 }
 
+fn spawn_detached(program: &Path, args: &[String], cwd: Option<&Path>) -> Result<(), LaunchError> {
+    spawn_detached_with(program, args, cwd, false)
+}
+
 pub fn open_in_editor(tool: &Tool, path: &Path) -> Result<(), LaunchError> {
     spawn_detached(&tool.program, &build_args(tool, path), path.parent())
 }
@@ -251,7 +264,7 @@ pub fn open_terminal(tool: &Tool, dir: &Path) -> Result<(), LaunchError> {
     let args = build_args(tool, dir);
     // Terminals that don't take a directory argument get it as cwd.
     let args = if tool.args.iter().any(|a| a.contains("%PATH%")) { args } else { tool.args.clone() };
-    spawn_detached(&tool.program, &args, Some(dir))
+    spawn_detached_with(&tool.program, &args, Some(dir), true)
 }
 
 /// Shows a file selected in the file manager (F8).
@@ -312,8 +325,67 @@ pub fn open_url(url: &str) -> Result<(), LaunchError> {
     if !url.starts_with("https://") {
         return Err(LaunchError::Spawn(url.into(), std::io::Error::other("only https URLs are opened")));
     }
-    let program = if cfg!(windows) { "explorer.exe" } else { "xdg-open" };
-    spawn_detached(Path::new(program), &[url.to_string()], None)
+    #[cfg(windows)]
+    {
+        shell_open_url(url)
+    }
+    #[cfg(not(windows))]
+    {
+        spawn_detached(Path::new("xdg-open"), &[url.to_string()], None)
+    }
+}
+
+#[cfg(windows)]
+fn shell_open_url(url: &str) -> Result<(), LaunchError> {
+    use std::ffi::OsStr;
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "ole32")]
+    unsafe extern "system" {
+        fn CoInitializeEx(pv_reserved: *mut std::ffi::c_void, dw_co_init: u32) -> i32;
+        fn CoUninitialize();
+    }
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn ShellExecuteW(
+            hwnd: *mut std::ffi::c_void,
+            lp_operation: *const u16,
+            lp_file: *const u16,
+            lp_parameters: *const u16,
+            lp_directory: *const u16,
+            n_show_cmd: i32,
+        ) -> isize;
+    }
+
+    const COINIT_APARTMENTTHREADED: u32 = 0x2;
+    const COINIT_DISABLE_OLE1DDE: u32 = 0x4;
+    const SW_SHOWNORMAL: i32 = 1;
+
+    // ShellExecuteW handlers can rely on COM STA; run on a fresh thread so we
+    // never collide with an MTA worker thread or block the caller's event loop.
+    let url_owned = url.to_string();
+    std::thread::Builder::new()
+        .name("open-url".into())
+        .spawn(move || {
+            let hr = unsafe { CoInitializeEx(std::ptr::null_mut(), COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+            let should_uninit = hr >= 0;
+            let op: Vec<u16> = OsStr::new("open").encode_wide().chain(std::iter::once(0)).collect();
+            let target: Vec<u16> = OsStr::new(&url_owned).encode_wide().chain(std::iter::once(0)).collect();
+            let ret = unsafe { ShellExecuteW(std::ptr::null_mut(), op.as_ptr(), target.as_ptr(), std::ptr::null(), std::ptr::null(), SW_SHOWNORMAL) };
+            let last_err = std::io::Error::last_os_error();
+            if should_uninit {
+                unsafe { CoUninitialize() };
+            }
+            if ret <= 32 {
+                Err(LaunchError::Spawn(url_owned, std::io::Error::other(format!("ShellExecuteW returned {ret} ({last_err})"))))
+            } else {
+                Ok(())
+            }
+        })
+        .map_err(|e| LaunchError::Spawn(url.into(), e))?
+        .join()
+        .map_err(|_| LaunchError::Spawn(url.into(), std::io::Error::other("browser launcher thread panicked")))?
 }
 
 /// Moves a folder to the Trash / Recycle Bin (F1 "remove repo"), never
@@ -329,11 +401,22 @@ pub fn move_to_trash(path: &Path) -> Result<(), LaunchError> {
     }
     #[cfg(windows)]
     {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
         let script = format!(
             "Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory('{}','OnlyErrorDialogs','SendToRecycleBin')",
             path.to_string_lossy().replace('\'', "''")
         );
-        let ok = Command::new("powershell").args(["-NoProfile", "-Command", &script]).status().map(|s| s.success()).unwrap_or(false);
+        let ok = Command::new("powershell")
+            .args(["-NoProfile", "-Command", &script])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .status()
+            .map(|s| s.success())
+            .unwrap_or(false);
         if ok { Ok(()) } else { Err(LaunchError::Spawn("Recycle Bin".into(), std::io::Error::other("failed"))) }
     }
 }

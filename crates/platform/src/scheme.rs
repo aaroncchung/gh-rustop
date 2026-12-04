@@ -163,8 +163,19 @@ pub fn edit_mimeapps(content: &str) -> String {
 const KEY: &str = r"HKCU\Software\Classes\x-github-client";
 
 #[cfg(windows)]
+fn reg_command() -> Command {
+    use std::os::windows::process::CommandExt;
+    use std::process::Stdio;
+    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+    let mut cmd = Command::new("reg");
+    cmd.stdin(Stdio::null()).creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
+#[cfg(windows)]
 pub fn status() -> SchemeOwner {
-    let out = Command::new("reg").args(["query", &format!(r"{KEY}\shell\open\command"), "/ve"]).output();
+    let out = reg_command().args(["query", &format!(r"{KEY}\shell\open\command"), "/ve"]).output();
     match out {
         Ok(o) if o.status.success() => {
             let s = String::from_utf8_lossy(&o.stdout).to_lowercase();
@@ -176,6 +187,7 @@ pub fn status() -> SchemeOwner {
 
 #[cfg(windows)]
 pub fn register(exe: &Path) -> std::io::Result<()> {
+    use std::process::Stdio;
     let exe = exe.to_string_lossy();
     let cmds: Vec<Vec<String>> = vec![
         vec!["add".into(), KEY.into(), "/ve".into(), "/d".into(), "URL:x-github-client".into(), "/f".into()],
@@ -184,7 +196,7 @@ pub fn register(exe: &Path) -> std::io::Result<()> {
         vec!["add".into(), format!(r"{KEY}\shell\open\command"), "/ve".into(), "/d".into(), format!("\"{exe}\" \"%1\""), "/f".into()],
     ];
     for c in cmds {
-        let st = Command::new("reg").args(&c).status()?;
+        let st = reg_command().args(&c).stdout(Stdio::null()).stderr(Stdio::null()).status()?;
         if !st.success() {
             return Err(std::io::Error::other("reg add failed"));
         }
@@ -195,8 +207,9 @@ pub fn register(exe: &Path) -> std::io::Result<()> {
 /// Deletes the HKCU key, but only if it still points at gh-rustop.
 #[cfg(windows)]
 pub fn unregister() -> std::io::Result<()> {
+    use std::process::Stdio;
     if status() == SchemeOwner::Us {
-        Command::new("reg").args(["delete", KEY, "/f"]).status()?;
+        reg_command().args(["delete", KEY, "/f"]).stdout(Stdio::null()).stderr(Stdio::null()).status()?;
     }
     Ok(())
 }

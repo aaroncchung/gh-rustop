@@ -14,10 +14,15 @@ pub const WEB: &str = "https://github.com";
 /// Scopes requested by Device Flow (§8.1). Not `user`.
 pub const SCOPES: &str = "repo read:org workflow";
 
-/// gh-rustop's own OAuth App client ID, provided at build time. Without it
-/// only personal access tokens are offered.
-pub fn oauth_client_id() -> Option<&'static str> {
-    option_env!("GH_RUSTOP_OAUTH_CLIENT_ID").filter(|s| !s.is_empty())
+/// gh-rustop's own OAuth App client ID, embedded at build time or supplied at
+/// runtime via `GH_RUSTOP_OAUTH_CLIENT_ID`. Without it only personal access
+/// tokens are offered.
+pub fn oauth_client_id() -> Option<String> {
+    option_env!("GH_RUSTOP_OAUTH_CLIENT_ID")
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| std::env::var("GH_RUSTOP_OAUTH_CLIENT_ID").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
 }
 
 #[derive(Debug, Clone, thiserror::Error)]
@@ -101,6 +106,7 @@ pub enum DevicePoll {
     Token(String),
     Expired,
     Denied,
+    Error(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -248,7 +254,9 @@ impl GitHub {
             .send()
             .await
             .map_err(net)?;
-        Self::check(resp).await?.json().await.map_err(net)
+        let status = resp.status();
+        let v: Value = Self::check(resp).await?.json().await.map_err(net)?;
+        parse_device_code(&v, status.as_u16())
     }
 
     pub async fn device_flow_poll(&self, client_id: &str, device_code: &str) -> Result<DevicePoll> {
@@ -450,6 +458,14 @@ pub fn classify(status: StatusCode, headers: &header::HeaderMap, body: &str) -> 
     }
 }
 
+pub fn parse_device_code(v: &Value, status: u16) -> Result<DeviceCode> {
+    if let Some(err) = v["error"].as_str() {
+        let desc = v["error_description"].as_str().filter(|s| !s.is_empty()).unwrap_or(err);
+        return Err(ApiError::Other { status, message: desc.to_string() });
+    }
+    serde_json::from_value(v.clone()).map_err(|e| ApiError::Network(format!("unexpected device code response: {e}")))
+}
+
 pub fn parse_device_poll(v: &Value) -> DevicePoll {
     if let Some(t) = v["access_token"].as_str() {
         return DevicePoll::Token(t.to_string());
@@ -459,7 +475,11 @@ pub fn parse_device_poll(v: &Value) -> DevicePoll {
         Some("slow_down") => DevicePoll::SlowDown(v["interval"].as_u64().unwrap_or(10)),
         Some("expired_token") => DevicePoll::Expired,
         Some("access_denied") => DevicePoll::Denied,
-        _ => DevicePoll::Pending,
+        Some(err) => {
+            let desc = v["error_description"].as_str().filter(|s| !s.is_empty()).unwrap_or(err);
+            DevicePoll::Error(desc.to_string())
+        }
+        None => DevicePoll::Error("Unexpected response from GitHub while checking sign-in.".into()),
     }
 }
 
@@ -586,6 +606,12 @@ mod tests {
         assert_eq!(parse_device_poll(&json!({"error": "authorization_pending"})), DevicePoll::Pending);
         assert_eq!(parse_device_poll(&json!({"error": "slow_down", "interval": 15})), DevicePoll::SlowDown(15));
         assert_eq!(parse_device_poll(&json!({"access_token": "gho_x"})), DevicePoll::Token("gho_x".into()));
+        assert_eq!(
+            parse_device_poll(&json!({"error": "incorrect_client_credentials", "error_description": "The client_id is invalid."})),
+            DevicePoll::Error("The client_id is invalid.".into())
+        );
+        let err = parse_device_code(&json!({"error": "device_flow_disabled", "error_description": "Device flow is not enabled."}), 200).unwrap_err();
+        assert!(matches!(err, ApiError::Other { status: 200, message } if message.contains("Device flow is not enabled")));
     }
 
     #[test]

@@ -112,7 +112,10 @@ impl Engine {
 
     pub fn start_device_flow(&mut self) {
         let Some(client_id) = gh_rustop_github::oauth_client_id() else {
-            self.state.account.error = Some("This build has no OAuth app configured. Sign in with a personal access token instead.".into());
+            self.state.account.error = Some(
+                "This build has no GitHub OAuth app configured (GH_RUSTOP_OAUTH_CLIENT_ID is unset). Sign in with a personal access token instead, or set GH_RUSTOP_OAUTH_CLIENT_ID."
+                    .into(),
+            );
             return;
         };
         self.cancel_device_flow();
@@ -124,7 +127,7 @@ impl Engine {
             let send = |f: Box<dyn FnOnce(&mut Engine) + Send>| {
                 let _ = tx.send(crate::controller::Msg::Apply(f));
             };
-            let code = match gh.device_flow_start(client_id).await {
+            let code = match gh.device_flow_start(&client_id).await {
                 Ok(c) => c,
                 Err(err) => {
                     let msg = err.to_string();
@@ -139,13 +142,20 @@ impl Engine {
             let c2 = code.clone();
             send(Box::new(move |e| {
                 e.state.account.device_code = Some(c2);
-                let _ = launch::open_url(&uri);
             }));
+            let open_uri = uri.clone();
+            if let Ok(Err(err)) = tokio::task::spawn_blocking(move || launch::open_url(&open_uri)).await {
+                tracing::warn!(error = %err, "couldn't open browser for GitHub device sign-in");
+                let msg = format!("Couldn't open your browser automatically ({err}). Open {uri} manually and enter the code below.");
+                send(Box::new(move |e| {
+                    e.state.account.error = Some(msg);
+                }));
+            }
             let mut interval = code.interval.max(5);
             let deadline = Instant::now() + Duration::from_secs(code.expires_in);
             while Instant::now() < deadline {
                 tokio::time::sleep(Duration::from_secs(interval)).await;
-                match gh.device_flow_poll(client_id, &code.device_code).await {
+                match gh.device_flow_poll(&client_id, &code.device_code).await {
                     Ok(DevicePoll::Pending) => {}
                     Ok(DevicePoll::SlowDown(n)) => interval = n.max(interval + 5),
                     Ok(DevicePoll::Token(t)) => {
@@ -155,7 +165,10 @@ impl Engine {
                             e.state.account.signing_in = false;
                             match user {
                                 Ok(u) => e.finish_sign_in(u, t),
-                                Err(err) => e.state.account.error = Some(err.to_string()),
+                                Err(err) => {
+                                    e.state.account.device_code = None;
+                                    e.state.account.error = Some(err.to_string());
+                                }
                             }
                         }));
                         return;
@@ -168,12 +181,21 @@ impl Engine {
                         }));
                         return;
                     }
+                    Ok(DevicePoll::Error(msg)) => {
+                        send(Box::new(move |e| {
+                            e.state.account.signing_in = false;
+                            e.state.account.device_code = None;
+                            e.state.account.error = Some(msg);
+                        }));
+                        return;
+                    }
                     Ok(DevicePoll::Expired) => break,
                     Err(ApiError::Network(_)) => {}
                     Err(err) => {
                         let msg = err.to_string();
                         send(Box::new(move |e| {
                             e.state.account.signing_in = false;
+                            e.state.account.device_code = None;
                             e.state.account.error = Some(msg);
                         }));
                         return;

@@ -84,7 +84,15 @@ fn git_program() -> PathBuf {
 }
 
 fn git_output(args: &[&str]) -> Option<String> {
-    let out = Command::new(git_program()).args(args).output().ok()?;
+    let mut cmd = Command::new(git_program());
+    cmd.args(args);
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let out = cmd.output().ok()?;
     out.status.success().then(|| String::from_utf8_lossy(&out.stdout).trim_end_matches(['\r', '\n']).to_string()).filter(|s| !s.is_empty())
 }
 

@@ -123,10 +123,15 @@ impl Engine {
                 None => {
                     // pull.rebase from Git config, then our remembered answer,
                     // then the setting.
-                    let cfg = std::process::Command::new(self.runner.git_path())
-                        .current_dir(&wd)
-                        .envs(self.git_env.iter().map(|(k, v)| (k.as_str(), v.as_str())))
-                        .args(["config", "--get", "pull.rebase"])
+                    let mut cmd = std::process::Command::new(self.runner.git_path());
+                    cmd.current_dir(&wd).envs(self.git_env.iter().map(|(k, v)| (k.as_str(), v.as_str()))).args(["config", "--get", "pull.rebase"]);
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                        cmd.creation_flags(CREATE_NO_WINDOW);
+                    }
+                    let cfg = cmd
                         .output()
                         .ok()
                         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())

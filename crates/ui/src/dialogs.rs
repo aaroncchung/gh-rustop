@@ -1037,13 +1037,14 @@ impl AppView {
     fn render_sign_in(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let acc = self.state.account.clone();
         let t = cx.theme().clone();
+        let has_oauth = gh_rustop_state::gh::oauth_client_id().is_some();
         v_flex()
             .gap_3()
             .when_some(acc.error.clone(), |el, e| el.child(div().text_sm().text_color(t.danger).child(e)))
             .child(match acc.device_code.clone() {
                 Some(dc) => v_flex()
                     .gap_2()
-                    .child("Enter this code in the browser page that opened:")
+                    .child(format!("Enter this code at {}:", dc.verification_uri))
                     .child(div().text_2xl().font_family(t.mono_font_family.clone()).font_weight(FontWeight::BOLD).child(dc.user_code.clone()))
                     .child(
                         h_flex()
@@ -1054,6 +1055,10 @@ impl AppView {
                                     .label("Copy code")
                                     .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(dc.user_code.clone()))),
                             )
+                            .child(Button::new("dc-copy-url").small().label("Copy link").on_click({
+                                let u = dc.verification_uri.clone();
+                                move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(u.clone()))
+                            }))
                             .child(Button::new("dc-open").small().label("Open page again").on_click({
                                 let u = dc.verification_uri.clone();
                                 move |_, _, cx| cx.open_url(&u)
@@ -1061,11 +1066,16 @@ impl AppView {
                             .child(Button::new("dc-cancel").small().label("Cancel").on_click(cx.listener(|this, _, _, _| this.send(Action::CancelDeviceFlow)))),
                     )
                     .into_any_element(),
-                None => Button::new("device-flow")
+                None if has_oauth => Button::new("device-flow")
                     .primary()
                     .label(if acc.signing_in { "Waiting for the browser…" } else { "Sign in with your browser" })
                     .disabled(acc.signing_in)
                     .on_click(cx.listener(|this, _, _, _| this.send(Action::StartDeviceFlow)))
+                    .into_any_element(),
+                None => div()
+                    .text_sm()
+                    .text_color(t.muted_foreground)
+                    .child("Browser sign-in requires a GitHub OAuth App client ID (GH_RUSTOP_OAUTH_CLIENT_ID). Until one is configured, sign in with a personal access token below.")
                     .into_any_element(),
             })
             .child(div().text_sm().text_color(t.muted_foreground).child("Or paste a personal access token (classic, with the repo and workflow scopes):"))

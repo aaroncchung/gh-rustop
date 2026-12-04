@@ -220,6 +220,9 @@ impl AppView {
     fn on_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let new = self.ctrl.snapshot();
         let old = std::mem::replace(&mut self.state, new);
+        if old.account.user.is_none() && self.state.account.user.is_some() && matches!(self.modal, Modal::SignIn) {
+            self.close_modal(window, cx);
+        }
         if old.identity != self.state.identity && matches!(self.modal, Modal::Settings) {
             if let Some(id) = self.state.identity.clone() {
                 let n = id.repo_name.or(id.global_name).unwrap_or_default();
@@ -868,7 +871,6 @@ impl Render for AppView {
         v_flex()
             .id("app")
             .key_context(CTX_APP)
-            .track_focus(&self.focus)
             .size_full()
             .bg(cx.theme().background)
             .on_action(cx.listener(Self::on_show_changes))
@@ -910,16 +912,25 @@ impl Render for AppView {
                 }
             }))
             .child(TitleBar::new().child(self.render_title_bar(window, cx)))
+            // Track focus on the body rather than `#app` so mouse-down events in
+            // `TitleBar` don't call `window.prevent_default()` and block Windows
+            // non-client hit testing (minimize, maximize, close, caption drag).
             .child(
-                h_flex().flex_1().min_h_0().w_full().when(self.sidebar_open, |el| el.child(self.render_sidebar(window, cx))).child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .h_full()
-                        .child(self.render_banners(cx))
-                        .when(has_repo, |el| el.child(self.render_tabs(cx)))
-                        .child(div().flex_1().min_h_0().child(main)),
-                ),
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .track_focus(&self.focus)
+                    .when(self.sidebar_open, |el| el.child(self.render_sidebar(window, cx)))
+                    .child(
+                        v_flex()
+                            .flex_1()
+                            .min_w_0()
+                            .h_full()
+                            .child(self.render_banners(cx))
+                            .when(has_repo, |el| el.child(self.render_tabs(cx)))
+                            .child(div().flex_1().min_h_0().child(main)),
+                    ),
             )
             .child(self.render_toasts(cx))
             .children(modal)
