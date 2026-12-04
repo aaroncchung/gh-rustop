@@ -21,7 +21,7 @@ were told not to report them. One future-incompatibility note: `proc-macro-error
   code bug; CI installs it.
 - `tests-nonui.txt`: the same run without those two crates: **all 100 tests pass**
   (git unit 32, git `commit` 16, git `ops` 11, state unit 5, state `controller` 13,
-  platform 16, github 4, store 3, bench 2). UI and app tests (3 in the app, 1 in ui)
+  platform 16, github 4, store 3, bench 2). The unit tests in `crates/app` and `crates/ui`
   were not run.
 
 ## Not run

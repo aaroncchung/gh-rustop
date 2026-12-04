@@ -10,7 +10,7 @@ Read-only bug review of the whole workspace, split into units by risk. Briefs ar
 | 0 | Automated checks (clippy pedantic, tests, layering) | — | done · layering OK, 100/100 non-UI tests pass, ~800 style-only pedantic lints |
 | 1 · wave 1 | B Commit flow | Gemini 4 Neon · high | running |
 | 1 · wave 1 | B′ Commit flow (second opinion) | GPT-6.2 Sol · high | done · 15 findings (1 critical, 10 high) |
-| 1 · wave 1 | E1 Links, IPC, launching | Gemini 4 Neon · high | running |
+| 1 · wave 1 | E1 Links, IPC, launching | Gemini 4 Neon · high | done · 14 findings (2 critical, 6 high); 8 overlap with E1′ |
 | 1 · wave 1 | E1′ Links, IPC, launching (second opinion) | GPT-6.2 Sol · high | done · 14 findings (1 critical, 4 high) |
 | 1 · wave 1 | A Running Git | Gemini 4 Neon · high | running |
 | 1 · wave 1 | C1 History rewrites and Undo | Gemini 4 Neon · high | running |
