@@ -19,7 +19,7 @@ Read-only bug review of the whole workspace, split into units by risk. Briefs ar
 | 1 · wave 2 | C2 Branches, sync, conflicts | GPT-6.2 Sol · high | running |
 | 1 · wave 2 | E2 GitHub, auth, secrets | GPT-6.2 Sol · high | running |
 | 1 · wave 2 | F UI | GPT-6.2 Sol · medium | running |
-| 1 · wave 2 | G Build, CI, packaging | GPT-6.2 Sol · low | running |
+| 1 · wave 2 | G Build, CI, packaging | GPT-6.2 Sol · low | done · 12 findings (2 high); G-1 refuted |
 | 3 | Verify, deduplicate, write failing tests | Claude Opus 5.5 · high | pending |
 
 `cargo-audit`, `cargo-deny` and `cargo-machete` were not installed, so dependency
