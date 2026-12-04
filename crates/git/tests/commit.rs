@@ -318,3 +318,63 @@ async fn pending_sync_retry_rules() {
     f.git(&["add", "a.txt"]).await;
     assert_eq!(commit::retry_pending_sync(&f.runner, f.wd(), &pending).await.unwrap(), commit::RetryOutcome::Dropped);
 }
+
+// ------------------------------------------------------------------
+// Phase 3 review: failing tests that prove confirmed defects. They are
+// ignored so the normal suite stays green; run with `-- --ignored`.
+
+#[tokio::test]
+#[ignore = "review R-1: undo on a detached root commit deletes .git/HEAD"]
+async fn undo_detached_root_commit_keeps_head() {
+    let f = Fixture::new().await;
+    f.write("a.txt", "a\n");
+    let root = f.commit_all("root").await;
+    f.git(&["checkout", "-q", "--detach", &root]).await;
+    // Undo either refuses or leaves a usable repository; it must never
+    // delete HEAD itself.
+    let _ = commit::undo_last_commit(&f.runner, &f.paths).await;
+    assert!(f.paths.git_dir.join("HEAD").exists(), ".git/HEAD was deleted");
+    let st = f.runner.cmd(f.wd()).args(["status", "--porcelain"]).run().await;
+    assert!(st.is_ok(), "repository unusable after undo: {st:?}");
+}
+
+#[tokio::test]
+#[ignore = "review R-10: undo in a shallow clone deletes the checked-out branch"]
+async fn undo_in_shallow_clone_keeps_branch() {
+    let f = Fixture::new().await;
+    for i in 1..=3 {
+        f.write("a.txt", format!("{i}\n"));
+        f.commit_all(&format!("c{i}")).await;
+    }
+    let clone_dir = f.home.path().join("shallow");
+    let url = format!("file://{}", f.wd().display());
+    f.runner.cmd(f.home.path()).args(["clone", "-q", "--depth=1", &url]).arg(&clone_dir).run().await.unwrap();
+    let paths = gh_rustop_git::repo::open(&clone_dir).unwrap();
+    let tip = f.runner.cmd(&clone_dir).args(["rev-parse", "HEAD"]).run().await.unwrap().stdout_trimmed();
+    // The tip's parent is just not fetched; Undo must not treat it as a
+    // root commit.
+    let _ = commit::undo_last_commit(&f.runner, &paths).await;
+    let main = commit::rev_parse_opt(&f.runner, &clone_dir, "refs/heads/main").await.unwrap();
+    assert_eq!(main.as_deref(), Some(tip.as_str()), "branch main was deleted or moved");
+    let staged = f.runner.cmd(&clone_dir).args(["ls-files"]).run().await.unwrap().stdout_str();
+    assert!(staged.contains("a.txt"), "the tip's files were removed from the index");
+}
+
+#[tokio::test]
+#[ignore = "review R-11: checking a rename also commits an unselected file recreated at the old path"]
+async fn rename_selection_does_not_commit_recreated_old_path() {
+    let f = Fixture::new().await;
+    f.write("old.txt", "content\n");
+    f.commit_all("init").await;
+    f.git(&["mv", "old.txt", "new.txt"]).await;
+    // A new, unrelated file at the old path; the user doesn't check it.
+    f.write("old.txt", "secret\n");
+    let st = status::status(&f.runner, f.wd()).await.unwrap();
+    let ren = st.files.iter().find(|x| x.path == "new.txt").expect("rename row");
+    assert_eq!(ren.old_path.as_deref(), Some("old.txt"));
+    // What `Engine::commit` builds for a fully checked rename row.
+    let sel = FileSelection { path: "new.txt".into(), old_path: ren.old_path.clone(), selection: Selection::All };
+    let _ = commit::create_commit(&f.runner, &f.paths, &req(vec![sel], "rename")).await;
+    let tree = f.git(&["ls-tree", "--name-only", "HEAD"]).await;
+    assert!(!tree.lines().any(|l| l == "old.txt"), "unselected old.txt was committed: {tree}");
+}
