@@ -58,18 +58,21 @@ Record the exact specs here when running the gating benchmarks:
 
 <!-- results:start -->
 
-| Metric | 2026-12-04 linux (quick) |
-|---|---:|
-| `P1.first_start_ms` | 133.0 |
-| `P10.diff_lines.5k` | 5001.0 |
-| `P10.diff_plain_ms.5k` | 3.1 |
-| `P2.warm_start_ms` | 89.0 |
-| `P3.idle_pss_mb` | 85.3 |
-| `P3.idle_rss_mb` | 97.7 |
-| `P7.status_ms.conflict` | 2.7 |
-| `P7.status_ms.dirty` | 35.6 |
-| `P7.status_ms.small` | 2.2 |
-| `P8.history_first_page_ms.dirty` | 0.4 |
-| `P8.history_first_page_ms.small` | 4.6 |
+| Metric | 2026-12-04 windows | 2026-12-04 linux (quick) |
+|---|---:|---:|
+| `P1.first_start_ms` | 1325.0 | 133.0 |
+| `P10.diff_lines.5k` | 5001.0 | 5001.0 |
+| `P10.diff_plain_ms.5k` | 92.7 | 3.1 |
+| `P2.warm_start_ms` | 924.0 | 89.0 |
+| `P3.idle_pss_mb` | – | 85.3 |
+| `P3.idle_rss_mb` | – | 97.7 |
+| `P7.status_ms.conflict` | 100.4 | 2.7 |
+| `P7.status_ms.dirty` | 1720.6 | 35.6 |
+| `P7.status_ms.medium` | 646.0 | – |
+| `P7.status_ms.small` | 121.4 | 2.2 |
+| `P8.history_first_page_ms.dirty` | 10.2 | 0.4 |
+| `P8.history_first_page_ms.large` | 59.0 | – |
+| `P8.history_first_page_ms.medium` | 21.1 | – |
+| `P8.history_first_page_ms.small` | 19.5 | 4.6 |
 
 <!-- results:end -->
