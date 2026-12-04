@@ -1,0 +1,1475 @@
+   Compiling proc-macro2 v1.0.107
+   Compiling libc v0.2.191
+   Compiling serde_core v1.0.229
+    Checking smallvec v1.16.6
+   Compiling typeid v1.0.3
+   Compiling erased-serde v0.4.11
+   Compiling crossbeam-utils v0.8.23
+   Compiling libm v0.2.16
+    Checking regex-syntax v0.8.12
+    Checking aho-corasick v1.1.5
+   Compiling tree-sitter-language v0.1.9
+   Compiling rustix v1.1.6
+    Checking linux-raw-sys v0.12.1
+   Compiling serde v1.0.229
+   Compiling num-traits v0.2.19
+   Compiling memchr v2.8.3
+    Checking arrayvec v0.7.9
+   Compiling version_check v0.9.5
+    Checking tracing-core v0.1.36
+   Compiling quote v1.0.47
+   Compiling jobserver v0.1.35
+   Compiling syn v3.0.10
+   Compiling syn v2.0.119
+   Compiling cc v1.12.0
+    Checking regex-automata v0.4.19
+   Compiling serde_json v1.0.154
+    Checking futures-channel v0.3.34
+    Checking crossbeam-epoch v0.9.21
+    Checking concurrent-queue v2.5.0
+   Compiling zerocopy v0.8.66
+    Checking crossbeam-deque v0.8.8
+    Checking serde_fmt v1.1.0
+    Checking indexmap v2.14.2
+    Checking async-channel v2.5.0
+    Checking getrandom v0.4.3
+    Checking parking_lot_core v0.9.12
+    Checking errno v0.3.15
+    Checking signal-hook-registry v1.4.8
+    Checking parking_lot v0.12.5
+    Checking value-bag-serde1 v1.14.1
+    Checking value-bag v1.14.1
+    Checking getrandom v0.2.17
+    Checking prodash v31.0.1
+    Checking memmap2 v0.9.12
+    Checking parking_lot_core v0.10.0
+    Checking log v0.4.35
+    Checking socket2 v0.6.5
+    Checking form_urlencoded v1.2.3
+    Checking parking_lot v0.13.0
+    Checking blocking v1.7.0
+    Checking crossbeam-channel v0.5.17
+    Checking mio v1.2.5
+   Compiling cmake v0.1.58
+    Checking num-integer v0.1.47
+    Checking subtle v2.6.1
+   Compiling cfg_aliases v0.2.2
+    Checking gix-parallel v0.50.2
+    Checking async-executor v1.14.1
+    Checking simd-adler32 v0.3.10
+    Checking either v1.19.0
+   Compiling generic-array v0.14.7
+    Checking libloading v0.8.9
+   Compiling toml_edit v0.25.21+spec-1.1.0
+    Checking num-bigint v0.4.8
+    Checking adler2 v2.0.1
+    Checking rand_core v0.6.4
+    Checking bstr v1.14.0
+   Compiling cfg-if v1.0.5
+    Checking filetime v0.2.30
+    Checking miniz_oxide v0.9.1
+    Checking gix-error v0.5.3
+   Compiling proc-macro-crate v3.5.0
+    Checking num-rational v0.4.2
+    Checking gix-utils v0.5.3
+    Checking gix-validate v0.13.2
+    Checking tempfile v3.27.0
+    Checking polling v3.12.0
+    Checking gix-path v0.14.2
+    Checking async-io v2.6.0
+    Checking gix-chunk v0.10.2
+    Checking sha1_smol v1.0.1
+   Compiling rustls v0.23.48
+   Compiling same-file v1.0.6
+    Checking uuid v1.29.3
+    Checking async-signal v0.2.14
+   Compiling synstructure v0.14.0
+    Checking async-process v2.5.0
+   Compiling walkdir v2.5.1
+    Checking flate2 v1.1.11
+   Compiling heck v0.5.0
+    Checking siphasher v1.0.4
+    Checking gix-quote v0.10.2
+    Checking crypto-common v0.1.7
+    Checking dlib v0.5.3
+    Checking num-iter v0.1.46
+    Checking gix-sec v0.17.0
+   Compiling rayon-core v1.13.0
+   Compiling thiserror v1.0.69
+   Compiling unicase v2.10.0
+    Checking num-complex v0.4.6
+   Compiling wayland-sys v0.31.11
+   Compiling anyhow v1.0.105
+    Checking new_debug_unreachable v1.0.6
+   Compiling typenum v1.20.1
+    Checking bitflags v1.3.2
+   Compiling itoa v1.0.19
+    Checking num v0.4.3
+    Checking chrono v0.4.45
+    Checking gix-zlib v0.4.1
+    Checking rand v0.10.4
+    Checking gix-command v0.12.2
+    Checking gix-url v0.41.0
+    Checking gix-packetline v0.24.2
+   Compiling hybrid-array v0.4.15
+   Compiling zmij v1.0.23
+    Checking uluru v3.1.0
+    Checking spin v0.9.9
+   Compiling foldhash v0.2.0
+    Checking gix-transport v0.63.0
+    Checking gix-config-value v0.21.2
+    Checking gix-bitmap v0.6.2
+    Checking globset v0.4.22
+    Checking block-buffer v0.10.4
+   Compiling slotmap v1.1.1
+   Compiling quick-xml v0.41.0
+   Compiling object v0.39.1
+    Checking scoped-tls v1.0.1
+    Checking ryu v1.0.23
+    Checking downcast-rs v1.2.1
+   Compiling getrandom v0.3.4
+   Compiling wayland-client v0.31.15
+   Compiling rand v0.8.8
+    Checking digest v0.10.7
+   Compiling crypto-common v0.2.2
+   Compiling block-buffer v0.12.1
+    Checking lazy_static v1.5.1
+    Checking rayon v1.12.0
+   Compiling aws-lc-sys v0.47.0
+   Compiling ring v0.17.14
+   Compiling wayland-backend v0.3.17
+   Compiling wayland-scanner v0.31.11
+   Compiling phf_shared v0.11.3
+   Compiling const-oid v0.10.3
+   Compiling crunchy v0.2.4
+   Compiling rustix v0.38.44
+   Compiling option-ext v0.2.0
+   Compiling target-features v0.1.6
+   Compiling dirs-sys v0.5.0
+   Compiling digest v0.11.3
+   Compiling phf_generator v0.11.3
+   Compiling mime_guess v2.0.5
+    Checking async-net v2.0.0
+    Checking miniz_oxide v0.8.9
+    Checking async-fs v2.2.0
+    Checking euclid v0.22.14
+   Compiling ash v0.38.0+1.3.281
+    Checking linux-raw-sys v0.4.15
+   Compiling tiny-keccak v2.0.2
+    Checking roxmltree v0.20.0
+   Compiling once_cell v1.21.4
+   Compiling semver v1.0.28
+   Compiling cpufeatures v0.3.1
+   Compiling libsqlite3-sys v0.40.0
+   Compiling sha2 v0.11.3
+    Checking fontconfig-parser v0.5.8
+   Compiling rustc_version v0.4.1
+    Checking rand_core v0.9.5
+    Checking inotify-sys v0.1.8
+   Compiling dirs v6.0.0
+    Checking block-padding v0.3.3
+    Checking regex v1.13.2
+    Checking itertools v0.14.0
+    Checking fdeflate v0.3.7
+   Compiling nix v0.31.4
+    Checking core_maths v0.1.1
+    Checking as-slice v0.2.1
+   Compiling ref-cast v1.0.27
+    Checking compression-core v0.4.34
+    Checking unicode-properties v0.1.5
+    Checking deflate64 v0.1.12
+    Checking unicode-script v0.5.9
+   Compiling thiserror v2.0.21
+   Compiling built v0.8.1
+   Compiling paste v1.0.15
+   Compiling syn v1.0.109
+   Compiling av-scenechange v0.14.1
+   Compiling mime v0.3.18
+   Compiling ar_archive_writer v0.5.5
+    Checking float-cmp v0.9.0
+    Checking strict-num v0.1.1
+    Checking compression-codecs v0.4.49
+    Checking aligned v0.4.3
+    Checking ttf-parser v0.25.1
+    Checking inout v0.1.4
+   Compiling shellexpand v3.1.2
+   Compiling pathfinder_simd v0.5.7
+   Compiling ignore v0.4.35
+   Compiling rav1e v0.8.1
+   Compiling rust-embed-utils v8.14.0
+    Checking lyon_geom v1.0.20
+   Compiling psm v0.1.32
+   Compiling string_cache_codegen v0.5.4
+   Compiling phf_codegen v0.11.3
+   Compiling freetype-sys v0.20.1
+   Compiling serde_derive_internals v0.30.0
+   Compiling naga v25.0.1
+   Compiling nix v0.29.0
+    Checking keyring-core v1.1.0
+   Compiling yeslogic-fontconfig-sys v6.0.2
+    Checking nom v8.0.0
+    Checking no_std_io2 v0.9.4
+    Checking gpu-alloc-types v0.3.1
+    Checking bit-vec v0.8.0
+    Checking unicode-width v0.2.3
+    Checking cpufeatures v0.2.17
+   Compiling serde_json_lenient v0.2.4
+    Checking base64 v0.22.1
+   Compiling foldhash v0.1.5
+    Checking y4m v0.8.0
+    Checking quick-error v2.0.1
+    Checking termcolor v1.4.1
+    Checking event-listener v2.5.3
+    Checking xcursor v0.3.12
+    Checking as-raw-xcb-connection v1.0.1
+    Checking arrayref v0.3.9
+    Checking rustc-hash v1.1.0
+   Compiling pastey v0.1.1
+    Checking mac v0.1.1
+    Checking futf v0.1.5
+    Checking codespan-reporting v0.12.0
+    Checking async-channel v1.9.0
+   Compiling hashbrown v0.15.5
+   Compiling markup5ever v0.12.1
+   Compiling bit-set v0.8.0
+   Compiling globwalk v0.8.1
+    Checking bitstream-io v4.10.0
+    Checking lyon_path v1.0.19
+   Compiling const-random-macro v0.1.18
+    Checking async-compression v0.4.54
+    Checking maybe-rayon v0.1.1
+   Compiling stacker v0.1.25
+    Checking hmac v0.12.1
+    Checking async-global-executor v2.4.1
+    Checking gethostname v1.1.0
+    Checking kv-log-macro v1.0.7
+   Compiling proc-macro-error-attr2 v2.0.0
+    Checking dirs-sys v0.3.7
+    Checking toml_datetime v1.1.3+spec-1.1.0
+    Checking serde_spanned v1.1.3
+   Compiling ahash v0.8.15
+    Checking kurbo v0.11.3
+    Checking spirv v0.3.0+sdk-1.3.268.0
+   Compiling toml_write v0.1.2
+    Checking fastrand v1.9.0
+    Checking unicode-bidi-mirroring v0.4.0
+    Checking dyn-clone v1.0.20
+   Compiling winnow v0.7.15
+    Checking unicode-ccc v0.4.0
+    Checking rustc-hash v2.1.3
+   Compiling hexf-parse v0.2.1
+    Checking raw-window-handle v0.6.2
+   Compiling xim-parser v0.2.2
+    Checking x11rb-protocol v0.13.2
+    Checking home v0.5.12
+    Checking utf-8 v0.7.6
+    Checking waker-fn v1.2.0
+    Checking precomputed-hash v0.1.1
+   Compiling num-bigint-dig v0.8.6
+    Checking unicode-bidi v0.3.18
+    Checking zune-core v0.5.4
+   Compiling noop_proc_macro v0.3.0
+    Checking pin-utils v0.1.1
+   Compiling simd_helpers v0.1.1
+    Checking weezl v0.1.12
+   Compiling bitflags v2.13.2
+    Checking imgref v1.12.3
+    Checking loop9 v0.1.5
+    Checking async-std v1.13.2
+    Checking zune-jpeg v0.5.15
+   Compiling gpui_collections v0.2.2
+    Checking futures-lite v1.13.0
+    Checking tendril v0.4.3
+    Checking which v6.0.3
+    Checking toml v1.2.3+spec-1.1.0
+    Checking svgtypes v0.15.3
+   Compiling proc-macro-error2 v2.0.1
+    Checking dirs v4.0.0
+    Checking directories v6.0.0
+    Checking const-random v0.1.20
+    Checking sha2 v0.10.9
+    Checking gpu-alloc v0.6.2
+    Checking phf v0.11.3
+    Checking fontdb v0.23.0
+    Checking png v0.17.16
+    Checking ash-window v0.13.0
+    Checking gpu-alloc-ash v0.7.1
+    Checking smol v2.0.2
+    Checking dirs-sys v0.4.1
+    Checking zune-inflate v0.2.54
+    Checking simplecss v0.2.2
+    Checking xattr v0.2.3 (/home/aaronmsi/Documents/GitHub/gh-rustop/vendor/xattr)
+    Checking avif-serialize v0.8.9
+   Compiling arc-swap v1.9.5
+    Checking is-docker v0.2.0
+    Checking byteorder-lite v0.1.0
+    Checking color_quant v1.1.0
+   Compiling stable_deref_trait v1.2.1
+    Checking ttf-parser v0.20.0
+    Checking zeno v0.3.3
+    Checking bit_field v0.10.4
+   Compiling zed-font-kit v0.14.1-zed
+    Checking mint v0.5.9
+    Checking take-until v0.2.0
+    Checking imagesize v0.13.0
+   Compiling unsafe-libyaml v0.2.11
+    Checking yazi v0.2.2
+    Checking float_next_after v1.0.0
+    Checking fax v0.2.7
+    Checking unicode-segmentation v1.13.3
+    Checking pico-args v0.5.0
+   Compiling convert_case v0.4.0
+    Checking shlex v1.3.0
+   Compiling dtor-proc-macro v0.0.5
+    Checking unicode-vo v0.1.0
+    Checking dunce v1.0.5
+    Checking xmlwriter v0.1.0
+    Checking ttf-parser v0.21.1
+    Checking unicode-bidi-mirroring v0.2.0
+    Checking unicode-ccc v0.2.0
+    Checking pxfm v0.1.30
+    Checking lebe v0.5.3
+    Checking data-url v0.3.2
+    Checking fontdb v0.16.2
+    Checking dtor v0.0.6
+   Compiling itertools v0.11.0
+    Checking lyon_tessellation v1.0.23
+    Checking image-webp v0.2.5
+   Compiling tracing-attributes v0.1.31
+   Compiling zerocopy-derive v0.8.66
+   Compiling zeroize_derive v1.5.0
+   Compiling enumflags2_derive v0.7.12
+   Compiling serde_derive v1.0.229
+   Compiling zerofrom-derive v0.1.8
+   Compiling yoke-derive v0.8.4
+   Compiling zerovec-derive v0.11.7
+   Compiling gix-macros v0.2.2
+   Compiling thiserror-impl v2.0.21
+   Compiling displaydoc v0.2.7
+    Checking tracing v0.1.44
+   Compiling futures-macro v0.3.34
+   Compiling tokio-macros v2.7.2
+    Checking gix-hash v0.29.0
+    Checking zeroize v1.9.2
+    Checking gix-date v0.19.0
+    Checking gix-actor v0.45.0
+    Checking gix-hashtable v0.19.0
+    Checking gix-object v0.67.0
+   Compiling bytemuck_derive v1.12.1
+    Checking gix-fs v1.0.0
+    Checking rustls-pki-types v1.16.0
+    Checking gix-tempfile v27.0.0
+    Checking gix-lock v27.0.0
+   Compiling serde_repr v0.1.21
+   Compiling async-recursion v1.2.0
+    Checking zerofrom v0.1.8
+    Checking yoke v0.8.4
+    Checking zerovec v0.11.9
+    Checking tinystr v0.8.5
+    Checking icu_locale_core v2.4.0
+    Checking potential_utf v0.1.6
+    Checking zerotrie v0.2.5
+    Checking icu_collections v2.4.0
+    Checking icu_provider v2.4.0
+    Checking enumflags2 v0.7.12
+    Checking futures-util v0.3.34
+   Compiling zvariant_utils v4.2.0
+    Checking icu_normalizer v2.4.0
+    Checking icu_properties v2.4.0
+   Compiling zcheapstr v1.4.0
+   Compiling async-trait v0.1.92
+    Checking gix-commitgraph v0.43.0
+    Checking gix-revwalk v0.39.0
+    Checking gix-ref v0.70.0
+    Checking idna_adapter v1.2.2
+    Checking idna v1.1.0
+    Checking url v2.5.9
+    Checking rustls-native-certs v0.8.5
+   Compiling thiserror-impl v1.0.69
+    Checking gix-traverse v0.65.0
+    Checking ppv-lite86 v0.2.21
+    Checking gix-shallow v0.16.0
+    Checking gix-glob v0.30.0
+    Checking gix-pack v0.78.0
+   Compiling equator-macro v0.4.2
+   Compiling strum_macros v0.26.4
+    Checking gix-config v0.63.0
+    Checking tokio v1.54.1
+    Checking gix-odb v0.88.0
+    Checking gix-index v0.59.0
+    Checking gix-protocol v0.69.0
+    Checking gix-discover v0.58.0
+    Checking gix-revision v0.53.0
+    Checking gix-diff v0.71.0
+    Checking gix-refspec v0.48.0
+    Checking half v2.7.1
+    Checking gix v0.91.0
+   Compiling pin-project-internal v1.2.0
+   Compiling profiling-procmacros v1.0.18
+    Checking tokio-util v0.7.20
+    Checking tower v0.5.3
+    Checking h2 v0.4.21
+    Checking gh-rustop-git v0.1.0 (/home/aaronmsi/Documents/GitHub/gh-rustop/crates/git)
+crates/git/src/conflict.rs:137:17: warning: unnested or-patterns
+crates/git/src/diff.rs:146:26: warning: long literal lacking separators: help: consider: `0o120_000`
+crates/git/src/diff.rs:146:55: warning: long literal lacking separators: help: consider: `0o120_000`
+crates/git/src/diff.rs:369:39: warning: long literal lacking separators: help: consider: `0o160_000`
+crates/git/src/diff.rs:369:69: warning: long literal lacking separators: help: consider: `0o160_000`
+crates/git/src/diff.rs:393:9: warning: 5 bindings with single-character names in scope
+crates/git/src/patch.rs:61:63: warning: long literal lacking separators: help: consider: `0o100_644`
+    Checking equator v0.4.2
+    Checking aligned-vec v0.6.4
+    Checking v_frame v0.3.9
+    Checking rand_chacha v0.9.0
+    Checking bytemuck v1.25.2
+    Checking profiling v1.0.18
+    Checking futures-executor v0.3.34
+    Checking font-types v0.12.7
+   Compiling ref-cast-impl v1.0.27
+crates/git/src/backup.rs:36:8: warning: this function could have a `#[must_use]` attribute
+crates/git/src/backup.rs:41:8: warning: this function could have a `#[must_use]` attribute
+crates/git/src/backup.rs:51:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/backup.rs:70:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/backup.rs:81:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/backup.rs:90:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/backup.rs:101:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/backup.rs:112:8: warning: this function could have a `#[must_use]` attribute
+crates/git/src/commit.rs:94:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/commit.rs:100:8: warning: this function could have a `#[must_use]` attribute
+crates/git/src/commit.rs:107:9: warning: called `map(<f>).unwrap_or(false)` on an `Option` value
+crates/git/src/commit.rs:110:9: warning: `format!(..)` appended to existing `String`
+crates/git/src/commit.rs:138:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/commit.rs:138:1: warning: this function has too many lines (110/100)
+crates/git/src/commit.rs:263:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/commit.rs:271:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/commit.rs:280:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/commit.rs:307:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/conflict.rs:40:12: warning: this method could have a `#[must_use]` attribute
+crates/git/src/conflict.rs:52:12: warning: this method could have a `#[must_use]` attribute
+crates/git/src/conflict.rs:63:8: warning: this function could have a `#[must_use]` attribute
+crates/git/src/conflict.rs:111:8: warning: this function could have a `#[must_use]` attribute
+   Compiling arg_enum_proc_macro v0.3.4
+crates/git/src/conflict.rs:116:8: warning: this function could have a `#[must_use]` attribute
+crates/git/src/conflict.rs:129:8: warning: this function could have a `#[must_use]` attribute
+crates/git/src/conflict.rs:138:28: warning: this boolean expression contains a logic bug: help: it would look like the following: `false`
+crates/git/src/conflict.rs:136:17: warning: these match arms have identical bodies
+crates/git/src/conflict.rs:155:8: warning: this function could have a `#[must_use]` attribute
+crates/git/src/conflict.rs:171:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/conflict.rs:196:8: warning: this function could have a `#[must_use]` attribute
+crates/git/src/conflict.rs:203:19: warning: called `map(<f>).unwrap_or_else(<g>)` on an `Option` value: help: try: `onto.as_ref().map_or_else(|| "the base".into(), |o| format!("the base ({})", &o[..o.len().min(7)]))`
+crates/git/src/conflict.rs:204:21: warning: called `map(<f>).unwrap_or_else(<g>)` on an `Option` value: help: try: `other.map_or_else(|| "the commit being replayed".into(), |s| format!("\"{s}\""))`
+crates/git/src/conflict.rs:214:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/conflict.rs:248:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/conflict.rs:260:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/diff.rs:60:12: warning: this method could have a `#[must_use]` attribute
+crates/git/src/diff.rs:65:12: warning: this method could have a `#[must_use]` attribute
+crates/git/src/diff.rs:69:12: warning: this method could have a `#[must_use]` attribute
+crates/git/src/diff.rs:73:12: warning: this method could have a `#[must_use]` attribute
+crates/git/src/diff.rs:77:12: warning: this method could have a `#[must_use]` attribute
+crates/git/src/diff.rs:81:12: warning: this method could have a `#[must_use]` attribute
+crates/git/src/diff.rs:85:12: warning: this method could have a `#[must_use]` attribute
+crates/git/src/diff.rs:142:12: warning: this method could have a `#[must_use]` attribute
+crates/git/src/diff.rs:145:12: warning: this method could have a `#[must_use]` attribute
+crates/git/src/diff.rs:148:12: warning: this method could have a `#[must_use]` attribute
+crates/git/src/diff.rs:170:25: warning: this argument (8 byte) is passed by reference, but would be more efficient if passed by value (limit: 8 byte): help: consider passing by value instead: `DiffOptions`
+crates/git/src/diff.rs:185:10: warning: redundant closure: help: replace the closure with the method itself: `std::string::ToString::to_string`
+crates/git/src/diff.rs:195:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/diff.rs:201:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/diff.rs:238:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/diff.rs:248:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/diff.rs:271:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/diff.rs:297:8: warning: this function could have a `#[must_use]` attribute
+crates/git/src/diff.rs:335:8: warning: this function could have a `#[must_use]` attribute
+crates/git/src/diff.rs:341:23: warning: called `map(<f>).unwrap_or(<a>)` on an `Option` value
+crates/git/src/diff.rs:368:66: warning: this argument (8 byte) is passed by reference, but would be more efficient if passed by value (limit: 8 byte): help: consider passing by value instead: `DiffOptions`
+crates/git/src/diff.rs:376:21: warning: you appear to be counting bytes the naive way: help: consider using the bytecount crate: `bytecount::count(section, b'\n')`
+crates/git/src/diff.rs:392:8: warning: this function could have a `#[must_use]` attribute
+crates/git/src/diff.rs:410:8: warning: this function could have a `#[must_use]` attribute
+crates/git/src/diff.rs:426:29: warning: casting `usize` to `u32` may truncate the value on targets with 64-bit wide pointers
+crates/git/src/diff.rs:429:56: warning: casting `usize` to `u32` may truncate the value on targets with 64-bit wide pointers
+crates/git/src/diff.rs:470:17: warning: casting `usize` to `u32` may truncate the value on targets with 64-bit wide pointers
+crates/git/src/diff.rs:491:44: warning: casting `usize` to `u32` may truncate the value on targets with 64-bit wide pointers
+crates/git/src/diff.rs:496:8: warning: this function could have a `#[must_use]` attribute
+crates/git/src/diff.rs:507:13: warning: casting `usize` to `u32` may truncate the value on targets with 64-bit wide pointers
+crates/git/src/diff.rs:538:8: warning: this function could have a `#[must_use]` attribute
+crates/git/src/diff.rs:576:8: warning: this function could have a `#[must_use]` attribute
+crates/git/src/errors.rs:66:12: warning: this method could have a `#[must_use]` attribute
+crates/git/src/errors.rs:78:12: warning: this method could have a `#[must_use]` attribute
+crates/git/src/errors.rs:83:12: warning: this method could have a `#[must_use]` attribute
+crates/git/src/errors.rs:104:8: warning: this function could have a `#[must_use]` attribute
+crates/git/src/errors.rs:105:9: warning: usage of wildcard import for enum variants: help: try: `GitErrorKind::{GitNotFound, AuthenticationFailed, PushRejectedNonFastForward, DubiousOwnership, IndexLocked, HookFailed, SigningFailed, NoUpstream, MergeConflict, RebaseInProgress, PathTooLong, LfsMissing, LocalChangesWouldBeOverwritten, NotARepository, UnsupportedRepoFormat, InvalidArgument, HeadMoved, SelectionMismatch, Cancelled, Other}`
+crates/git/src/errors.rs:132:8: warning: this function could have a `#[must_use]` attribute
+crates/git/src/errors.rs:133:9: warning: usage of wildcard import for enum variants: help: try: `GitErrorKind::{AuthenticationFailed, PushRejectedNonFastForward, DubiousOwnership, IndexLocked, SigningFailed, NoUpstream, MergeConflict, RebaseInProgress, PathTooLong, LfsMissing, LocalChangesWouldBeOverwritten}`
+crates/git/src/errors.rs:152:9: warning: usage of wildcard import for enum variants: help: try: `GitErrorKind::{DubiousOwnership, AuthenticationFailed, PushRejectedNonFastForward, IndexLocked, SigningFailed, HookFailed, NoUpstream, MergeConflict, RebaseInProgress, PathTooLong, LfsMissing, LocalChangesWouldBeOverwritten, NotARepository, Other}`
+crates/git/src/guard.rs:14:1: warning: docs for function which may panic missing `# Panics` section
+crates/git/src/guard.rs:15:5: warning: only a `panic!` in `if`-then statement
+crates/git/src/guard.rs:15:52: warning: redundant closure: help: replace the closure with the method itself: `std::cell::Cell::get`
+crates/git/src/history.rs:41:12: warning: this method could have a `#[must_use]` attribute
+crates/git/src/history.rs:44:12: warning: this method could have a `#[must_use]` attribute
+crates/git/src/history.rs:67:17: warning: casting `usize` to `u32` may truncate the value on targets with 64-bit wide pointers
+crates/git/src/history.rs:72:12: warning: this method could have a `#[must_use]` attribute
+crates/git/src/history.rs:75:12: warning: this method could have a `#[must_use]` attribute
+crates/git/src/history.rs:78:12: warning: this method could have a `#[must_use]` attribute
+crates/git/src/history.rs:108:5: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/history.rs:113:5: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/history.rs:151:20: warning: called `map(<f>).unwrap_or(false)` on an `Option` value
+crates/git/src/history.rs:169:5: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/history.rs:179:112: warning: called `map(<f>).unwrap_or(<a>)` on a `Result` value
+crates/git/src/history.rs:182:27: warning: called `map(_).unwrap_or_default()` on a `Result` value
+crates/git/src/history.rs:183:21: warning: casting `usize` to `u32` may truncate the value on targets with 64-bit wide pointers
+crates/git/src/history.rs:190:30: warning: casting `usize` to `u32` may truncate the value on targets with 64-bit wide pointers
+crates/git/src/history.rs:191:31: warning: casting `usize` to `u8` may truncate the value
+crates/git/src/history.rs:205:5: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/history.rs:231:24: warning: called `map(<f>).unwrap_or(false)` on a `Result` value
+crates/git/src/history.rs:254:12: warning: this argument is passed by value, but not consumed in the function body
+crates/git/src/history.rs:257:10: warning: this argument is passed by value, but not consumed in the function body
+crates/git/src/history.rs:258:11: warning: this argument is passed by value, but not consumed in the function body
+crates/git/src/history.rs:259:12: warning: this argument is passed by value, but not consumed in the function body
+crates/git/src/history.rs:260:9: warning: this argument is passed by value, but not consumed in the function body
+crates/git/src/history.rs:317:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/history.rs:347:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/history.rs:353:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/history.rs:361:23: warning: called `map(<f>).unwrap_or(<a>)` on an `Option` value
+crates/git/src/history.rs:362:25: warning: called `map(<f>).unwrap_or(<a>)` on an `Option` value
+crates/git/src/history.rs:381:8: warning: this function could have a `#[must_use]` attribute
+crates/git/src/history.rs:401:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/history.rs:413:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/ops.rs:12:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/ops.rs:20:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/ops.rs:37:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/ops.rs:54:8: warning: this function could have a `#[must_use]` attribute
+crates/git/src/ops.rs:58:31: warning: case-sensitive file extension comparison
+crates/git/src/ops.rs:67:52: warning: case-sensitive file extension comparison
+crates/git/src/ops.rs:70:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/ops.rs:81:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/ops.rs:88:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/ops.rs:94:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/ops.rs:104:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/ops.rs:111:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/ops.rs:118:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/ops.rs:124:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/ops.rs:130:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/ops.rs:141:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/ops.rs:147:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/ops.rs:154:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/ops.rs:161:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/ops.rs:165:35: warning: `format!(..)` appended to existing `String`
+crates/git/src/ops.rs:166:32: warning: `format!(..)` appended to existing `String`
+crates/git/src/ops.rs:167:32: warning: `format!(..)` appended to existing `String`
+crates/git/src/ops.rs:168:29: warning: `format!(..)` appended to existing `String`
+crates/git/src/ops.rs:189:8: warning: this function could have a `#[must_use]` attribute
+crates/git/src/ops.rs:203:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/ops.rs:220:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/ops.rs:235:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/ops.rs:272:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/ops.rs:299:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/ops.rs:307:8: warning: this function could have a `#[must_use]` attribute
+crates/git/src/ops.rs:313:8: warning: this function could have a `#[must_use]` attribute
+crates/git/src/ops.rs:336:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/ops.rs:364:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/ops.rs:368:8: warning: unnecessary `!=` operation: help: try: `if after == before { None } else { after }`
+crates/git/src/ops.rs:372:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/ops.rs:379:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/ops.rs:387:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/ops.rs:393:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/ops.rs:402:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/ops.rs:418:12: warning: this method could have a `#[must_use]` attribute
+crates/git/src/ops.rs:424:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/ops.rs:443:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/ops.rs:452:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/ops.rs:461:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/ops.rs:470:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/ops.rs:483:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/ops.rs:498:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/ops.rs:506:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/ops.rs:512:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/ops.rs:570:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/ops.rs:576:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/ops.rs:591:8: warning: this function could have a `#[must_use]` attribute
+crates/git/src/ops.rs:614:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/ops.rs:625:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/ops.rs:632:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/ops.rs:637:8: warning: this function could have a `#[must_use]` attribute
+crates/git/src/ops.rs:642:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/ops.rs:647:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/ops.rs:652:8: warning: this function could have a `#[must_use]` attribute
+crates/git/src/patch.rs:26:8: warning: this function could have a `#[must_use]` attribute
+crates/git/src/patch.rs:40:36: warning: `format!(..)` appended to existing `String`
+crates/git/src/patch.rs:55:9: warning: `format!(..)` appended to existing `String`
+crates/git/src/patch.rs:56:9: warning: `format!(..)` appended to existing `String`
+crates/git/src/patch.rs:58:9: warning: `format!(..)` appended to existing `String`
+crates/git/src/patch.rs:62:9: warning: `format!(..)` appended to existing `String`
+crates/git/src/patch.rs:66:13: warning: `format!(..)` appended to existing `String`
+crates/git/src/patch.rs:69:9: warning: `format!(..)` appended to existing `String`
+crates/git/src/patch.rs:71:5: warning: `format!(..)` appended to existing `String`
+crates/git/src/patch.rs:100:54: warning: used underscore-prefixed binding
+crates/git/src/patch.rs:129:17: warning: casts from `u32` to `i64` can be expressed infallibly using `From`
+crates/git/src/patch.rs:136:5: warning: casting `i64` to `u32` may truncate the value
+crates/git/src/patch.rs:136:5: warning: casting `i64` to `u32` may lose the sign of the value
+crates/git/src/patch.rs:155:17: warning: these match arms have identical bodies
+crates/git/src/patch.rs:167:18: warning: casting `usize` to `i64` may wrap around the value on targets with 64-bit wide pointers
+crates/git/src/patch.rs:167:37: warning: casting `usize` to `i64` may wrap around the value on targets with 64-bit wide pointers
+crates/git/src/patch.rs:189:17: warning: these match arms have identical bodies
+crates/git/src/patch.rs:201:18: warning: casting `usize` to `i64` may wrap around the value on targets with 64-bit wide pointers
+crates/git/src/patch.rs:201:37: warning: casting `usize` to `i64` may wrap around the value on targets with 64-bit wide pointers
+crates/git/src/patch.rs:207:8: warning: this function could have a `#[must_use]` attribute
+crates/git/src/patch.rs:211:9: warning: you seem to be trying to use `match` for destructuring a single pattern. Consider using `if let`
+crates/git/src/patch.rs:226:8: warning: this function could have a `#[must_use]` attribute
+crates/git/src/patch.rs:287:8: warning: this function could have a `#[must_use]` attribute
+crates/git/src/progress.rs:56:8: warning: this function could have a `#[must_use]` attribute
+crates/git/src/progress.rs:64:19: warning: casting `u64` to `u8` may truncate the value
+crates/git/src/progress.rs:97:20: warning: casts from `u8` to `u32` can be expressed infallibly using `From`
+crates/git/src/rebase.rs:28:12: warning: this method could have a `#[must_use]` attribute
+crates/git/src/rebase.rs:57:12: warning: this method could have a `#[must_use]` attribute
+crates/git/src/rebase.rs:73:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/rebase.rs:89:8: warning: this function could have a `#[must_use]` attribute
+crates/git/src/rebase.rs:117:9: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/rebase.rs:124:16: warning: this method could have a `#[must_use]` attribute
+crates/git/src/rebase.rs:135:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/rebase.rs:151:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/rebase.rs:197:9: warning: usage of wildcard import: help: try: `super::{PlanStep, StepAction, RebasePlan, HashMap}`
+crates/git/src/rebase.rs:204:12: warning: this function could have a `#[must_use]` attribute
+crates/git/src/rebase.rs:217:12: warning: this function could have a `#[must_use]` attribute
+crates/git/src/rebase.rs:229:12: warning: this function could have a `#[must_use]` attribute
+crates/git/src/refs.rs:33:12: warning: this method could have a `#[must_use]` attribute
+crates/git/src/refs.rs:45:12: warning: this method could have a `#[must_use]` attribute
+crates/git/src/refs.rs:51:12: warning: this method could have a `#[must_use]` attribute
+crates/git/src/refs.rs:57:12: warning: this method could have a `#[must_use]` attribute
+crates/git/src/refs.rs:66:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/refs.rs:71:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/refs.rs:81:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/refs.rs:98:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/refs.rs:174:21: warning: called `map(<f>).unwrap_or(<a>)` on a `Result` value
+crates/git/src/refs.rs:175:21: warning: called `map(_).unwrap_or_default()` on a `Result` value
+crates/git/src/refs.rs:202:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/refs.rs:233:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/refs.rs:254:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/refs.rs:269:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/repo.rs:21:12: warning: this method could have a `#[must_use]` attribute
+crates/git/src/repo.rs:25:5: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/repo.rs:30:12: warning: this method could have a `#[must_use]` attribute
+crates/git/src/repo.rs:36:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/repo.rs:52:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/repo.rs:57:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/repo.rs:69:8: warning: this function could have a `#[must_use]` attribute
+crates/git/src/repo.rs:96:8: warning: this function could have a `#[must_use]` attribute
+crates/git/src/runner.rs:31:12: warning: this method could have a `#[must_use]` attribute
+crates/git/src/runner.rs:36:65: warning: redundant closure: help: replace the closure with the method itself: `char::is_ascii_digit`
+crates/git/src/runner.rs:64:12: warning: this method could have a `#[must_use]` attribute
+crates/git/src/runner.rs:67:12: warning: this method could have a `#[must_use]` attribute
+crates/git/src/runner.rs:80:1: warning: manual `Debug` impl does not include all fields
+crates/git/src/runner.rs:97:12: warning: this method could have a `#[must_use]` attribute
+crates/git/src/runner.rs:97:5: warning: missing `#[must_use]` attribute on a method returning `Self`
+crates/git/src/runner.rs:102:5: warning: missing `#[must_use]` attribute on a method returning `Self`
+crates/git/src/runner.rs:107:12: warning: this method could have a `#[must_use]` attribute
+crates/git/src/runner.rs:111:12: warning: this method could have a `#[must_use]` attribute
+crates/git/src/runner.rs:128:5: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/runner.rs:149:5: warning: missing `#[must_use]` attribute on a method returning `Self`
+crates/git/src/runner.rs:154:5: warning: missing `#[must_use]` attribute on a method returning `Self`
+crates/git/src/runner.rs:164:12: warning: this method could have a `#[must_use]` attribute
+crates/git/src/runner.rs:164:5: warning: missing `#[must_use]` attribute on a method returning `Self`
+crates/git/src/runner.rs:169:5: warning: missing `#[must_use]` attribute on a method returning `Self`
+crates/git/src/runner.rs:174:5: warning: missing `#[must_use]` attribute on a method returning `Self`
+crates/git/src/runner.rs:180:12: warning: this method could have a `#[must_use]` attribute
+crates/git/src/runner.rs:180:5: warning: missing `#[must_use]` attribute on a method returning `Self`
+crates/git/src/runner.rs:184:5: warning: missing `#[must_use]` attribute on a method returning `Self`
+crates/git/src/runner.rs:191:5: warning: missing `#[must_use]` attribute on a method returning `Self`
+crates/git/src/runner.rs:200:12: warning: this method could have a `#[must_use]` attribute
+crates/git/src/runner.rs:200:5: warning: missing `#[must_use]` attribute on a method returning `Self`
+crates/git/src/runner.rs:205:5: warning: missing `#[must_use]` attribute on a method returning `Self`
+crates/git/src/runner.rs:252:12: warning: this method could have a `#[must_use]` attribute
+crates/git/src/runner.rs:267:5: warning: docs for function which may panic missing `# Panics` section
+crates/git/src/runner.rs:267:5: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/runner.rs:312:50: warning: casting `u128` to `u64` may truncate the value
+crates/git/src/runner.rs:321:8: warning: this function could have a `#[must_use]` attribute
+crates/git/src/runner.rs:326:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/runner.rs:332:8: warning: this function could have a `#[must_use]` attribute
+crates/git/src/runner.rs:339:8: warning: this function could have a `#[must_use]` attribute
+crates/git/src/status.rs:50:12: warning: this method could have a `#[must_use]` attribute
+crates/git/src/status.rs:87:12: warning: this method could have a `#[must_use]` attribute
+crates/git/src/status.rs:92:12: warning: this method could have a `#[must_use]` attribute
+crates/git/src/status.rs:97:12: warning: this method could have a `#[must_use]` attribute
+crates/git/src/status.rs:102:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/git/src/status.rs:116:8: warning: this function could have a `#[must_use]` attribute
+warning: `gh-rustop-git` (lib) generated 271 warnings (run `cargo clippy --fix --lib -p gh-rustop-git -- -W clippy::pedantic` to apply 110 suggestions)
+    Checking read-fonts v0.41.0
+    Checking hyper v1.13.0
+    Checking hyper-util v0.1.21
+    Checking futures v0.3.34
+    Checking tiny-skia-path v0.11.4
+    Checking rgb v0.8.53
+    Checking rand v0.9.5
+    Checking av1-grain v0.2.5
+    Checking tower-http v0.6.11
+    Checking rand_chacha v0.3.1
+   Compiling toml_datetime v0.6.11
+   Compiling serde_spanned v0.6.9
+    Checking cipher v0.4.4
+   Compiling schemars_derive v1.2.3
+   Compiling num-derive v0.4.2
+   Compiling multiversion-macros v0.8.1
+   Compiling rust-embed-impl v8.14.0
+   Compiling zvariant_derive v5.15.1
+   Compiling toml_edit v0.22.27
+    Checking skrifa v0.44.0
+   Compiling zvariant v5.15.1
+    Checking rust-embed v8.14.0
+    Checking tokio-socks v0.5.3
+    Checking rustybuzz v0.20.1
+   Compiling strum v0.26.3
+   Compiling zbus_names v4.3.5
+    Checking command-fds v0.3.3
+    Checking serde_urlencoded v0.7.1
+    Checking pin-project v1.2.0
+    Checking async_zip v0.0.17
+    Checking string_cache v0.8.9
+    Checking rustls-pemfile v2.2.0
+   Compiling hidden-trait v0.1.2
+    Checking x11rb v0.13.2
+    Checking ravif v0.13.0
+    Checking zed-async-tar v0.5.0-zed
+   Compiling zbus_macros v5.19.0
+    Checking usvg v0.45.1
+    Checking swash v0.2.10
+   Compiling toml v0.8.23
+    Checking blade-graphics v0.7.1
+    Checking cbc v0.1.2
+    Checking aes v0.8.4
+    Checking calloop v0.13.0
+    Checking tiny-skia v0.11.4
+    Checking rustybuzz v0.14.1
+    Checking qoi v0.4.1
+    Checking tiff v0.11.3
+   Compiling triomphe v0.1.17
+   Compiling gpui_perf v0.2.2
+   Compiling serde_yaml v0.9.34+deprecated
+    Checking moxcms v0.8.1
+   Compiling strum_macros v0.27.2
+   Compiling stacksafe-macro v0.1.4
+   Compiling derive_more v0.99.20
+   Compiling gpui_derive_refineable v0.2.2
+   Compiling html5ever v0.27.0
+    Checking gif v0.14.2
+    Checking is-wsl v0.4.0
+    Checking dirs v5.0.1
+    Checking schemars v1.2.3
+    Checking pathfinder_geometry v0.5.1
+    Checking hkdf v0.12.4
+    Checking pbkdf2 v0.12.2
+    Checking lyon_algorithms v1.0.22
+    Checking wayland-protocols v0.32.13
+    Checking gpui_util v0.2.2
+    Checking wayland-protocols v0.31.2
+    Checking multiversion v0.8.1
+    Checking exr v1.74.3
+    Checking png v0.18.1
+    Checking rusqlite v0.43.0
+    Checking inotify v0.11.5
+    Checking md-5 v0.10.6
+    Checking xim-ctext v0.3.0
+    Checking nanorand v0.7.0
+    Checking crossbeam-queue v0.3.14
+   Compiling base62 v2.2.6
+    Checking atomic v0.5.3
+    Checking pollster v0.2.5
+    Checking self_cell v1.3.0
+    Checking static_assertions v1.1.0
+    Checking smol_str v0.2.2
+    Checking float-ord v0.3.2
+   Compiling normpath v1.5.2
+    Checking hashbrown v0.14.5
+    Checking xkeysym v0.2.1
+    Checking svg_fmt v0.4.5
+    Checking grid v0.18.0
+   Compiling ctor-proc-macro v0.0.6
+    Checking sys-locale v0.3.2
+    Checking unicode-linebreak v0.1.5
+    Checking rangemap v1.9.0
+    Checking byteorder v1.5.1
+   Compiling rust-i18n-support v3.1.5
+    Checking gpui_refineable v0.2.2
+    Checking cosmic-text v0.14.2
+    Checking ctor v0.4.3
+    Checking xkbcommon v0.8.0
+    Checking taffy v0.9.0
+    Checking etagere v0.2.15
+    Checking wayland-protocols-plasma v0.2.0
+    Checking image v0.25.10
+    Checking zed-xim v0.4.0-zed
+    Checking notify v9.0.0
+    Checking postage v0.5.0
+    Checking flume v0.11.1
+    Checking gh-rustop-store v0.1.0 (/home/aaronmsi/Documents/GitHub/gh-rustop/crates/store)
+    Checking lyon v1.0.19
+    Checking stacksafe v0.1.4
+    Checking open v5.4.5
+   Compiling gpui_util_macros v0.2.2
+    Checking resvg v0.45.1
+    Checking blade-util v0.3.0
+crates/store/src/db.rs:70:5: warning: docs for function returning `Result` missing `# Errors` section
+crates/store/src/db.rs:78:5: warning: docs for function returning `Result` missing `# Errors` section
+crates/store/src/db.rs:88:21: warning: casting `usize` to `i64` may wrap around the value on targets with 64-bit wide pointers
+crates/store/src/db.rs:107:5: warning: docs for function returning `Result` missing `# Errors` section
+crates/store/src/db.rs:120:5: warning: docs for function returning `Result` missing `# Errors` section
+crates/store/src/db.rs:125:5: warning: docs for function returning `Result` missing `# Errors` section
+crates/store/src/db.rs:129:5: warning: docs for function returning `Result` missing `# Errors` section
+crates/store/src/db.rs:133:5: warning: docs for function returning `Result` missing `# Errors` section
+crates/store/src/db.rs:152:5: warning: docs for function returning `Result` missing `# Errors` section
+crates/store/src/db.rs:159:5: warning: docs for function returning `Result` missing `# Errors` section
+crates/store/src/db.rs:172:5: warning: docs for function returning `Result` missing `# Errors` section
+crates/store/src/db.rs:194:5: warning: docs for function returning `Result` missing `# Errors` section
+crates/store/src/db.rs:208:5: warning: docs for function returning `Result` missing `# Errors` section
+crates/store/src/db.rs:219:5: warning: docs for function returning `Result` missing `# Errors` section
+crates/store/src/db.rs:230:22: warning: item in documentation is missing backticks
+crates/store/src/db.rs:231:5: warning: docs for function returning `Result` missing `# Errors` section
+crates/store/src/db.rs:237:5: warning: docs for function returning `Result` missing `# Errors` section
+crates/store/src/db.rs:249:22: warning: item in documentation is missing backticks
+crates/store/src/db.rs:249:33: warning: item in documentation is missing backticks
+crates/store/src/db.rs:250:5: warning: docs for function returning `Result` missing `# Errors` section
+crates/store/src/db.rs:258:5: warning: docs for function returning `Result` missing `# Errors` section
+crates/store/src/db.rs:288:5: warning: docs for function returning `Result` missing `# Errors` section
+crates/store/src/db.rs:291:5: warning: docs for function returning `Result` missing `# Errors` section
+crates/store/src/db.rs:294:5: warning: docs for function returning `Result` missing `# Errors` section
+crates/store/src/db.rs:297:5: warning: docs for function returning `Result` missing `# Errors` section
+crates/store/src/db.rs:303:5: warning: docs for function returning `Result` missing `# Errors` section
+crates/store/src/db.rs:315:5: warning: docs for function returning `Result` missing `# Errors` section
+crates/store/src/db.rs:321:5: warning: docs for function returning `Result` missing `# Errors` section
+crates/store/src/db.rs:331:5: warning: docs for function returning `Result` missing `# Errors` section
+crates/store/src/db.rs:339:5: warning: docs for function returning `Result` missing `# Errors` section
+crates/store/src/db.rs:345:5: warning: docs for function returning `Result` missing `# Errors` section
+crates/store/src/db.rs:356:5: warning: docs for function returning `Result` missing `# Errors` section
+crates/store/src/db.rs:369:5: warning: docs for function returning `Result` missing `# Errors` section
+crates/store/src/db.rs:375:5: warning: docs for function returning `Result` missing `# Errors` section
+crates/store/src/db.rs:382:5: warning: docs for function returning `Result` missing `# Errors` section
+crates/store/src/guard.rs:14:8: warning: this function could have a `#[must_use]` attribute
+crates/store/src/guard.rs:15:23: warning: redundant closure: help: replace the closure with the method itself: `std::cell::Cell::get`
+crates/store/src/guard.rs:19:1: warning: docs for function which may panic missing `# Panics` section
+crates/store/src/guard.rs:20:5: warning: only a `panic!` in `if`-then statement
+crates/store/src/settings.rs:158:12: warning: this method could have a `#[must_use]` attribute
+crates/store/src/settings.rs:168:5: warning: docs for function returning `Result` missing `# Errors` section
+crates/store/src/settings.rs:179:12: warning: this method could have a `#[must_use]` attribute
+    Checking calloop-wayland-source v0.3.0
+warning: `gh-rustop-store` (lib) generated 42 warnings (run `cargo clippy --fix --lib -p gh-rustop-store -- -W clippy::pedantic` to apply 8 suggestions)
+    Checking x11-clipboard v0.9.3
+    Checking filedescriptor v0.8.3
+    Checking gpui_semantic_version v0.2.2
+   Compiling blade-macros v0.3.0
+   Compiling gpui-macros v0.2.2
+   Compiling rust-i18n v3.1.5
+   Compiling aws-lc-rs v1.19.0
+    Checking wayland-cursor v0.31.14
+    Checking gpui_sum_tree v0.2.2
+   Compiling tree-sitter v0.25.10
+   Compiling tree-sitter-make v1.1.1
+   Compiling tree-sitter-md v0.5.4
+   Compiling tree-sitter-proto v0.2.0
+   Compiling tree-sitter-python v0.23.6
+   Compiling tree-sitter-ruby v0.23.1
+    Checking rustls-webpki v0.103.17
+   Compiling tree-sitter-rust v0.24.2
+   Compiling tree-sitter-scala v0.23.4
+   Compiling tree-sitter-sequel v0.3.13
+   Compiling tree-sitter-swift v0.7.4
+   Compiling tree-sitter-toml-ng v0.7.0
+   Compiling tree-sitter-typescript v0.23.2
+   Compiling tree-sitter-yaml v0.7.2
+   Compiling tree-sitter-zig v1.1.2
+   Compiling tree-sitter-bash v0.23.3
+   Compiling tree-sitter-c v0.24.2
+   Compiling tree-sitter-c-sharp v0.23.5
+   Compiling tree-sitter-cmake v0.7.6
+   Compiling tree-sitter-cpp v0.23.4
+   Compiling tree-sitter-css v0.23.2
+   Compiling tree-sitter-diff v0.1.0
+   Compiling tree-sitter-elixir v0.3.5
+   Compiling tree-sitter-embedded-template v0.23.2
+   Compiling tree-sitter-go v0.23.4
+   Compiling tree-sitter-graphql v0.1.0
+   Compiling tree-sitter-html v0.23.2
+   Compiling tree-sitter-java v0.23.5
+   Compiling tree-sitter-javascript v0.23.1
+   Compiling tree-sitter-jsdoc v0.23.2
+   Compiling tree-sitter-json v0.24.8
+    Checking num_cpus v1.17.0
+    Checking instant v0.1.13
+   Compiling glob v0.3.4
+    Checking seahash v4.1.0
+    Checking inventory v0.3.25
+    Checking notify-types v1.0.1
+   Compiling rust-i18n-macro v3.1.5
+    Checking strum v0.27.2
+    Checking tokio-rustls v0.26.6
+    Checking hyper-rustls v0.27.10
+    Checking rustls-platform-verifier v0.7.1
+    Checking zed-reqwest v0.12.15-zed
+    Checking reqwest v0.13.5
+    Checking gh-rustop-github v0.1.0 (/home/aaronmsi/Documents/GitHub/gh-rustop/crates/github)
+crates/github/src/lib.rs:174:24: warning: unnecessary hashes around raw string literal
+crates/github/src/lib.rs:55:1: warning: manual `Debug` impl does not include all fields
+crates/github/src/lib.rs:145:19: warning: item in documentation is missing backticks
+crates/github/src/lib.rs:145:38: warning: item in documentation is missing backticks
+crates/github/src/lib.rs:202:5: warning: docs for function which may panic missing `# Panics` section
+crates/github/src/lib.rs:202:12: warning: this method could have a `#[must_use]` attribute
+crates/github/src/lib.rs:213:12: warning: this method could have a `#[must_use]` attribute
+crates/github/src/lib.rs:213:5: warning: missing `#[must_use]` attribute on a method returning `Self`
+crates/github/src/lib.rs:218:12: warning: this method could have a `#[must_use]` attribute
+crates/github/src/lib.rs:248:5: warning: docs for function returning `Result` missing `# Errors` section
+crates/github/src/lib.rs:262:5: warning: docs for function returning `Result` missing `# Errors` section
+crates/github/src/lib.rs:280:5: warning: docs for function returning `Result` missing `# Errors` section
+crates/github/src/lib.rs:287:5: warning: docs for function returning `Result` missing `# Errors` section
+crates/github/src/lib.rs:301:5: warning: docs for function returning `Result` missing `# Errors` section
+crates/github/src/lib.rs:305:5: warning: docs for function returning `Result` missing `# Errors` section
+crates/github/src/lib.rs:315:5: warning: docs for function returning `Result` missing `# Errors` section
+crates/github/src/lib.rs:321:5: warning: docs for function returning `Result` missing `# Errors` section
+crates/github/src/lib.rs:343:5: warning: docs for function returning `Result` missing `# Errors` section
+crates/github/src/lib.rs:374:5: warning: docs for function returning `Result` missing `# Errors` section
+crates/github/src/lib.rs:380:5: warning: docs for function returning `Result` missing `# Errors` section
+crates/github/src/lib.rs:387:5: warning: docs for function returning `Result` missing `# Errors` section
+crates/github/src/lib.rs:404:5: warning: docs for function returning `Result` missing `# Errors` section
+crates/github/src/lib.rs:416:8: warning: this function could have a `#[must_use]` attribute
+crates/github/src/lib.rs:419:21: warning: called `map(<f>).unwrap_or(<a>)` on an `Option` value
+crates/github/src/lib.rs:425:8: warning: this function could have a `#[must_use]` attribute
+crates/github/src/lib.rs:431:13: warning: `format!(..)` appended to existing `String`
+crates/github/src/lib.rs:437:8: warning: this function could have a `#[must_use]` attribute
+crates/github/src/lib.rs:461:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/github/src/lib.rs:469:8: warning: this function could have a `#[must_use]` attribute
+warning: `gh-rustop-github` (lib) generated 29 warnings (run `cargo clippy --fix --lib -p gh-rustop-github -- -W clippy::pedantic` to apply 11 suggestions)
+    Checking zbus v5.19.0
+    Checking xml5ever v0.18.1
+   Compiling enum-iterator-derive v1.5.0
+    Checking inotify v0.10.2
+    Checking fluent-uri v0.1.4
+    Checking gpui_http_client v0.2.2
+    Checking workspace-hack v0.1.0
+    Checking unicode-id v0.3.7
+    Checking streaming-iterator v0.1.9
+    Checking str_indices v0.4.4
+    Checking ropey v2.0.0-beta.1
+    Checking lsp-types v0.97.0
+    Checking markdown v1.0.0
+    Checking zed-sum-tree v0.2.0
+    Checking notify v7.0.0
+    Checking markup5ever_rcdom v0.3.0
+   Compiling gpui-component-macros v0.5.1
+    Checking itertools v0.13.0
+    Checking wait-timeout v0.2.1
+    Checking quick-error v1.2.3
+    Checking bit-vec v0.10.2
+    Checking rusty-fork v0.3.1
+    Checking bit-set v0.11.1
+    Checking nucleo-matcher v0.3.1
+    Checking rand_xorshift v0.5.0
+    Checking imagesize v0.15.0
+    Checking unarray v0.1.4
+    Checking proptest v1.12.0
+    Checking sharded-slab v0.1.7
+    Checking secret-service v5.2.0
+    Checking ashpd v0.12.3
+    Checking ashpd v0.11.1
+    Checking zbus-secret-service-keyring-store v1.0.1
+    Checking matchers v0.2.0
+    Checking tracing-log v0.2.0
+    Checking thread_local v1.1.10
+    Checking keyring v4.2.0
+    Checking nu-ansi-term v0.50.3
+    Checking gh-rustop-platform v0.1.0 (/home/aaronmsi/Documents/GitHub/gh-rustop/crates/platform)
+crates/platform/src/launch.rs:156:29: warning: unnested or-patterns
+    Checking tracing-subscriber v0.3.23
+crates/platform/src/dirs.rs:16:12: warning: this method could have a `#[must_use]` attribute
+crates/platform/src/dirs.rs:31:12: warning: this method could have a `#[must_use]` attribute
+crates/platform/src/dirs.rs:34:12: warning: this method could have a `#[must_use]` attribute
+crates/platform/src/dirs.rs:37:12: warning: this method could have a `#[must_use]` attribute
+crates/platform/src/dirs.rs:40:12: warning: this method could have a `#[must_use]` attribute
+crates/platform/src/dirs.rs:43:12: warning: this method could have a `#[must_use]` attribute
+crates/platform/src/dirs.rs:46:12: warning: this method could have a `#[must_use]` attribute
+crates/platform/src/dirs.rs:49:12: warning: this method could have a `#[must_use]` attribute
+crates/platform/src/dirs.rs:53:5: warning: docs for function returning `Result` missing `# Errors` section
+crates/platform/src/dirs.rs:65:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/platform/src/ipc.rs:15:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/platform/src/ipc.rs:17:18: warning: casting `usize` to `u32` may truncate the value on targets with 64-bit wide pointers
+crates/platform/src/ipc.rs:22:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/platform/src/ipc.rs:46:12: warning: this method could have a `#[must_use]` attribute
+crates/platform/src/ipc.rs:82:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/platform/src/ipc.rs:142:5: warning: docs for function which may panic missing `# Panics` section
+crates/platform/src/ipc.rs:172:12: warning: this method could have a `#[must_use]` attribute
+crates/platform/src/ipc.rs:210:12: warning: this method could have a `#[must_use]` attribute
+crates/platform/src/ipc.rs:244:12: warning: this method could have a `#[must_use]` attribute
+crates/platform/src/ipc.rs:248:29: warning: use of `format!` to build up a string from an iterator
+crates/platform/src/ipc.rs:253:12: warning: this method could have a `#[must_use]` attribute
+crates/platform/src/ipc.rs:254:9: warning: called `map(<f>).unwrap_or(false)` on an `Option` value
+crates/platform/src/ipc.rs:269:5: warning: docs for function returning `Result` missing `# Errors` section
+crates/platform/src/ipc.rs:319:12: warning: this method could have a `#[must_use]` attribute
+crates/platform/src/ipc.rs:325:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/platform/src/keychain.rs:13:8: warning: this function could have a `#[must_use]` attribute
+crates/platform/src/keychain.rs:21:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/platform/src/keychain.rs:26:8: warning: this function could have a `#[must_use]` attribute
+crates/platform/src/keychain.rs:30:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/platform/src/keychain.rs:33:9: warning: these match arms have identical bodies
+crates/platform/src/launch.rs:41:8: warning: this function could have a `#[must_use]` attribute
+crates/platform/src/launch.rs:92:8: warning: this function could have a `#[must_use]` attribute
+crates/platform/src/launch.rs:104:117: warning: redundant closure: help: replace the closure with the method itself: `std::string::ToString::to_string`
+crates/platform/src/launch.rs:134:1: warning: docs for function which may panic missing `# Panics` section
+crates/platform/src/launch.rs:134:8: warning: this function could have a `#[must_use]` attribute
+crates/platform/src/launch.rs:182:8: warning: this function could have a `#[must_use]` attribute
+crates/platform/src/launch.rs:193:8: warning: this function could have a `#[must_use]` attribute
+crates/platform/src/launch.rs:259:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/platform/src/launch.rs:263:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/platform/src/launch.rs:271:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/platform/src/launch.rs:284:18: warning: called `map(<f>).unwrap_or(false)` on a `Result` value
+crates/platform/src/launch.rs:311:8: warning: this function could have a `#[must_use]` attribute
+crates/platform/src/launch.rs:317:13: warning: `format!(..)` appended to existing `String`
+crates/platform/src/launch.rs:324:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/platform/src/launch.rs:393:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/platform/src/launch.rs:396:18: warning: called `map(<f>).unwrap_or(false)` on a `Result` value
+crates/platform/src/redact.rs:6:8: warning: this function could have a `#[must_use]` attribute
+crates/platform/src/scheme.rs:26:8: warning: this function could have a `#[must_use]` attribute
+crates/platform/src/scheme.rs:46:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/platform/src/scheme.rs:58:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/platform/src/scheme.rs:66:5: warning: called `map(<f>).unwrap_or_else(<g>)` on an `Option` value: help: try: `std::env::var_os("XDG_DATA_HOME").map_or_else(|| home().join(".local/share"), PathBuf::from)`
+crates/platform/src/scheme.rs:71:5: warning: called `map(<f>).unwrap_or_else(<g>)` on an `Option` value: help: try: `std::env::var_os("XDG_CONFIG_HOME").map_or_else(|| home().join(".config"), PathBuf::from)`
+crates/platform/src/scheme.rs:76:5: warning: called `map(_).unwrap_or_default()` on an `Option` value
+crates/platform/src/scheme.rs:79:8: warning: this function could have a `#[must_use]` attribute
+crates/platform/src/scheme.rs:103:8: warning: this function could have a `#[must_use]` attribute
+crates/platform/src/scheme.rs:150:32: warning: called `map(<f>).unwrap_or(<a>)` on an `Option` value
+crates/platform/src/scheme.rs:150:47: warning: redundant closure: help: replace the closure with the method itself: `std::string::String::is_empty`
+crates/platform/src/url.rs:25:12: warning: this method could have a `#[must_use]` attribute
+crates/platform/src/url.rs:29:12: warning: this method could have a `#[must_use]` attribute
+crates/platform/src/url.rs:55:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/platform/src/url.rs:122:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/platform/src/url.rs:164:8: warning: this function could have a `#[must_use]` attribute
+crates/platform/src/url.rs:177:79: warning: case-sensitive file extension comparison
+crates/platform/src/url.rs:183:8: warning: this function could have a `#[must_use]` attribute
+crates/platform/src/url.rs:209:8: warning: this function could have a `#[must_use]` attribute
+crates/platform/src/url.rs:213:20: warning: you seem to be trying to use `match` for destructuring a single pattern. Consider using `if let`
+crates/platform/src/url.rs:227:1: warning: docs for function returning `Result` missing `# Errors` section
+crates/platform/src/url.rs:246:21: warning: called `map(_).unwrap_or_default()` on an `Option` value
+crates/platform/src/url.rs:252:22: warning: called `map(_).unwrap_or_default()` on an `Option` value
+crates/platform/src/url.rs:265:8: warning: this function could have a `#[must_use]` attribute
+crates/platform/src/url.rs:291:8: warning: this function could have a `#[must_use]` attribute
+crates/platform/src/url.rs:301:8: warning: this function could have a `#[must_use]` attribute
+crates/platform/src/url.rs:318:8: warning: this function could have a `#[must_use]` attribute
+crates/platform/src/url.rs:324:13: warning: `format!(..)` appended to existing `String`
+crates/platform/src/url.rs:336:8: warning: this function could have a `#[must_use]` attribute
+crates/github/src/lib.rs:597:103: warning: long literal lacking separators: help: consider: `1_700_000_000`
+warning: `gh-rustop-platform` (lib) generated 76 warnings (run `cargo clippy --fix --lib -p gh-rustop-platform -- -W clippy::pedantic` to apply 49 suggestions)
+    Checking gh-rustop-state v0.1.0 (/home/aaronmsi/Documents/GitHub/gh-rustop/crates/state)
+warning: `gh-rustop-platform` (lib test) generated 76 warnings (76 duplicates)
+crates/state/src/changes.rs:265:18: warning: binding's name is too similar to existing binding
+crates/git/src/patch.rs:360:16: warning: 6 bindings with single-character names in scope
+crates/git/src/patch.rs:421:23: warning: long literal lacking separators: help: consider: `0o100_644`
+crates/git/src/patch.rs:422:23: warning: long literal lacking separators: help: consider: `0o100_644`
+crates/git/tests/commit.rs:34:24: warning: use of `format!` to build up a string from an iterator
+warning: `gh-rustop-git` (test "commit") generated 1 warning
+crates/git/tests/ops.rs:268:32: warning: long literal lacking separators: help: consider: `0o100_755`
+warning: `gh-rustop-github` (lib test) generated 30 warnings (29 duplicates)
+crates/git/tests/ops.rs:32:5: warning: used `assert!` to check that a value is empty
+crates/git/tests/ops.rs:99:5: warning: used `assert!` to check that a value is empty
+crates/git/tests/ops.rs:133:9: warning: `format!(..)` appended to existing `String`
+warning: `gh-rustop-git` (test "ops") generated 4 warnings (run `cargo clippy --fix --test "ops" -p gh-rustop-git -- -W clippy::pedantic` to apply 2 suggestions)
+    Checking gh-rustop-bench v0.1.0 (/home/aaronmsi/Documents/GitHub/gh-rustop/crates/bench)
+crates/bench/src/fixtures.rs:18:8: warning: this boolean expression can be simplified
+crates/bench/src/fixtures.rs:54:9: warning: `format!(..)` appended to existing `String`
+crates/bench/src/fixtures.rs:69:96: warning: casting `usize` to `i64` may wrap around the value on targets with 64-bit wide pointers
+crates/bench/src/measure.rs:73:17: warning: called `map(<f>).unwrap_or(<a>)` on an `Option` value
+crates/bench/src/main.rs:28:42: warning: item in documentation is missing backticks
+crates/bench/src/main.rs:70:5: warning: called `map(_).unwrap_or_default()` on a `Result` value
+crates/bench/src/main.rs:73:1: warning: this function has too many lines (121/100)
+crates/bench/src/main.rs:129:49: warning: casting `usize` to `f64` may cause a loss of precision (`usize` can be up to 64 bits wide depending on the target architecture, but `f64`'s mantissa is only 52 bits wide)
+crates/bench/src/main.rs:169:54: warning: casting `u64` to `f64` may cause a loss of precision (`u64` is 64 bits wide, but `f64`'s mantissa is only 52 bits wide)
+crates/bench/src/main.rs:172:54: warning: casting `u64` to `f64` may cause a loss of precision (`u64` is 64 bits wide, but `f64`'s mantissa is only 52 bits wide)
+crates/bench/src/main.rs:229:9: warning: `format!(..)` appended to existing `String`
+crates/bench/src/main.rs:237:9: warning: `format!(..)` appended to existing `String`
+crates/bench/src/main.rs:239:25: warning: called `map(<f>).unwrap_or_else(<g>)` on an `Option` value: help: try: `r.metrics.get(k).map_or_else(|| " – |".into(), |v| format!(" {v:.1} |"))`
+warning: `gh-rustop-bench` (bin "gh-rustop-bench" test) generated 13 warnings (run `cargo clippy --fix --bin "gh-rustop-bench" -p gh-rustop-bench --tests -- -W clippy::pedantic` to apply 4 suggestions)
+    Checking xtask v0.1.0 (/home/aaronmsi/Documents/GitHub/gh-rustop/xtask)
+warning: `gh-rustop-bench` (bin "gh-rustop-bench") generated 13 warnings (13 duplicates)
+crates/store/src/db.rs:417:9: warning: used `assert!` to check that a value is empty
+crates/store/src/db.rs:418:9: warning: used `assert!` to check that a value is empty
+   Compiling gpui v0.2.2
+xtask/src/main.rs:16:5: warning: called `map(<f>).unwrap_or(false)` on a `Result` value
+warning: `xtask` (bin "xtask") generated 1 warning (run `cargo clippy --fix --bin "xtask" -p xtask -- -W clippy::pedantic` to apply 1 suggestion)
+warning: `xtask` (bin "xtask" test) generated 1 warning (1 duplicate)
+warning: `gh-rustop-store` (lib test) generated 44 warnings (42 duplicates) (run `cargo clippy --fix --lib -p gh-rustop-store --tests -- -W clippy::pedantic` to apply 2 suggestions)
+crates/state/src/controller.rs:22:5: warning: usage of wildcard import: help: try: `crate::model::{AppState, Busy, ErrorFix, ErrorBanner, Notice, RepoState, SwitchTarget, Prompt, Tab}`
+crates/state/src/controller.rs:59:5: warning: docs for function which may panic missing `# Panics` section
+crates/state/src/controller.rs:64:9: warning: used underscore-prefixed binding
+crates/state/src/controller.rs:68:5: warning: docs for function which may panic missing `# Panics` section
+crates/state/src/controller.rs:68:30: warning: this argument is passed by value, but not consumed in the function body
+crates/state/src/controller.rs:71:9: warning: assigning the result of `Clone::clone()` may be inefficient: help: use `clone_from()`: `state.settings_error.clone_from(&cfg.settings_error)`
+crates/state/src/controller.rs:129:12: warning: this method could have a `#[must_use]` attribute
+crates/state/src/controller.rs:133:12: warning: this method could have a `#[must_use]` attribute
+crates/state/src/controller.rs:138:35: warning: this argument is passed by value, but not consumed in the function body
+crates/state/src/controller.rs:168:1: warning: more than 3 bools in a struct
+crates/state/src/controller.rs:358:53: warning: unchecked subtraction of a `Duration`: help: try: `Instant::now().checked_sub(Duration::from_secs(1)).unwrap()`
+crates/state/src/controller.rs:418:5: warning: this function has too many lines (186/100)
+crates/state/src/controller.rs:519:17: warning: consider adding a `;` to the last statement for consistent formatting: help: add a `;` here: `self.switch_to(target, Some(bring_changes));`
+crates/state/src/controller.rs:538:17: warning: consider adding a `;` to the last statement for consistent formatting: help: add a `;` here: `self.pull(Some(rebase));`
+crates/state/src/controller.rs:419:13: warning: usage of wildcard import for enum variants: help: try: `Action::{Startup, WindowFocus, HandleLaunchArgs, DismissError, DismissNotice, DismissToast, DismissPrompt, ConfirmPrompt, UpdateSettings, SetGitPath, RecheckGit, CheckForUpdates, OpenLogsFolder, LoadGitIdentity, SetGitIdentity, SaveUiState, AddLocalRepo, AddReposInFolder, RemoveRepo, SelectRepo, SelectTab, InitRepo, PublishRepo, TrustFolder, RemoveIndexLock, OpenInEditor, OpenInTerminal, ShowInFileManager, ViewOnGitHub, WriteCommitGraph, RefreshStatus, SelectFile, SetFileChecked, SetAllChecked, SetLinesSelected, LoadLargeDiff, DiscardFiles, DiscardFilesNoBackup, DiscardSelectedLines, IgnorePath, IgnoreExtension, Commit, UndoLastCommit, UndoRewrite, RestoreBackup, DismissUndo, SaveDraft, RetryPendingSync, StashAll, RestoreBranchStash, DiscardBranchStash, LoadCoAuthors, ContextExpand, LoadHistoryPage, WalkAllHistory, SearchHistory, SelectCommit, ToggleCommitMulti, SelectCommitFile, CreateBranchFrom, CreateTag, DeleteTag, CheckoutCommit, RevertCommit, ResetToCommit, RewordCommit, SquashCommits, MoveCommit, CherryPickOnto, SwitchBranch, SwitchTo, CreateBranch, RenameBranch, DeleteBranch, MergeBranch, RebaseOnto, Compare, PreviewMerge, Fetch, Pull, PullWith, Push, ForcePush, PublishBranch, StashApply, StashDrop, UseSide, KeepFile, DeleteFile, MarkResolved, ContinueOperation, AbortOperation, SkipOperation, OpenMergeTool, SignInWithToken, StartDeviceFlow, CancelDeviceFlow, SignOut, LoadGitHubRepos, OpenCloneDialog, SetCloneDest, StartClone, CloseCloneDialog, AddUpstreamRemote, RefreshPullRequests, CheckoutPullRequest, CheckoutPullRequestAs, RerunFailedChecks, CreatePullRequest, OpenLink, ConfirmAddFoundRepo, UseSchemeAnyway, KeepOtherSchemeOwner, EnableLinks, AnswerEditor, AnswerAskpass, LoadDiscards, RestoreDiscard}`
+crates/state/src/controller.rs:543:17: warning: consider adding a `;` to the last statement for consistent formatting: help: add a `;` here: `self.force_push(upstream_oid);`
+crates/state/src/controller.rs:573:21: warning: called `map(<f>).unwrap_or(false)` on an `Option` value
+crates/state/src/controller.rs:583:17: warning: consider adding a `;` to the last statement for consistent formatting: help: add a `;` here: `self.checkout_pr(number, Some(branch));`
+crates/state/src/controller.rs:624:17: warning: these match arms have identical bodies: the wildcard arm
+crates/state/src/controller.rs:688:28: warning: called `map(<f>).unwrap_or_else(<g>)` on an `Option` value: help: try: `self.state.account.user.as_ref().map_or_else(|| "x-access-token".into(), |u| u.login.clone())`
+crates/state/src/controller.rs:704:29: warning: called `map(<f>).unwrap_or(<a>)` on an `Option` value
+crates/state/src/controller.rs:745:24: warning: casts from `u32` to `u64` can be expressed infallibly using `From`
+crates/state/src/controller.rs:750:27: warning: called `map(<f>).unwrap_or(<a>)` on an `Option` value
+crates/state/src/controller.rs:756:51: warning: called `map(<f>).unwrap_or(<a>)` on an `Option` value
+crates/state/src/model.rs:39:12: warning: this method could have a `#[must_use]` attribute
+crates/state/src/model.rs:59:12: warning: this method could have a `#[must_use]` attribute
+crates/state/src/model.rs:180:12: warning: this method could have a `#[must_use]` attribute
+crates/state/src/model.rs:251:12: warning: this method could have a `#[must_use]` attribute
+crates/state/src/model.rs:255:12: warning: this method could have a `#[must_use]` attribute
+crates/state/src/model.rs:260:12: warning: this method could have a `#[must_use]` attribute
+crates/state/src/model.rs:265:12: warning: this method could have a `#[must_use]` attribute
+crates/state/src/model.rs:270:12: warning: this method could have a `#[must_use]` attribute
+crates/state/src/model.rs:412:12: warning: this method could have a `#[must_use]` attribute
+crates/state/src/model.rs:438:12: warning: this method could have a `#[must_use]` attribute
+crates/state/src/watch.rs:17:16: warning: called `map(_).unwrap_or_default()` on an `Option` value
+crates/state/src/watch.rs:23:25: warning: called `map(_).unwrap_or_default()` on an `Option` value
+crates/state/src/branches.rs:14:5: warning: usage of wildcard import: help: try: `crate::model::{SwitchTarget, Prompt}`
+crates/state/src/branches.rs:20:9: warning: called `map(<f>).unwrap_or(false)` on an `Option` value
+crates/state/src/branches.rs:88:105: warning: matching over `()` is more explicit: help: use `()` instead of `_`: `()`
+crates/state/src/branches.rs:89:130: warning: matching over `()` is more explicit: help: use `()` instead of `_`: `()`
+crates/state/src/branches.rs:90:109: warning: matching over `()` is more explicit: help: use `()` instead of `_`: `()`
+crates/state/src/branches.rs:161:21: warning: consider adding a `;` to the last statement for consistent formatting: help: add a `;` here: `e.error("Couldn't create the branch", &err);`
+crates/state/src/branches.rs:178:21: warning: consider adding a `;` to the last statement for consistent formatting: help: add a `;` here: `e.error("Couldn't rename the branch", &err);`
+crates/state/src/branches.rs:257:21: warning: consider adding a `;` to the last statement for consistent formatting: help: add a `;` here: `e.toast("Merged");`
+crates/state/src/branches.rs:282:17: warning: consider adding a `;` to the last statement for consistent formatting: help: add a `;` here: `e.after_rewrite(r, "Rebased the branch", "Couldn't rebase");`
+crates/state/src/branches.rs:404:60: warning: item in documentation is missing backticks
+crates/state/src/branches.rs:405:27: warning: item in documentation is missing backticks
+crates/state/src/changes.rs:19:5: warning: usage of wildcard import: help: try: `crate::model::{ImagePair, FileSel, LoadedDiff, Prompt, UndoBanner, ErrorBanner, ErrorFix}`
+crates/state/src/changes.rs:76:9: warning: assigning the result of `Clone::clone()` may be inefficient: help: use `clone_from()`: `r.selected_file.clone_from(&path)`
+crates/state/src/changes.rs:86:19: warning: called `map(<f>).unwrap_or(<a>)` on an `Option` value
+crates/state/src/changes.rs:90:39: warning: this argument is passed by value, but not consumed in the function body: help: consider changing the type to: `&str`
+crates/state/src/changes.rs:129:34: warning: this argument is passed by value, but not consumed in the function body
+crates/state/src/changes.rs:134:18: warning: called `map(<f>).unwrap_or(<a>)` on an `Option` value
+crates/state/src/changes.rs:174:12: warning: called `map(<f>).unwrap_or(false)` on an `Option` value
+crates/state/src/changes.rs:228:24: warning: called `map(<f>).unwrap_or(false)` on an `Option` value
+crates/state/src/changes.rs:230:51: warning: called `map(<f>).unwrap_or(<a>)` on a `Result` value
+crates/state/src/changes.rs:282:39: warning: this argument is passed by value, but not consumed in the function body: help: consider changing the type to: `&str`
+crates/state/src/changes.rs:292:39: warning: this argument is passed by value, but not consumed in the function body: help: consider changing the type to: `&str`
+crates/state/src/changes.rs:292:60: warning: this argument is passed by value, but not consumed in the function body: help: consider changing the type to: `&str`
+crates/state/src/changes.rs:303:18: warning: it is more concise to loop over references to containers instead of using explicit iteration methods: help: to write this more concisely, try: `&r.status.files`
+crates/state/src/changes.rs:322:26: warning: called `map(<f>).unwrap_or_else(<g>)` on an `Option` value: help: try: `r.current_branch().map_or_else(|| "HEAD".into(), |b| format!("refs/heads/{b}"))`
+crates/state/src/changes.rs:331:32: warning: matching over `()` is more explicit: help: use `()` instead of `_`: `()`
+crates/state/src/changes.rs:341:30: warning: called `map(_).unwrap_or_default()` on an `Option` value
+crates/state/src/changes.rs:401:39: warning: this argument is passed by value, but not consumed in the function body: help: consider changing the type to: `&str`
+crates/state/src/changes.rs:458:25: warning: consider adding a `;` to the last statement for consistent formatting: help: add a `;` here: `e.error("Couldn't update the staging area", &err);`
+crates/state/src/changes.rs:544:31: warning: called `map(_).unwrap_or_default()` on a `Result` value
+crates/state/src/changes.rs:601:25: warning: consider adding a `;` to the last statement for consistent formatting: help: add a `;` here: `ops::reset(&ctx.runner, ctx.wd(), ops::ResetMode::Keep, old).await?;`
+crates/state/src/changes.rs:617:36: warning: `format!(..)` appended to existing `String`
+crates/state/src/changes.rs:618:33: warning: `format!(..)` appended to existing `String`
+crates/state/src/changes.rs:641:5: warning: adding items after statements is confusing, since items exist from the start of the scope
+crates/state/src/conflicts.rs:22:21: warning: consider adding a `;` to the last statement for consistent formatting: help: add a `;` here: `e.error("Couldn't use that version", &err);`
+crates/state/src/conflicts.rs:49:21: warning: consider adding a `;` to the last statement for consistent formatting: help: add a `;` here: `e.error("Couldn't resolve the file", &err);`
+crates/state/src/conflicts.rs:55:43: warning: this argument is passed by value, but not consumed in the function body: help: consider changing the type to: `&str`
+crates/state/src/conflicts.rs:138:25: warning: called `map(_).unwrap_or_default()` on an `Option` value
+crates/state/src/conflicts.rs:197:21: warning: consider adding a `;` to the last statement for consistent formatting: help: add a `;` here: `e.error("Couldn't open the merge tool", &err);`
+crates/state/src/github.rs:15:5: warning: usage of wildcard import: help: try: `crate::model::{ErrorFix, Account, PrState, CloneState, Prompt, SwitchTarget}`
+crates/state/src/github.rs:75:49: warning: this argument is passed by value, but not consumed in the function body: help: consider changing the type to: `&str`
+crates/state/src/github.rs:159:21: warning: these match arms have identical bodies
+crates/state/src/github.rs:271:38: warning: this argument is passed by value, but not consumed in the function body: help: consider changing the type to: `&str`
+crates/state/src/github.rs:282:29: warning: called `map(<f>).unwrap_or(<a>)` on a `Result` value
+crates/state/src/github.rs:298:9: warning: assigning the result of `Clone::clone()` may be inefficient: help: use `clone_from()`: `st.dest.clone_from(&dest)`
+crates/state/src/github.rs:389:27: warning: called `map(<f>).unwrap_or(false)` on an `Option` value
+crates/state/src/github.rs:467:63: warning: this argument is passed by value, but not consumed in the function body
+crates/state/src/github.rs:516:71: warning: case-sensitive file extension comparison
+crates/state/src/github.rs:600:26: warning: unnecessary `!=` operation
+crates/state/src/github.rs:640:44: warning: item in documentation is missing backticks
+crates/state/src/github.rs:692:25: warning: consider adding a `;` to the last statement for consistent formatting: help: add a `;` here: `e.error("Couldn't check for updates", &err);`
+crates/state/src/github.rs:709:16: warning: called `map(_).unwrap_or_default()` on an `Option` value
+crates/state/src/history.rs:18:5: warning: usage of wildcard import: help: try: `crate::model::{HistoryState, PageCache, SearchState, CommitDetail, LoadedDiff, Prompt, UndoBanner, CompareState}`
+crates/state/src/history.rs:179:45: warning: this argument is passed by value, but not consumed in the function body: help: consider changing the type to: `&str`
+crates/state/src/history.rs:331:25: warning: consider adding a `;` to the last statement for consistent formatting
+crates/state/src/history.rs:359:21: warning: consider adding a `;` to the last statement for consistent formatting: help: add a `;` here: `e.error("Couldn't create the branch", &err);`
+crates/state/src/history.rs:372:21: warning: consider adding a `;` to the last statement for consistent formatting: help: add a `;` here: `e.error("Couldn't create the tag", &err);`
+crates/state/src/history.rs:398:21: warning: called `map(<f>).unwrap_or(false)` on an `Option` value
+crates/state/src/history.rs:422:60: warning: redundant closure: help: replace the closure with the method itself: `gix::types::Id::detach`
+crates/state/src/history.rs:453:93: warning: matching over `()` is more explicit: help: use `()` instead of `_`: `()`
+crates/state/src/links.rs:15:5: warning: usage of wildcard import: help: try: `crate::model::{Prompt, SwitchTarget, Tab}`
+crates/state/src/links.rs:29:8: warning: this function could have a `#[must_use]` attribute
+crates/state/src/links.rs:59:48: warning: this argument is passed by value, but not consumed in the function body: help: consider changing the type to: `&[String]`
+crates/state/src/links.rs:59:66: warning: this argument is passed by value, but not consumed in the function body
+crates/state/src/links.rs:75:36: warning: this argument is passed by value, but not consumed in the function body: help: consider changing the type to: `&str`
+crates/state/src/links.rs:117:21: warning: called `map(<f>).unwrap_or(false)` on an `Option` value
+crates/state/src/repos.rs:18:5: warning: usage of wildcard import: help: try: `crate::model::{RepoState, PrState, Tab, RepoEntry, ConflictState, ConflictFile, ErrorFix, GitIdentity}`
+crates/state/src/repos.rs:21:12: warning: this method could have a `#[must_use]` attribute
+crates/state/src/repos.rs:62:29: warning: boolean to int conversion using if: help: replace with from: `i32::from(r.name != "origin")`
+crates/state/src/repos.rs:165:17: warning: you seem to be trying to use `match` for destructuring a single pattern. Consider using `if let`
+crates/state/src/repos.rs:169:42: warning: called `map(<f>).unwrap_or(false)` on an `Option` value
+crates/state/src/repos.rs:188:16: warning: called `map(<f>).unwrap_or(false)` on an `Option` value
+crates/state/src/repos.rs:190:20: warning: called `map(<f>).unwrap_or(<a>)` on an `Option` value
+crates/state/src/repos.rs:241:28: warning: called `map(<f>).unwrap_or_else(<g>)` on an `Option` value: help: try: `paths.workdir.file_name().map_or_else(|| "repo".into(), |n| n.to_string_lossy().into_owned())`
+crates/state/src/repos.rs:280:32: warning: called `map(_).unwrap_or_default()` on an `Option` value
+crates/state/src/repos.rs:438:58: warning: called `map(<f>).unwrap_or(false)` on an `Option` value
+crates/state/src/repos.rs:438:73: warning: redundant closure: help: replace the closure with the method itself: `gh_rustop_git::status::ConflictKind::is_delete_modify`
+crates/state/src/repos.rs:473:16: warning: this argument is passed by value, but not consumed in the function body
+crates/state/src/repos.rs:498:17: warning: called `map(_).unwrap_or_default()` on an `Option` value
+crates/state/src/repos.rs:604:30: warning: called `map(<f>).unwrap_or(false)` on an `Option` value
+crates/state/src/repos.rs:649:20: warning: called `map(<f>).unwrap_or(<a>)` on an `Option` value
+crates/state/src/repos.rs:650:21: warning: called `map(<f>).unwrap_or(<a>)` on an `Option` value
+crates/state/src/repos.rs:651:28: warning: casting `usize` to `u32` may truncate the value on targets with 64-bit wide pointers
+crates/state/src/repos.rs:700:25: warning: called `map(<f>).unwrap_or(<a>)` on an `Option` value
+crates/state/src/repos.rs:717:25: warning: consider adding a `;` to the last statement for consistent formatting: help: add a `;` here: `e.set_summary(id, s);`
+crates/state/src/repos.rs:754:44: warning: called `map(_).unwrap_or_default()` on an `Option` value
+crates/state/src/repos.rs:779:34: warning: called `map(_).unwrap_or_default()` on an `Option` value
+crates/state/src/links.rs:298:43: warning: redundant closure: help: replace the closure with the method itself: `std::string::ToString::to_string`
+crates/state/src/repos.rs:795:20: warning: called `map(<f>).unwrap_or(false)` on a `Result` value
+crates/state/src/repos.rs:799:28: warning: called `map(_).unwrap_or_default()` on an `Option` value
+crates/state/src/repos.rs:877:43: warning: this argument is passed by value, but not consumed in the function body
+crates/state/src/repos.rs:918:49: warning: this argument is passed by value, but not consumed in the function body
+crates/state/src/repos.rs:938:28: warning: boolean to int conversion using if: help: replace with from: `i32::from(x.name != "origin")`
+crates/state/src/repos.rs:980:46: warning: this argument is passed by value, but not consumed in the function body: help: consider changing the type to: `&str`
+crates/state/src/repos.rs:980:61: warning: this argument is passed by value, but not consumed in the function body: help: consider changing the type to: `&str`
+crates/state/src/repos.rs:1015:13: warning: calling `HelperPermissions::default()` is more clear than this expression: help: try: `HelperPermissions::default()`
+crates/state/src/repos.rs:1034:43: warning: this argument is passed by value, but not consumed in the function body: help: consider changing the type to: `&str`
+crates/state/src/repos.rs:1055:77: warning: called `map(_).unwrap_or_default()` on an `Option` value
+crates/state/src/repos.rs:1099:30: warning: called `map(<f>).unwrap_or(<a>)` on a `Result` value
+crates/state/src/repos.rs:1133:24: warning: casting `usize` to `u32` may truncate the value on targets with 64-bit wide pointers
+crates/state/src/sync.rs:15:5: warning: usage of wildcard import: help: try: `crate::model::{ErrorBanner, ErrorFix, Prompt}`
+crates/state/src/sync.rs:51:21: warning: called `map(<f>).unwrap_or(<a>)` on an `Option` value
+crates/state/src/sync.rs:90:62: warning: called `map(<f>).unwrap_or(false)` on an `Option` value
+crates/state/src/sync.rs:117:20: warning: unnecessary boolean `not` operation
+crates/state/src/sync.rs:141:25: warning: these match arms have identical bodies
+crates/state/src/sync.rs:142:25: warning: these match arms have identical bodies
+crates/state/src/sync.rs:187:25: warning: consider adding a `;` to the last statement for consistent formatting: help: add a `;` here: `e.toast("There are conflicts to resolve");`
+crates/state/src/sync.rs:244:33: warning: called `map(_).unwrap_or_default()` on an `Option` value
+crates/state/src/sync.rs:328:12: warning: called `map(<f>).unwrap_or(<a>)` on an `Option` value
+crates/state/src/sync.rs:328:32: warning: redundant closure: help: replace the closure with the method itself: `gh_rustop_git::refs::Head::is_unborn`
+crates/state/src/templates.rs:7:8: warning: this function could have a `#[must_use]` attribute
+crates/state/src/templates.rs:124:8: warning: this function could have a `#[must_use]` attribute
+crates/git/src/patch.rs:397:18: warning: boolean to int conversion using if: help: replace with from: `i32::from(!a.is_empty())`
+crates/git/src/patch.rs:398:18: warning: boolean to int conversion using if: help: replace with from: `i32::from(!b.is_empty())`
+crates/git/src/patch.rs:463:13: warning: you seem to be trying to use `match` for destructuring a single pattern. Consider using `if let`
+crates/git/src/progress.rs:113:41: warning: casting `u32` to `u8` may truncate the value
+crates/git/src/progress.rs:130:9: warning: used `assert!` to check that a value is empty
+crates/git/src/rebase.rs:265:72: warning: redundant closure: help: replace the closure with the method itself: `std::string::ToString::to_string`
+crates/git/src/rebase.rs:273:66: warning: redundant closure: help: replace the closure with the method itself: `std::string::ToString::to_string`
+warning: `gh-rustop-state` (lib) generated 148 warnings (19 duplicates) (run `cargo clippy --fix --lib -p gh-rustop-state -- -W clippy::pedantic` to apply 92 suggestions)
+warning: `gh-rustop-state` (lib test) generated 140 warnings (120 duplicates) (run `cargo clippy --fix --lib -p gh-rustop-state --tests -- -W clippy::pedantic` to apply 15 suggestions)
+crates/state/tests/controller.rs:357:9: warning: 5 bindings with single-character names in scope
+    Checking oo7 v0.5.0
+warning: `gh-rustop-git` (lib test) generated 277 warnings (267 duplicates) (run `cargo clippy --fix --lib -p gh-rustop-git --tests -- -W clippy::pedantic` to apply 6 suggestions)
+crates/state/tests/controller.rs:16:5: warning: field name starts with the struct's name
+crates/state/tests/controller.rs:87:18: warning: used underscore-prefixed binding
+crates/state/tests/controller.rs:104:9: warning: used underscore-prefixed binding
+crates/state/tests/controller.rs:105:31: warning: called `map(<f>).unwrap_or(false)` on an `Option` value
+crates/state/tests/controller.rs:108:9: warning: used underscore-prefixed binding
+crates/state/tests/controller.rs:114:40: warning: called `map(<f>).unwrap_or(false)` on an `Option` value
+crates/state/tests/controller.rs:119:9: warning: used underscore-prefixed binding
+    Checking enum-iterator v2.3.0
+crates/state/tests/controller.rs:131:5: warning: used `assert!` to check that a value is empty
+crates/state/tests/controller.rs:149:74: warning: empty String is being created manually: help: consider using: `String::new()`
+crates/state/tests/controller.rs:150:29: warning: called `map(<f>).unwrap_or(false)` on an `Option` value
+crates/state/tests/controller.rs:159:36: warning: called `map(<f>).unwrap_or(false)` on an `Option` value
+crates/state/tests/controller.rs:175:28: warning: called `map(<f>).unwrap_or(false)` on an `Option` value
+crates/state/tests/controller.rs:183:43: warning: called `map(<f>).unwrap_or(false)` on an `Option` value
+crates/state/tests/controller.rs:186:34: warning: called `map(<f>).unwrap_or(false)` on an `Option` value
+crates/state/tests/controller.rs:237:28: warning: called `map(<f>).unwrap_or(false)` on an `Option` value
+crates/state/tests/controller.rs:246:26: warning: called `map(<f>).unwrap_or(false)` on an `Option` value
+crates/state/tests/controller.rs:262:32: warning: called `map(<f>).unwrap_or(false)` on an `Option` value
+crates/state/tests/controller.rs:267:34: warning: called `map(<f>).unwrap_or(false)` on an `Option` value
+crates/state/tests/controller.rs:269:26: warning: called `map(<f>).unwrap_or(false)` on an `Option` value
+crates/state/tests/controller.rs:284:28: warning: called `map(<f>).unwrap_or(false)` on an `Option` value
+crates/state/tests/controller.rs:308:27: warning: called `map(<f>).unwrap_or(false)` on an `Option` value
+crates/state/tests/controller.rs:324:17: warning: used underscore-prefixed binding
+crates/state/tests/controller.rs:328:34: warning: called `map(<f>).unwrap_or(false)` on an `Option` value
+crates/state/tests/controller.rs:331:41: warning: called `map(<f>).unwrap_or(false)` on an `Option` value
+crates/state/tests/controller.rs:364:26: warning: called `map(<f>).unwrap_or(false)` on an `Option` value
+crates/state/tests/controller.rs:371:31: warning: called `map(<f>).unwrap_or(false)` on an `Option` value
+crates/state/tests/controller.rs:377:26: warning: called `map(<f>).unwrap_or(false)` on an `Option` value
+warning: `gh-rustop-state` (test "controller") generated 28 warnings (run `cargo clippy --fix --test "controller" -p gh-rustop-state -- -W clippy::pedantic` to apply 21 suggestions)
+    Checking gpui-component-assets v0.5.1
+    Checking gpui-component v0.5.1
+    Checking gh-rustop-ui v0.1.0 (/home/aaronmsi/Documents/GitHub/gh-rustop/crates/ui)
+crates/ui/src/changes.rs:268:31: warning: 5 bindings with single-character names in scope
+crates/ui/src/changes.rs:268:31: warning: 7 bindings with single-character names in scope
+crates/ui/src/changes.rs:268:31: warning: 8 bindings with single-character names in scope
+crates/ui/src/changes.rs:268:31: warning: 6 bindings with single-character names in scope
+crates/ui/src/changes.rs:268:31: warning: 10 bindings with single-character names in scope
+crates/ui/src/dialogs.rs:1261:32: warning: 5 bindings with single-character names in scope
+crates/ui/src/diff.rs:51:13: warning: 5 bindings with single-character names in scope
+crates/ui/src/history.rs:210:33: warning: 13 bindings with single-character names in scope
+crates/ui/src/history.rs:210:33: warning: 12 bindings with single-character names in scope
+crates/ui/src/app_view.rs:11:5: warning: usage of wildcard import: help: try: `gh_rustop_state::{Controller, AppState, store, RepoState, UndoBanner, ErrorFix, ConflictState}`
+crates/ui/src/app_view.rs:14:5: warning: usage of wildcard import: help: try: `gpui::{FocusHandle, Entity, UniformListScrollHandle, Task, Subscription, Window, Context, AppContext, Focusable, VisualContext, InteractiveElement, PlatformKeyboardLayout, Element, PlatformDisplay, PathPromptOptions, IntoElement, SharedString, ParentElement, Styled, div, FontWeight, StatefulInteractiveElement, IsEmpty, Hsla, px, AnyElement, WeakEntity, ClickEvent, App, Render, ScreenCaptureSource, ScreenCaptureStream, PlatformDispatcher, ExternalPaths}`
+crates/ui/src/app_view.rs:23:5: warning: usage of wildcard import: help: try: `crate::keymap::{ShowChanges, ShowHistory, ShowPullRequests, SwitchRepository, BranchPicker, NewBranch, Commit, Push, Pull, Fetch, CommandPalette, OpenFromUrl, OpenInEditor, OpenInTerminal, ShowInFileManager, ToggleDiffLayout, OpenSettings, AddLocalRepository, CloneRepository, NewRepository, StashAllChanges, UndoLastCommit, ToggleSidebar, Quit, CloseModal, Confirm, SelectNext, SelectPrev, SelectFirst, SelectLast, ToggleSelection, CTX_APP}`
+crates/ui/src/app_view.rs:27:1: warning: more than 3 bools in a struct
+crates/ui/src/app_view.rs:78:5: warning: this function has too many lines (124/100)
+crates/ui/src/app_view.rs:148:39: warning: redundant closure: help: replace the closure with the method itself: `AppView::on_state`
+crates/ui/src/app_view.rs:195:25: warning: calling `DiffCache::default()` is more clear than this expression: help: try: `DiffCache::default()`
+crates/ui/src/app_view.rs:381:16: warning: unused `self` argument
+crates/ui/src/app_view.rs:409:21: warning: casting `usize` to `i64` may wrap around the value on targets with 64-bit wide pointers
+crates/ui/src/app_view.rs:411:25: warning: casting `usize` to `i64` may wrap around the value on targets with 64-bit wide pointers
+crates/ui/src/app_view.rs:412:36: warning: casting `i64` to `usize` may truncate the value on targets with 32-bit wide pointers
+crates/ui/src/app_view.rs:412:36: warning: casting `i64` to `usize` may lose the sign of the value
+crates/ui/src/app_view.rs:433:9: warning: unused `self` argument
+crates/ui/src/app_view.rs:454:40: warning: called `map(<f>).unwrap_or_else(<g>)` on an `Option` value: help: try: `repo.map_or_else(|| "No repository".into(), |r| r.name.clone())`
+crates/ui/src/app_view.rs:499:27: warning: called `map(_).unwrap_or_default()` on an `Option` value
+crates/ui/src/app_view.rs:500:29: warning: called `map(_).unwrap_or_default()` on an `Option` value
+crates/ui/src/app_view.rs:517:28: warning: called `map(<f>).unwrap_or_else(<g>)` on an `Option` value: help: try: `self.state.account.user.as_ref().map_or_else(|| "Sign in".into(), |u| u.login.clone())`
+crates/ui/src/app_view.rs:544:13: warning: these match arms have identical bodies
+crates/ui/src/app_view.rs:541:53: warning: called `map(<f>).unwrap_or(false)` on an `Option` value
+crates/ui/src/app_view.rs:561:33: warning: redundant closure: help: replace the closure with the method itself: `gpui_component::button::Button::tooltip`
+crates/ui/src/app_view.rs:567:5: warning: this function has too many lines (116/100)
+crates/ui/src/app_view.rs:611:86: warning: redundant closure: help: replace the closure with the method itself: `gpui::ParentElement::child`
+crates/ui/src/app_view.rs:613:61: warning: casting `u64` to `usize` may truncate the value on targets with 32-bit wide pointers
+crates/ui/src/app_view.rs:623:52: warning: casting `u64` to `usize` may truncate the value on targets with 32-bit wide pointers
+crates/ui/src/app_view.rs:639:60: warning: casting `u64` to `usize` may truncate the value on targets with 32-bit wide pointers
+crates/ui/src/app_view.rs:645:48: warning: casting `u64` to `usize` may truncate the value on targets with 32-bit wide pointers
+crates/ui/src/app_view.rs:672:50: warning: called `map(<f>).unwrap_or(false)` on an `Option` value
+crates/ui/src/app_view.rs:686:19: warning: unused `self` argument
+crates/ui/src/app_view.rs:698:13: warning: wildcard matches only a single variant and will also match any future added variants: help: try: `ErrorFix::Git(..)`
+crates/ui/src/app_view.rs:701:33: warning: casting `u64` to `usize` may truncate the value on targets with 32-bit wide pointers
+crates/ui/src/app_view.rs:713:31: warning: unused `self` argument
+crates/ui/src/app_view.rs:757:23: warning: called `map(<f>).unwrap_or(<a>)` on an `Option` value
+crates/ui/src/app_view.rs:783:31: warning: casting `u64` to `usize` may truncate the value on targets with 32-bit wide pointers
+crates/ui/src/app_view.rs:796:21: warning: unused `self` argument
+crates/ui/src/app_view.rs:848:37: warning: casting `u128` to `u64` may truncate the value
+crates/ui/src/app_view.rs:853:21: warning: called `map(<f>).unwrap_or_else(<g>)` on an `Option` value: help: try: `self.repo().map_or_else(|| "gh-rustop".into(), |r| format!("{} — gh-rustop", r.name))`
+crates/ui/src/changes.rs:7:5: warning: usage of wildcard import: help: try: `gpui::{App, Div, ParentElement, Styled, div, px, IsEmpty, ScrollStrategy, Window, Context, IntoElement, AnyElement, InteractiveElement, PlatformKeyboardLayout, Element, PlatformDisplay, FontWeight, StatefulInteractiveElement, AppContext, uniform_list, MouseButton, VisualContext, ClickEvent, SharedString, ClipboardItem}`
+crates/ui/src/changes.rs:52:17: warning: casting `usize` to `i64` may wrap around the value on targets with 64-bit wide pointers
+crates/ui/src/changes.rs:53:20: warning: casting `i64` to `usize` may truncate the value on targets with 32-bit wide pointers
+crates/ui/src/changes.rs:53:20: warning: casting `i64` to `usize` may lose the sign of the value
+crates/ui/src/changes.rs:55:24: warning: casting `usize` to `i64` may wrap around the value on targets with 64-bit wide pointers
+crates/ui/src/changes.rs:81:25: warning: called `map(<f>).unwrap_or(false)` on an `Option` value
+crates/ui/src/changes.rs:91:21: warning: called `map(<f>).unwrap_or(<a>)` on an `Option` value
+crates/ui/src/changes.rs:92:27: warning: called `map(<f>).unwrap_or(false)` on an `Option` value
+crates/ui/src/changes.rs:94:25: warning: called `map(<f>).unwrap_or(false)` on an `Option` value
+crates/ui/src/changes.rs:160:5: warning: this function has too many lines (105/100)
+crates/ui/src/changes.rs:268:5: warning: this function has too many lines (120/100)
+crates/ui/src/changes.rs:331:29: warning: called `map(<f>).unwrap_or(false)` on an `Option` value
+crates/ui/src/changes.rs:332:22: warning: called `map(<f>).unwrap_or(false)` on an `Option` value
+crates/ui/src/changes.rs:374:21: warning: consider adding a `;` to the last statement for consistent formatting: help: add a `;` here: `v.request_discard(all, w, cx);`
+crates/ui/src/changes.rs:370:31: warning: called `map(_).unwrap_or_default()` on an `Option` value
+crates/ui/src/changes.rs:405:50: warning: redundant closure: help: replace the closure with the method itself: `gh_rustop_state::gh_rustop_git::refs::Head::is_unborn`
+crates/ui/src/changes.rs:461:25: warning: consider adding a `;` to the last statement for consistent formatting: help: add a `;` here: `cx.notify();`
+crates/ui/src/changes.rs:478:40: warning: redundant closure: help: replace the closure with the method itself: `gpui_component::button::Button::tooltip`
+crates/ui/src/dialogs.rs:10:5: warning: usage of wildcard import: help: try: `gh_rustop_state::{FileSel, PublishOptions, CloneState, SwitchTarget}`
+crates/ui/src/dialogs.rs:13:5: warning: usage of wildcard import: help: try: `gpui::{Window, Context, Entity, AppContext, PlatformKeyboardLayout, VisualContext, InteractiveElement, Element, PlatformDisplay, IsEmpty, App, PlatformDispatcher, AnyElement, SharedString, IntoElement, ParentElement, Styled, div, px, hsla, MouseButton, FontWeight, StatefulInteractiveElement, Div, ClipboardItem, AssetSource, relative, PathPromptOptions}`
+crates/ui/src/dialogs.rs:126:28: warning: called `map(_).unwrap_or_default()` on an `Option` value
+crates/ui/src/dialogs.rs:202:20: warning: called `map(_).unwrap_or_default()` on an `Option` value
+crates/ui/src/dialogs.rs:210:13: warning: unused `self` argument
+crates/ui/src/dialogs.rs:237:13: warning: consider adding a `;` to the last statement for consistent formatting: help: add a `;` here: `cx.notify();`
+crates/ui/src/dialogs.rs:241:13: warning: consider adding a `;` to the last statement for consistent formatting: help: add a `;` here: `cx.notify();`
+crates/ui/src/dialogs.rs:257:34: warning: called `map(<f>).unwrap_or(false)` on an `Option` value
+crates/ui/src/dialogs.rs:305:25: warning: `format!(..)` appended to existing `String`
+crates/ui/src/dialogs.rs:314:33: warning: called `map(_).unwrap_or_default()` on an `Option` value
+crates/ui/src/dialogs.rs:335:17: warning: `format!(..)` appended to existing `String`
+crates/ui/src/dialogs.rs:342:65: warning: redundant closure: help: replace the closure with the method itself: `gh_rustop_state::gh_rustop_git::refs::Branch::upstream_short`
+crates/ui/src/dialogs.rs:351:5: warning: this function has too many lines (165/100)
+crates/ui/src/dialogs.rs:569:25: warning: consider adding a `;` to the last statement for consistent formatting: help: add a `;` here: `s.focus(window, cx);`
+crates/ui/src/dialogs.rs:576:25: warning: consider adding a `;` to the last statement for consistent formatting: help: add a `;` here: `s.focus(window, cx);`
+crates/ui/src/dialogs.rs:583:25: warning: consider adding a `;` to the last statement for consistent formatting: help: add a `;` here: `s.focus(window, cx);`
+crates/ui/src/dialogs.rs:598:21: warning: consider adding a `;` to the last statement for consistent formatting: help: add a `;` here: `s.focus(window, cx);`
+crates/ui/src/dialogs.rs:688:22: warning: unused `self` argument
+crates/ui/src/dialogs.rs:692:18: warning: unused `self` argument
+crates/ui/src/dialogs.rs:695:13: warning: consider adding a `;` to the last statement for consistent formatting: help: add a `;` here: `this.modal_confirm(window, cx);`
+crates/ui/src/dialogs.rs:743:16: warning: unused `self` argument
+crates/ui/src/dialogs.rs:747:5: warning: this function has too many lines (216/100)
+crates/ui/src/dialogs.rs:762:29: warning: consider adding a `;` to the last statement for consistent formatting: help: add a `;` here: `this.pick_folder(window, cx, "Add repository", |v, p, _, _| v.send(Action::AddLocalRepo(p)));`
+crates/ui/src/dialogs.rs:814:31: warning: called `map(<f>).unwrap_or(false)` on an `Option` value
+crates/ui/src/dialogs.rs:822:33: warning: consider adding a `;` to the last statement for consistent formatting: help: add a `;` here: `cx.notify();`
+crates/ui/src/dialogs.rs:847:33: warning: consider adding a `;` to the last statement for consistent formatting: help: add a `;` here: `cx.notify();`
+crates/ui/src/dialogs.rs:884:29: warning: consider adding a `;` to the last statement for consistent formatting: help: add a `;` here: `cx.notify();`
+crates/ui/src/dialogs.rs:929:29: warning: consider adding a `;` to the last statement for consistent formatting: help: add a `;` here: `cx.notify();`
+crates/ui/src/dialogs.rs:936:29: warning: called `map(<f>).unwrap_or(<a>)` on an `Option` value
+crates/ui/src/dialogs.rs:969:120: warning: redundant closure: help: replace the closure with the method itself: `gpui_component::button::ButtonVariants::primary`
+crates/ui/src/dialogs.rs:986:17: warning: consider adding a `;` to the last statement for consistent formatting: help: add a `;` here: `cx.notify();`
+crates/ui/src/dialogs.rs:995:25: warning: consider adding a `;` to the last statement for consistent formatting: help: add a `;` here: `cx.notify();`
+crates/ui/src/dialogs.rs:1000:29: warning: consider adding a `;` to the last statement for consistent formatting: help: add a `;` here: `cx.notify();`
+crates/ui/src/dialogs.rs:1011:25: warning: consider adding a `;` to the last statement for consistent formatting: help: add a `;` here: `cx.notify();`
+crates/ui/src/dialogs.rs:1016:29: warning: consider adding a `;` to the last statement for consistent formatting: help: add a `;` here: `cx.notify();`
+crates/ui/src/dialogs.rs:1023:21: warning: consider adding a `;` to the last statement for consistent formatting: help: add a `;` here: `cx.notify();`
+crates/ui/src/dialogs.rs:1030:25: warning: consider adding a `;` to the last statement for consistent formatting: help: add a `;` here: `cx.notify();`
+crates/ui/src/dialogs.rs:1094:28: warning: called `map(<f>).unwrap_or_else(<g>)` on an `Option` value: help: try: `self.state.repo_entry(d.repo_id).map_or_else(|| "(removed repository)".into(), |e| e.record.name.clone())`
+crates/ui/src/dialogs.rs:1242:22: warning: called `map(<f>).unwrap_or(false)` on an `Option` value
+crates/ui/src/dialogs.rs:1243:22: warning: called `map(<f>).unwrap_or(false)` on an `Option` value
+crates/ui/src/dialogs.rs:1328:27: warning: casts from `u8` to `f32` can be expressed infallibly using `From`
+crates/ui/src/dialogs.rs:1332:54: warning: called `map(<f>).unwrap_or_else(<g>)` on an `Option` value: help: try: `p.as_ref().map_or_else(|| "Cloning…".into(), |p| p.phase.clone())`
+crates/ui/src/dialogs.rs:1342:17: warning: consider adding a `;` to the last statement for consistent formatting: help: add a `;` here: `cx.notify();`
+crates/ui/src/dialogs.rs:1347:21: warning: consider adding a `;` to the last statement for consistent formatting: help: add a `;` here: `this.modal_confirm(window, cx);`
+crates/ui/src/dialogs.rs:1354:5: warning: this function has too many lines (155/100)
+crates/ui/src/dialogs.rs:1360:13: warning: consider adding a `;` to the last statement for consistent formatting: help: add a `;` here: `cx.notify();`
+crates/ui/src/dialogs.rs:1365:17: warning: consider adding a `;` to the last statement for consistent formatting: help: add a `;` here: `this.prompt_confirm(w, cx);`
+crates/ui/src/dialogs.rs:1371:17: warning: consider adding a `;` to the last statement for consistent formatting: help: add a `;` here: `cx.notify();`
+crates/ui/src/dialogs.rs:1504:21: warning: casting `u64` to `f64` may cause a loss of precision (`u64` is 64 bits wide, but `f64`'s mantissa is only 52 bits wide)
+crates/ui/src/dialogs.rs:1529:21: warning: consider adding a `;` to the last statement for consistent formatting: help: add a `;` here: `cx.notify();`
+crates/ui/src/dialogs.rs:1554:9: warning: unused `self` argument
+crates/ui/src/dialogs.rs:1569:41: warning: redundant closure: help: replace the closure with the method itself: `gpui_component::button::ButtonVariants::primary`
+crates/ui/src/dialogs.rs:1576:9: warning: unused `self` argument
+crates/ui/src/dialogs.rs:1597:62: warning: called `map(_).unwrap_or_default()` on an `Option` value
+crates/ui/src/dialogs.rs:1627:25: warning: consider adding a `;` to the last statement for consistent formatting: help: add a `;` here: `this.send(Action::SetGitIdentity { name: n, email: e, repo: false });`
+crates/ui/src/dialogs.rs:1632:29: warning: consider adding a `;` to the last statement for consistent formatting: help: add a `;` here: `this.send(Action::SetGitIdentity { name: n, email: e, repo: true });`
+crates/ui/src/dialogs.rs:1660:36: warning: called `map(<f>).unwrap_or_else(<g>)` on an `Option` value: help: try: `s.git.clone_folder.as_ref().map_or_else(|| "Default (~/Documents/GitHub)".into(), |p| p.display().to_string())`
+crates/ui/src/dialogs.rs:1672:25: warning: called `map(<f>).unwrap_or_else(<g>)` on an `Option` value: help: try: `self.state.git.path.as_ref().map_or_else(|| "not found".into(), |p| p.display().to_string())`
+crates/ui/src/dialogs.rs:1710:126: warning: redundant closure: help: replace the closure with the method itself: `gpui_component::button::ButtonVariants::primary`
+crates/ui/src/dialogs.rs:1713:29: warning: consider adding a `;` to the last statement for consistent formatting: help: add a `;` here: `this.update(|s| if editor { s.integrations.editor = Some(tid) } else { s.integrations.terminal = Some(tid) });`
+crates/ui/src/dialogs.rs:1863:13: warning: called `map(_).unwrap_or_default()` on an `Option` value
+crates/ui/src/diff.rs:11:5: warning: usage of wildcard import: help: try: `gpui::{AppContext, Window, Context, AnyElement, IntoElement, ParentElement, Styled, StatefulInteractiveElement, div, ImageFormat, Image, StyledImage, img, px, ObjectFit, InteractiveElement, PlatformKeyboardLayout, Element, PlatformDisplay, uniform_list, ListHorizontalSizingBehavior, MouseButton, App, StyledText, HighlightStyle, IsEmpty, combine_highlights, SharedString, Hsla, MouseMoveEvent, Div}`
+crates/ui/src/diff.rs:130:1: warning: it is more idiomatic to use `Option<&T>` instead of `&Option<T>`
+crates/ui/src/diff.rs:194:29: warning: called `map(<f>).unwrap_or(<a>)` on an `Option` value
+crates/ui/src/diff.rs:195:29: warning: called `map(<f>).unwrap_or(<a>)` on an `Option` value
+crates/ui/src/diff.rs:203:87: warning: casting `usize` to `f64` may cause a loss of precision (`usize` can be up to 64 bits wide depending on the target architecture, but `f64`'s mantissa is only 52 bits wide)
+crates/ui/src/diff.rs:216:21: warning: unused `self` argument
+crates/ui/src/diff.rs:303:24: warning: called `map(_).unwrap_or_default()` on an `Option` value
+crates/ui/src/diff.rs:304:24: warning: called `map(_).unwrap_or_default()` on an `Option` value
+crates/ui/src/diff.rs:304:61: warning: casting `usize` to `f64` may cause a loss of precision (`usize` can be up to 64 bits wide depending on the target architecture, but `f64`'s mantissa is only 52 bits wide)
+crates/ui/src/diff.rs:427:58: warning: redundant closure: help: replace the closure with the method itself: `std::iter::ExactSizeIterator::len`
+crates/ui/src/diff.rs:442:16: warning: unused `self` argument
+crates/ui/src/diff.rs:463:30: warning: called `map(<f>).unwrap_or(<a>)` on an `Option` value
+crates/ui/src/diff.rs:467:17: warning: called `map(<f>).unwrap_or(false)` on an `Option` value
+crates/ui/src/diff.rs:526:104: warning: called `map(_).unwrap_or_default()` on an `Option` value
+crates/ui/src/diff.rs:547:28: warning: redundant closure: help: replace the closure with the method itself: `gpui::Styled::bg`
+crates/ui/src/diff.rs:593:40: warning: redundant closure: help: replace the closure with the method itself: `gpui::Styled::bg`
+crates/ui/src/history.rs:10:5: warning: usage of wildcard import: help: try: `gh_rustop_state::CompareState`
+crates/ui/src/history.rs:12:5: warning: usage of wildcard import: help: try: `gpui::{PlatformKeyboardLayout, InteractiveElement, Element, PlatformDisplay, ScrollStrategy, Window, Context, IntoElement, ParentElement, Styled, div, AppContext, StatefulInteractiveElement, px, IsEmpty, uniform_list, MouseButton, VisualContext, AnyElement, ClickEvent, ClipboardItem, FontWeight}`
+crates/ui/src/history.rs:57:22: warning: called `map(_).unwrap_or_default()` on an `Option` value
+crates/ui/src/fuzzy.rs:29:9: warning: used `assert!` to check that a value is empty
+crates/ui/src/history.rs:82:24: warning: casting `i64` to `usize` may truncate the value on targets with 32-bit wide pointers
+crates/ui/src/history.rs:82:24: warning: casting `i64` to `usize` may lose the sign of the value
+crates/ui/src/history.rs:82:24: warning: casting `usize` to `i64` may wrap around the value on targets with 64-bit wide pointers
+crates/ui/src/history.rs:82:66: warning: casting `usize` to `i64` may wrap around the value on targets with 64-bit wide pointers
+crates/ui/src/history.rs:183:25: warning: you seem to be trying to use `match` for destructuring a single pattern. Consider using `if let`
+crates/ui/src/history.rs:210:5: warning: this function has too many lines (113/100)
+crates/ui/src/history.rs:210:48: warning: this argument is passed by value, but not consumed in the function body
+crates/ui/src/history.rs:261:58: warning: redundant closure: help: replace the closure with the method itself: `std::string::ToString::to_string`
+crates/ui/src/history.rs:285:21: warning: consider adding a `;` to the last statement for consistent formatting: help: add a `;` here: `v.open_modal(Modal::Reword { oid: g.clone() }, w, cx);`
+crates/ui/src/history.rs:317:25: warning: consider adding a `;` to the last statement for consistent formatting: help: add a `;` here: `cx.open_url(&u);`
+crates/ui/src/keymap.rs:163:9: warning: you seem to be trying to use `match` for destructuring a single pattern. Consider using `if let`
+crates/ui/src/prs.rs:7:5: warning: usage of wildcard import: help: try: `gpui::{App, Hsla, AppContext, Window, Context, IntoElement, div, ParentElement, Styled, StatefulInteractiveElement, AnyElement, IsEmpty, AssetSource, InteractiveElement, PlatformKeyboardLayout, Element, PlatformDisplay, FontWeight}`
+crates/ui/src/prs.rs:103:19: warning: unused `self` argument
+crates/ui/src/prs.rs:120:24: warning: casting `u64` to `usize` may truncate the value on targets with 32-bit wide pointers
+crates/ui/src/prs.rs:148:33: warning: called `map(<f>).unwrap_or_else(<g>)` on an `Option` value
+crates/ui/src/prs.rs:161:47: warning: casting `u64` to `usize` may truncate the value on targets with 32-bit wide pointers
+crates/ui/src/prs.rs:169:43: warning: casting `u64` to `usize` may truncate the value on targets with 32-bit wide pointers
+crates/ui/src/prs.rs:171:45: warning: casting `u64` to `usize` may truncate the value on targets with 32-bit wide pointers
+crates/ui/src/sidebar.rs:7:5: warning: usage of wildcard import: help: try: `gh_rustop_state::RepoEntry`
+crates/ui/src/sidebar.rs:9:5: warning: usage of wildcard import: help: try: `gpui::{App, IsEmpty, PlatformKeyboardLayout, AppContext, ParentElement, Window, Context, IntoElement, Styled, px, div, StatefulInteractiveElement, InteractiveElement, Element, PlatformDisplay, FontWeight, AnyElement, Hsla, SharedString, ClipboardItem}`
+crates/ui/src/sidebar.rs:88:28: warning: unused `self` argument
+crates/ui/src/sidebar.rs:146:21: warning: consider adding a `;` to the last statement for consistent formatting: help: add a `;` here: `v.send(Action::ShowInFileManager(None));`
+crates/ui/src/util.rs:5:5: warning: usage of wildcard import: help: try: `gpui::{Window, App, Hsla, hsla, PlatformDispatcher}`
+crates/ui/src/util.rs:86:14: warning: called `map(_).unwrap_or_default()` on an `Option` value
+crates/ui/src/util.rs:100:26: warning: an inclusive range would be more readable: help: use: `..=i`
+crates/ui/src/lib.rs:22:5: warning: usage of wildcard import: help: try: `gpui::{Application, AppContext, App, IsEmpty, Bounds, size, px, WindowOptions, WindowBounds, WindowDecorations}`
+crates/ui/src/lib.rs:46:1: warning: docs for function which may panic missing `# Panics` section
+warning: `gh-rustop-ui` (lib test) generated 159 warnings (120 duplicates) (run `cargo clippy --fix --lib -p gh-rustop-ui --tests -- -W clippy::pedantic` to apply 25 suggestions)
+warning: `gh-rustop-ui` (lib) generated 172 warnings (40 duplicates) (run `cargo clippy --fix --lib -p gh-rustop-ui -- -W clippy::pedantic` to apply 79 suggestions)
+    Checking gh-rustop v0.1.0 (/home/aaronmsi/Documents/GitHub/gh-rustop/crates/app)
+crates/app/src/crash.rs:24:14: warning: redundant closure: help: replace the closure with the method itself: `std::string::ToString::to_string`
+crates/app/src/crash.rs:27:20: warning: called `map(_).unwrap_or_default()` on an `Option` value
+crates/app/src/helpers.rs:19:54: warning: called `map(<f>).unwrap_or(<a>)` on an `Option` value
+crates/app/src/helpers.rs:118:24: warning: boolean to int conversion using if: help: replace with from: `i32::from(!std::fs::write(file, m).is_ok())`
+crates/app/src/helpers.rs:123:21: warning: called `map(_).unwrap_or_default()` on an `Option` value
+crates/app/src/helpers.rs:126:13: warning: boolean to int conversion using if: help: replace with from: `i32::from(!std::fs::write(file, m).is_ok())`
+crates/app/src/logging.rs:42:21: warning: called `map(<f>).unwrap_or(<a>)` on a `Result` value
+crates/app/src/helpers.rs:141:22: warning: redundant closure: help: replace the closure with the method itself: `std::string::ToString::to_string`
+crates/app/src/main.rs:96:15: warning: called `map(<f>).unwrap_or_else(<g>)` on a `Result` value: help: try: `std::env::current_exe().map_or_else(|_| "gh-rustop".into(), |p| gh_rustop_git::repo::dunce_canonicalize(&p))`
+crates/app/src/main.rs:131:9: warning: `format!(..)` appended to existing `String`
+crates/app/src/main.rs:133:13: warning: `format!(..)` appended to existing `String`
+warning: `gh-rustop` (bin "gh-rustop") generated 10 warnings (run `cargo clippy --fix --bin "gh-rustop" -p gh-rustop -- -W clippy::pedantic` to apply 8 suggestions)
+warning: `gh-rustop` (bin "gh-rustop" test) generated 11 warnings (10 duplicates) (run `cargo clippy --fix --bin "gh-rustop" -p gh-rustop --tests -- -W clippy::pedantic` to apply 1 suggestion)
+    Finished `dev` profile [unoptimized + debuginfo] target(s) in 2m 27s
+warning: the following packages contain code that will be rejected by a future version of Rust: proc-macro-error2 v2.0.1
+note: to see what the problems were, use the option `--future-incompat-report`, or run `cargo report future-incompatibilities --id 2`
+clippy exit 0

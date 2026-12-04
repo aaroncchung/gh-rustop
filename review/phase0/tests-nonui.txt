@@ -1,0 +1,203 @@
+   Compiling gh-rustop-git v0.1.0 (/home/aaronmsi/Documents/GitHub/gh-rustop/crates/git)
+   Compiling wait-timeout v0.2.1
+   Compiling gh-rustop-github v0.1.0 (/home/aaronmsi/Documents/GitHub/gh-rustop/crates/github)
+   Compiling gh-rustop-platform v0.1.0 (/home/aaronmsi/Documents/GitHub/gh-rustop/crates/platform)
+   Compiling gh-rustop-store v0.1.0 (/home/aaronmsi/Documents/GitHub/gh-rustop/crates/store)
+   Compiling rusty-fork v0.3.1
+   Compiling proptest v1.12.0
+   Compiling gh-rustop-state v0.1.0 (/home/aaronmsi/Documents/GitHub/gh-rustop/crates/state)
+   Compiling gh-rustop-bench v0.1.0 (/home/aaronmsi/Documents/GitHub/gh-rustop/crates/bench)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 7.86s
+     Running unittests src/main.rs (target/debug/build/gh-rustop-bench/c7c9b03ad17ff080/out/gh_rustop_bench-c7c9b03ad17ff080)
+
+running 2 tests
+test measure::tests::median_picks_the_middle ... ok
+test measure::tests::memory_of_this_process ... ok
+
+test result: ok. 2 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/build/gh-rustop-git/0bbc8d2b1c389226/out/gh_rustop_git-0bbc8d2b1c389226)
+
+running 32 tests
+test backup::tests::ids_have_no_colons ... ok
+test commit::tests::trailers ... ok
+test backup::tests::prunes_old_and_excess ... ok
+test conflict::tests::strips_comments ... ok
+test diff::tests::detects_binary ... ok
+test conflict::tests::markers ... ok
+test diff::tests::hunk_headers ... ok
+test diff::tests::parses_raw_and_patch ... ok
+test diff::tests::word_diff_highlights_changed_words ... ok
+test errors::tests::dubious_ownership_extracts_path ... ok
+test errors::tests::classifies_common_errors ... ok
+test errors::tests::unknown_error_falls_back_to_git_said ... ok
+test history::tests::splits_messages ... ok
+test ops::tests::branch_names ... ok
+test ops::tests::gitignore_escaping ... ok
+test ops::tests::stash_markers ... ok
+test patch::tests::no_newline_split_case ... ok
+test patch::tests::quotes_special_paths ... ok
+test progress::tests::parses_receiving ... ok
+test progress::tests::parses_remote_and_rebase ... ok
+test progress::tests::splits_on_carriage_return ... ok
+test rebase::tests::reorder_plan ... ok
+test rebase::tests::squash_plan ... ok
+test rebase::tests::todo_format ... ok
+test runner::tests::literal_prefix ... ok
+test runner::tests::parses_versions ... ok
+test repo::tests::detects_reftable ... ok
+test runner::tests::quotes_for_sh ... ok
+test status::tests::initial_and_detached ... ok
+test status::tests::parses_porcelain_v2 ... ok
+test patch::tests::forward_patch_matches_model ... ok
+test patch::tests::reverse_patch_matches_model ... ok
+
+test result: ok. 32 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
+
+     Running tests/commit.rs (target/debug/build/gh-rustop-git/8da955c2a7756877/out/commit-8da955c2a7756877)
+
+running 16 tests
+test discard_selected_lines ... ok
+test nothing_selected_is_an_error ... ok
+test failing_hook_leaves_index_unchanged ... ok
+test pending_sync_retry_rules ... ok
+test hook_that_stages_extra_files_is_synced ... ok
+test mixed_line_endings_partial ... ok
+test pathspec_characters_are_literal ... ok
+test rename_full_and_deleted_file ... ok
+test reword_message_with_hash_kept_on_commit ... ok
+test partial_commit_only_added_line_after_missing_newline ... ok
+test partial_commit_multiple_hunks ... ok
+test partial_commit_crlf_and_no_final_newline ... ok
+test staged_elsewhere_stays_staged ... ok
+test unborn_branch_first_commit_and_undo ... ok
+test untracked_file_partial_and_full ... ok
+test amend_and_undo_commit ... ok
+
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+
+     Running tests/ops.rs (target/debug/build/gh-rustop-git/73f9c9ab9c30d65a/out/ops-73f9c9ab9c30d65a)
+
+running 11 tests
+test diff_kinds ... ok
+test branch_lifecycle_and_refs ... ok
+test merge_preview_and_abort ... ok
+test squash_merge_conflict_detected ... ok
+test rebase_conflict_detected_and_aborted ... ok
+test merge_conflict_resolve_and_continue ... ok
+test stash_u_conflict_abort_restores_exactly ... ok
+test root_reword_and_backup_undo ... ok
+test reword_keeps_hash_lines_and_other_branches_stay ... ok
+test squash_and_reorder ... ok
+test history_pages_and_search ... ok
+
+test result: ok. 11 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.17s
+
+     Running unittests src/lib.rs (target/debug/build/gh-rustop-github/83728198f2060725/out/gh_rustop_github-83728198f2060725)
+
+running 4 tests
+test tests::avatar_urls ... ok
+test tests::device_poll ... ok
+test tests::parses_pr_nodes ... ok
+test tests::classifies_errors ... ok
+
+test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/build/gh-rustop-platform/b5ac6451574e7152/out/gh_rustop_platform-b5ac6451574e7152)
+
+running 16 tests
+test launch::tests::file_uris ... ok
+test ipc::tests::framing_roundtrip ... ok
+test launch::tests::path_is_one_argument ... ok
+test ipc::tests::token_permissions ... ok
+test launch::tests::splits_commands ... ok
+test scheme::tests::desktop_entry_quotes ... ok
+test redact::tests::redacts_everything ... ok
+test scheme::tests::edits_mimeapps ... ok
+test ipc::tests::single_instance_forwarding ... ok
+test url::tests::normalizes_remotes ... ok
+test url::tests::filepaths ... ok
+test url::tests::parses_real_style_links ... ok
+test url::tests::compare_urls ... ok
+test url::tests::web_urls ... ok
+test url::tests::rejects_bad_links ... ok
+test logbuf::tests::keeps_the_tail ... ok
+
+test result: ok. 16 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/lib.rs (target/debug/build/gh-rustop-state/ac4a65e66d1284d9/out/gh_rustop_state-ac4a65e66d1284d9)
+
+running 5 tests
+test github::tests::versions ... ok
+test watch::tests::filters_noise ... ok
+test links::tests::launch_parsing ... ok
+test changes::tests::selection_survives_context_change ... ok
+test templates::tests::templates_exist ... ok
+
+test result: ok. 5 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running tests/controller.rs (target/debug/build/gh-rustop-state/ff204739537aaed2/out/controller-ff204739537aaed2)
+
+running 13 tests
+test invalid_link_shows_error ... ok
+test add_and_select_repo ... ok
+test link_for_unknown_repo_opens_clone_dialog_without_cloning ... ok
+test link_selects_matching_repo ... ok
+test history_pages_and_search ... ok
+test switch_asks_when_setting_is_ask ... ok
+test rewrite_needs_clean_tree ... ok
+test discard_backs_up_files ... ok
+test partial_commit_and_undo ... ok
+test reword_and_undo ... ok
+test switch_leaving_changes_then_restore ... ok
+test merge_conflict_resolve_and_continue ... ok
+test stash_pop_conflict_abort_restores_state ... ok
+
+test result: ok. 13 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.39s
+
+     Running unittests src/lib.rs (target/debug/build/gh-rustop-store/ca71a6f0b69f119a/out/gh_rustop_store-ca71a6f0b69f119a)
+
+running 3 tests
+test settings::tests::roundtrip_and_partial_files ... ok
+test db::tests::repos_and_records ... ok
+test db::tests::migrations_are_idempotent ... ok
+
+test result: ok. 3 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+     Running unittests src/main.rs (target/debug/build/xtask/ea6974f883b5e848/out/xtask-ea6974f883b5e848)
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests gh_rustop_git
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests gh_rustop_github
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests gh_rustop_platform
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests gh_rustop_state
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+   Doc-tests gh_rustop_store
+
+running 0 tests
+
+test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
+
+test exit 0

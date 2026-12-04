@@ -1,0 +1,10 @@
+== layering: gpui in state's dependency tree?
+none (OK)
+-- git:
+none (OK)
+-- github:
+none (OK)
+-- store:
+none (OK)
+-- platform:
+none (OK)

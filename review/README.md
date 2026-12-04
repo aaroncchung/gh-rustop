@@ -7,7 +7,7 @@ Read-only bug review of the whole workspace, split into units by risk. Briefs ar
 
 | Phase | Unit | Model · effort | Status |
 |---|---|---|---|
-| 0 | Automated checks (clippy pedantic, tests, layering) | — | running |
+| 0 | Automated checks (clippy pedantic, tests, layering) | — | done · layering OK, 100/100 non-UI tests pass, ~800 style-only pedantic lints |
 | 1 · wave 1 | B Commit flow | Gemini 4 Neon · high | running |
 | 1 · wave 1 | B′ Commit flow (second opinion) | GPT-6.2 Sol · high | done · 15 findings (1 critical, 10 high) |
 | 1 · wave 1 | E1 Links, IPC, launching | Gemini 4 Neon · high | running |
