@@ -980,6 +980,60 @@ impl Engine {
         }
     }
 
+    pub fn load_git_identity(&mut self) {
+        let runner = self.runner.clone();
+        let wd = self.repo().map(|r| r.paths.workdir.clone());
+        self.spawn(
+            async move {
+                let home = std::env::temp_dir();
+                let g = |k: &'static str| {
+                    let runner = runner.clone();
+                    let home = home.clone();
+                    async move { ops::config_get(&runner, &home, Some(ops::ConfigScope::Global), k).await.ok().flatten() }
+                };
+                let mut id = GitIdentity { global_name: g("user.name").await, global_email: g("user.email").await, ..Default::default() };
+                if let Some(wd) = wd {
+                    id.repo_name = ops::config_get(&runner, &wd, Some(ops::ConfigScope::Local), "user.name").await.ok().flatten();
+                    id.repo_email = ops::config_get(&runner, &wd, Some(ops::ConfigScope::Local), "user.email").await.ok().flatten();
+                }
+                id
+            },
+            |e, id| e.state.identity = Some(id),
+        );
+    }
+
+    pub fn set_git_identity(&mut self, name: String, email: String, repo: bool) {
+        let name = name.trim().to_string();
+        let email = email.trim().to_string();
+        if name.is_empty() || email.is_empty() || name.contains('\n') || email.contains('\n') {
+            self.error_text("Couldn't save your name and email", "Both a name and an email are needed.", None);
+            return;
+        }
+        let runner = self.runner.clone();
+        let wd = if repo {
+            match self.repo() {
+                Some(r) => r.paths.workdir.clone(),
+                None => return,
+            }
+        } else {
+            std::env::temp_dir()
+        };
+        let scope = if repo { ops::ConfigScope::Local } else { ops::ConfigScope::Global };
+        self.spawn(
+            async move {
+                ops::config_set(&runner, &wd, scope, "user.name", &name).await?;
+                ops::config_set(&runner, &wd, scope, "user.email", &email).await
+            },
+            |e, r| match r {
+                Ok(()) => {
+                    e.toast("Saved your name and email");
+                    e.load_git_identity();
+                }
+                Err(err) => e.error("Couldn't save your name and email", &err),
+            },
+        );
+    }
+
     pub fn write_commit_graph(&mut self) {
         self.run_op("Writing commit-graph", Default::default(), |ctx| async move { ops::write_commit_graph(&ctx.runner, ctx.wd()).await }, |e, r| match r {
             Ok(()) => {

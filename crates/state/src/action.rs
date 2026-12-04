@@ -25,6 +25,10 @@ pub enum Action {
     SetGitPath(Option<PathBuf>),
     RecheckGit,
     CheckForUpdates,
+    OpenLogsFolder,
+    /// Reads `user.name`/`user.email` (global and, with a repo open, local).
+    LoadGitIdentity,
+    SetGitIdentity { name: String, email: String, repo: bool },
     SaveUiState { key: String, json: String },
 
     // ---------------------------------------------------------- repos

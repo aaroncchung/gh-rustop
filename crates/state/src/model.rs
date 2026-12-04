@@ -371,6 +371,15 @@ pub struct GitInfo {
     pub checked: bool,
 }
 
+/// `user.name` / `user.email` for Settings › Git (F9).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct GitIdentity {
+    pub global_name: Option<String>,
+    pub global_email: Option<String>,
+    pub repo_name: Option<String>,
+    pub repo_email: Option<String>,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub settings: Arc<Settings>,
@@ -394,6 +403,7 @@ pub struct AppState {
     pub terminals: Arc<Vec<gh_rustop_platform::launch::Tool>>,
     pub recover: Arc<Vec<gh_rustop_store::db::DiscardRecord>>,
     pub ready: bool,
+    pub identity: Option<GitIdentity>,
 }
 
 impl AppState {
@@ -419,6 +429,7 @@ impl AppState {
             terminals: Arc::new(Vec::new()),
             recover: Arc::new(Vec::new()),
             ready: false,
+            identity: None,
         }
     }
 

@@ -461,6 +461,15 @@ impl Engine {
             }
             RecheckGit => self.check_git(),
             CheckForUpdates => self.check_updates(true),
+            OpenLogsFolder => {
+                let logs = self.dirs.logs();
+                let _ = std::fs::create_dir_all(&logs);
+                if let Err(e) = gh_rustop_platform::launch::show_in_file_manager(&logs) {
+                    self.error_text("Couldn't open the logs folder", &e.to_string(), None);
+                }
+            }
+            LoadGitIdentity => self.load_git_identity(),
+            SetGitIdentity { name, email, repo } => self.set_git_identity(name, email, repo),
             SaveUiState { key, json } => {
                 let store = self.store.clone();
                 tokio::task::spawn_blocking(move || {

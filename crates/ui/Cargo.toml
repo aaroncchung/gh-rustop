@@ -5,3 +5,15 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+gh-rustop-state.workspace = true
+gpui.workspace = true
+gpui-component.workspace = true
+gpui-component-assets.workspace = true
+anyhow.workspace = true
+futures.workspace = true
+tracing.workspace = true
+serde.workspace = true
+toml.workspace = true
+chrono.workspace = true
+nucleo-matcher.workspace = true
+imagesize.workspace = true
