@@ -916,21 +916,15 @@ impl Render for AppView {
             // `TitleBar` don't call `window.prevent_default()` and block Windows
             // non-client hit testing (minimize, maximize, close, caption drag).
             .child(
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .track_focus(&self.focus)
-                    .when(self.sidebar_open, |el| el.child(self.render_sidebar(window, cx)))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .child(self.render_banners(cx))
-                            .when(has_repo, |el| el.child(self.render_tabs(cx)))
-                            .child(div().flex_1().min_h_0().child(main)),
-                    ),
+                h_flex().flex_1().min_h_0().w_full().track_focus(&self.focus).when(self.sidebar_open, |el| el.child(self.render_sidebar(window, cx))).child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .child(self.render_banners(cx))
+                        .when(has_repo, |el| el.child(self.render_tabs(cx)))
+                        .child(div().flex_1().min_h_0().child(main)),
+                ),
             )
             .child(self.render_toasts(cx))
             .children(modal)

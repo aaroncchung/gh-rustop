@@ -131,11 +131,7 @@ impl Engine {
                         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
                         cmd.creation_flags(CREATE_NO_WINDOW);
                     }
-                    let cfg = cmd
-                        .output()
-                        .ok()
-                        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-                        .filter(|s| !s.is_empty());
+                    let cfg = cmd.output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).filter(|s| !s.is_empty());
                     let remembered = self.store.answer(id, "pull").ok().flatten();
                     match (cfg.as_deref(), remembered.as_deref(), self.state.settings.behaviour.pull_strategy) {
                         (Some("false"), _, _) => PullMode::Merge,

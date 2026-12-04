@@ -377,11 +377,7 @@ fn shell_open_url(url: &str) -> Result<(), LaunchError> {
             if should_uninit {
                 unsafe { CoUninitialize() };
             }
-            if ret <= 32 {
-                Err(LaunchError::Spawn(url_owned, std::io::Error::other(format!("ShellExecuteW returned {ret} ({last_err})"))))
-            } else {
-                Ok(())
-            }
+            if ret <= 32 { Err(LaunchError::Spawn(url_owned, std::io::Error::other(format!("ShellExecuteW returned {ret} ({last_err})")))) } else { Ok(()) }
         })
         .map_err(|e| LaunchError::Spawn(url.into(), e))?
         .join()

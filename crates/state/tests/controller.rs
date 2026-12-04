@@ -394,6 +394,7 @@ impl Env {
         git(&self.env, &other, &["commit", "-q", "--allow-empty", "-m", "other first"]);
         std::fs::canonicalize(&other).unwrap()
     }
+    #[cfg(unix)]
     fn select_path(&self, p: &Path) {
         let s = self.ctrl.snapshot();
         let id = s.repos.iter().find(|r| std::fs::canonicalize(&r.record.path).ok().as_deref() == Some(p)).expect("repo listed").record.id;
@@ -406,6 +407,7 @@ impl Env {
         let p2 = p.to_path_buf();
         self.wait("repo added and selected", move |s| s.repo.as_ref().map(|r| r.paths.workdir == p2 && r.status_loaded).unwrap_or(false));
     }
+    #[cfg(unix)]
     fn slow_pre_commit_hook(&self, secs: u32) {
         let hook = self.repo.join(".git/hooks/pre-commit");
         std::fs::write(&hook, format!("#!/bin/sh\nsleep {secs}\n")).unwrap();
@@ -415,6 +417,7 @@ impl Env {
             std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
         }
     }
+    #[cfg(unix)]
     fn wait_for_commit(&self, summary: &str) {
         let start = std::time::Instant::now();
         while start.elapsed() < T {
@@ -427,6 +430,7 @@ impl Env {
     }
 }
 
+#[cfg(unix)]
 fn files_containing(dir: &Path, needle: &str) -> bool {
     let Ok(rd) = std::fs::read_dir(dir) else { return false };
     rd.flatten().any(|e| {
