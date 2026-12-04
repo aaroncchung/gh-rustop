@@ -242,10 +242,7 @@ mod tests {
     fn dubious_ownership_ignores_remote_lines() {
         let s = "remote: fatal: detected dubious ownership in repository at '*'\nfatal: Could not read from remote repository.";
         let (k, p) = classify(s, "");
-        assert!(
-            k != GitErrorKind::DubiousOwnership && p.as_deref() != Some("*"),
-            "server-sent text classified as local dubious ownership: {k:?} {p:?}"
-        );
+        assert!(k != GitErrorKind::DubiousOwnership && p.as_deref() != Some("*"), "server-sent text classified as local dubious ownership: {k:?} {p:?}");
     }
 
     #[test]
