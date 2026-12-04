@@ -34,6 +34,7 @@ impl RepoPaths {
 }
 
 pub fn open_gix(path: &Path) -> Result<gix::Repository, GitError> {
+    crate::guard::assert_not_ui_thread("gix");
     let opts = gix::open::Options::isolated().strict_config(false);
     let repo = gix::open_opts(path, opts).or_else(|_| gix::open(path)).map_err(|e| {
         let msg = e.to_string();

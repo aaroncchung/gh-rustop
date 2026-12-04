@@ -39,7 +39,7 @@ imara-diff = "0.2"
 notify = "9"
 reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "http2", "charset"] }
 keyring = "4"
-interprocess = { version = "2", features = ["tokio"] }
+interprocess = "2"
 parking_lot = "0.12"
 smallvec = "1"
 imagesize = "0.15"
