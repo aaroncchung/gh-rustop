@@ -224,7 +224,8 @@ impl Engine {
     pub fn refresh_unpushed(&mut self) {
         let Some(r) = self.repo() else { return };
         let Some(head) = r.head.as_ref().and_then(|h| h.oid()).and_then(oid) else { return };
-        let upstream = r.current_branch_info().and_then(|b| b.upstream.as_ref()).and_then(|u| r.branches.iter().find(|x| &x.full_name == u)).and_then(|b| oid(&b.oid));
+        let upstream =
+            r.current_branch_info().and_then(|b| b.upstream.as_ref()).and_then(|u| r.branches.iter().find(|x| &x.full_name == u)).and_then(|b| oid(&b.oid));
         let Some((id, generation, _)) = self.history_gen() else { return };
         let paths = r.paths.clone();
         self.spawn_blocking(

@@ -215,11 +215,7 @@ impl GitHub {
 
     fn req(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
         let url = if path.starts_with("https://") { path.to_string() } else { format!("{}{}", self.api, path) };
-        let mut r = self
-            .http
-            .request(method, url)
-            .header(header::ACCEPT, "application/vnd.github+json")
-            .header("X-GitHub-Api-Version", "2022-11-28");
+        let mut r = self.http.request(method, url).header(header::ACCEPT, "application/vnd.github+json").header("X-GitHub-Api-Version", "2022-11-28");
         if let Some(t) = &self.token {
             r = r.bearer_auth(t);
         }
@@ -283,9 +279,8 @@ impl GitHub {
     pub async fn repositories(&self) -> Result<Vec<Repository>> {
         let mut out = Vec::new();
         for page in 1..=30 {
-            let v: Vec<Repository> = self
-                .get_json(&format!("/user/repos?per_page=100&page={page}&sort=pushed&affiliation=owner,collaborator,organization_member"))
-                .await?;
+            let v: Vec<Repository> =
+                self.get_json(&format!("/user/repos?per_page=100&page={page}&sort=pushed&affiliation=owner,collaborator,organization_member")).await?;
             let n = v.len();
             out.extend(v);
             if n < 100 {
@@ -304,12 +299,8 @@ impl GitHub {
             Some(o) => format!("/orgs/{o}/repos"),
             None => "/user/repos".into(),
         };
-        let resp = self
-            .req(reqwest::Method::POST, &path)
-            .json(&json!({ "name": name, "private": private, "description": description }))
-            .send()
-            .await
-            .map_err(net)?;
+        let resp =
+            self.req(reqwest::Method::POST, &path).json(&json!({ "name": name, "private": private, "description": description })).send().await.map_err(net)?;
         Self::check(resp).await?.json().await.map_err(net)
     }
 
@@ -330,9 +321,9 @@ impl GitHub {
             return Ok(true);
         }
         match self.get_json::<Vec<Value>>(&format!("/repos/{owner}/{repo}/rules/branches/{b}")).await {
-            Ok(rules) => Ok(rules.iter().any(|r| {
-                matches!(r["type"].as_str(), Some("pull_request" | "non_fast_forward" | "update" | "required_status_checks"))
-            })),
+            Ok(rules) => {
+                Ok(rules.iter().any(|r| matches!(r["type"].as_str(), Some("pull_request" | "non_fast_forward" | "update" | "required_status_checks"))))
+            }
             Err(ApiError::NotFound) => Ok(false),
             Err(e) => Err(e),
         }
@@ -351,7 +342,11 @@ impl GitHub {
             if let Some(errs) = v["errors"].as_array() {
                 if !errs.is_empty() && v["data"]["repository"].is_null() {
                     let msg = errs[0]["message"].as_str().unwrap_or("GraphQL error").to_string();
-                    return Err(if errs[0]["type"] == "RATE_LIMITED" { ApiError::RateLimited { reset_at: 0 } } else { ApiError::Other { status: 200, message: msg } });
+                    return Err(if errs[0]["type"] == "RATE_LIMITED" {
+                        ApiError::RateLimited { reset_at: 0 }
+                    } else {
+                        ApiError::Other { status: 200, message: msg }
+                    });
                 }
             }
             let prs = &v["data"]["repository"]["pullRequests"];
@@ -369,21 +364,13 @@ impl GitHub {
 
     /// `POST /repos/{o}/{r}/actions/runs/{id}/rerun-failed-jobs`.
     pub async fn rerun_failed_jobs(&self, owner: &str, repo: &str, run_id: u64) -> Result<()> {
-        let resp = self
-            .req(reqwest::Method::POST, &format!("/repos/{owner}/{repo}/actions/runs/{run_id}/rerun-failed-jobs"))
-            .send()
-            .await
-            .map_err(net)?;
+        let resp = self.req(reqwest::Method::POST, &format!("/repos/{owner}/{repo}/actions/runs/{run_id}/rerun-failed-jobs")).send().await.map_err(net)?;
         Self::check(resp).await.map(|_| ())
     }
 
     /// Other check suites; `403`/`404` means the provider doesn't allow it.
     pub async fn rerequest_check_suite(&self, owner: &str, repo: &str, suite_id: u64) -> Result<()> {
-        let resp = self
-            .req(reqwest::Method::POST, &format!("/repos/{owner}/{repo}/check-suites/{suite_id}/rerequest"))
-            .send()
-            .await
-            .map_err(net)?;
+        let resp = self.req(reqwest::Method::POST, &format!("/repos/{owner}/{repo}/check-suites/{suite_id}/rerequest")).send().await.map_err(net)?;
         Self::check(resp).await.map(|_| ())
     }
 
@@ -441,10 +428,8 @@ pub fn urlencode_path(s: &str) -> String {
 
 pub fn classify(status: StatusCode, headers: &header::HeaderMap, body: &str) -> ApiError {
     let h = |k: &str| headers.get(k).and_then(|v| v.to_str().ok()).map(str::to_string);
-    let message = serde_json::from_str::<Value>(body)
-        .ok()
-        .and_then(|v| v["message"].as_str().map(str::to_string))
-        .unwrap_or_else(|| body.chars().take(200).collect());
+    let message =
+        serde_json::from_str::<Value>(body).ok().and_then(|v| v["message"].as_str().map(str::to_string)).unwrap_or_else(|| body.chars().take(200).collect());
     if let Some(sso) = h("x-github-sso") {
         if let Some(url) = sso.split("url=").nth(1) {
             return ApiError::SsoRequired { url: url.trim().to_string() };

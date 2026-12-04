@@ -2377,7 +2377,6 @@ version = "0.1.0"
 name = "gh-rustop-git"
 version = "0.1.0"
 dependencies = [
- "anyhow",
  "chrono",
  "gix",
  "imara-diff",

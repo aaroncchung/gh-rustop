@@ -109,7 +109,13 @@ impl AppView {
                 self.gitignore_ix = None;
                 self.license_ix = None;
                 self.publish_private = true;
-                let base = self.state.settings.git.clone_folder.clone().or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Documents").join("GitHub")));
+                let base = self
+                    .state
+                    .settings
+                    .git
+                    .clone_folder
+                    .clone()
+                    .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join("Documents").join("GitHub")));
                 if let Some(b) = base {
                     clear(&self.field_b.clone(), &b.to_string_lossy(), window, cx);
                 }
@@ -216,8 +222,10 @@ impl AppView {
             };
         }
         let sc = keymap::shortcut_for;
-        cmd!("Add local repository…", sc("AddLocalRepository"), |v: &mut AppView, w, cx| v.pick_folder(w, cx, "Add repository", |v, p, _, _| v.send(Action::AddLocalRepo(p))));
-        cmd!("Add all repositories in a folder…", None, |v: &mut AppView, w, cx| v.pick_folder(w, cx, "Scan folder", |v, p, _, _| v.send(Action::AddReposInFolder(p))));
+        cmd!("Add local repository…", sc("AddLocalRepository"), |v: &mut AppView, w, cx| v
+            .pick_folder(w, cx, "Add repository", |v, p, _, _| v.send(Action::AddLocalRepo(p))));
+        cmd!("Add all repositories in a folder…", None, |v: &mut AppView, w, cx| v
+            .pick_folder(w, cx, "Scan folder", |v, p, _, _| v.send(Action::AddReposInFolder(p))));
         cmd!("Clone repository…", sc("CloneRepository"), |v: &mut AppView, w, cx| v.open_modal(Modal::Clone, w, cx));
         cmd!("New repository…", sc("NewRepository"), |v: &mut AppView, w, cx| v.open_modal(Modal::CreateRepo, w, cx));
         cmd!("Open from URL…", sc("OpenFromUrl"), |v: &mut AppView, w, cx| v.open_modal(Modal::OpenUrl, w, cx));
@@ -474,7 +482,12 @@ impl AppView {
                 if a.is_empty() {
                     close = false;
                 } else {
-                    self.send(Action::PublishRepo(PublishOptions { name: a, description: self.text(&self.field_c, cx), private: self.publish_private, org: None }));
+                    self.send(Action::PublishRepo(PublishOptions {
+                        name: a,
+                        description: self.text(&self.field_c, cx),
+                        private: self.publish_private,
+                        org: None,
+                    }));
                 }
             }
             Modal::SignIn => {
@@ -738,18 +751,23 @@ impl AppView {
         Some(match modal {
             Modal::None | Modal::Clone => return None,
             Modal::Palette => ("Command palette".into(), self.render_list(cx), self.footer(None, cx), false),
-            Modal::RepoSwitcher => ("Switch repository".into(), self.render_list(cx), {
-                h_flex()
-                    .gap_2()
-                    .child(Button::new("rs-add").label("Add…").on_click(cx.listener(|this, _, window, cx| {
-                        this.close_modal(window, cx);
-                        this.pick_folder(window, cx, "Add repository", |v, p, _, _| v.send(Action::AddLocalRepo(p)))
-                    })))
-                    .child(Button::new("rs-clone").label("Clone…").on_click(cx.listener(|this, _, window, cx| this.open_modal(Modal::Clone, window, cx))))
-                    .child(Button::new("rs-new").label("New…").on_click(cx.listener(|this, _, window, cx| this.open_modal(Modal::CreateRepo, window, cx))))
-                    .child(self.cancel_button(cx))
-                    .into_any_element()
-            }, false),
+            Modal::RepoSwitcher => (
+                "Switch repository".into(),
+                self.render_list(cx),
+                {
+                    h_flex()
+                        .gap_2()
+                        .child(Button::new("rs-add").label("Add…").on_click(cx.listener(|this, _, window, cx| {
+                            this.close_modal(window, cx);
+                            this.pick_folder(window, cx, "Add repository", |v, p, _, _| v.send(Action::AddLocalRepo(p)))
+                        })))
+                        .child(Button::new("rs-clone").label("Clone…").on_click(cx.listener(|this, _, window, cx| this.open_modal(Modal::Clone, window, cx))))
+                        .child(Button::new("rs-new").label("New…").on_click(cx.listener(|this, _, window, cx| this.open_modal(Modal::CreateRepo, window, cx))))
+                        .child(self.cancel_button(cx))
+                        .into_any_element()
+                },
+                false,
+            ),
             Modal::Branches(mode) => {
                 let title = match mode {
                     BranchMode::Switch => "Switch branch",
@@ -758,23 +776,39 @@ impl AppView {
                     BranchMode::Rebase => "Rebase current branch onto…",
                     BranchMode::Compare => "Compare with branch",
                 };
-                let footer = if mode == BranchMode::Switch {
-                    h_flex()
-                        .gap_2()
-                        .child(Button::new("br-new").label("New branch…").on_click(cx.listener(|this, _, window, cx| {
-                            this.open_modal(Modal::CreateBranch { from_current: true, start: None }, window, cx)
-                        })))
-                        .child(Button::new("br-merge").label("Merge…").on_click(cx.listener(|this, _, window, cx| this.open_modal(Modal::Branches(BranchMode::Merge), window, cx))))
-                        .child(Button::new("br-rebase").label("Rebase…").on_click(cx.listener(|this, _, window, cx| this.open_modal(Modal::Branches(BranchMode::Rebase), window, cx))))
-                        .child(self.cancel_button(cx))
-                        .into_any_element()
-                } else {
-                    self.footer(None, cx)
-                };
+                let footer =
+                    if mode == BranchMode::Switch {
+                        h_flex()
+                            .gap_2()
+                            .child(Button::new("br-new").label("New branch…").on_click(
+                                cx.listener(|this, _, window, cx| this.open_modal(Modal::CreateBranch { from_current: true, start: None }, window, cx)),
+                            ))
+                            .child(
+                                Button::new("br-merge")
+                                    .label("Merge…")
+                                    .on_click(cx.listener(|this, _, window, cx| this.open_modal(Modal::Branches(BranchMode::Merge), window, cx))),
+                            )
+                            .child(
+                                Button::new("br-rebase")
+                                    .label("Rebase…")
+                                    .on_click(cx.listener(|this, _, window, cx| this.open_modal(Modal::Branches(BranchMode::Rebase), window, cx))),
+                            )
+                            .child(self.cancel_button(cx))
+                            .into_any_element()
+                    } else {
+                        self.footer(None, cx)
+                    };
                 (title.into(), self.render_list(cx), footer, false)
             }
             Modal::CherryPickTo { oids } => (format!("Cherry-pick {} commit(s) onto…", oids.len()).into(), self.render_list(cx), self.footer(None, cx), false),
-            Modal::CoAuthors => ("Co-authors".into(), self.render_list(cx), h_flex().child(Button::new("co-done").primary().label("Done").on_click(cx.listener(|this, _, w, cx| this.close_modal(w, cx)))).into_any_element(), false),
+            Modal::CoAuthors => (
+                "Co-authors".into(),
+                self.render_list(cx),
+                h_flex()
+                    .child(Button::new("co-done").primary().label("Done").on_click(cx.listener(|this, _, w, cx| this.close_modal(w, cx))))
+                    .into_any_element(),
+                false,
+            ),
             Modal::CreateBranch { start, .. } => {
                 let cur = self.repo().and_then(|r| r.current_branch()).unwrap_or("HEAD").to_string();
                 let default = self.repo().map(|r| r.branches.iter().any(|b| !b.is_remote && (b.name == "main" || b.name == "master"))).unwrap_or(false);
@@ -782,10 +816,12 @@ impl AppView {
                     .gap_3()
                     .child(self.labeled("Name", &self.field_a))
                     .when(start.is_none() && default && cur != "main" && cur != "master", |el| {
-                        el.child(Checkbox::new("from-default").label("Start from the default branch instead of the current one").checked(self.flag).on_click(cx.listener(|this, c: &bool, _, cx| {
-                            this.flag = *c;
-                            cx.notify()
-                        })))
+                        el.child(Checkbox::new("from-default").label("Start from the default branch instead of the current one").checked(self.flag).on_click(
+                            cx.listener(|this, c: &bool, _, cx| {
+                                this.flag = *c;
+                                cx.notify()
+                            }),
+                        ))
                     })
                     .child(note(match &start {
                         Some(o) => format!("Starts at commit {}.", util::short(o)),
@@ -794,16 +830,23 @@ impl AppView {
                     .into_any_element();
                 ("New branch".into(), body, self.footer(Some(self.ok_button("ok", "Create branch", cx)), cx), false)
             }
-            Modal::RenameBranch { old } => (format!("Rename \"{old}\"").into(), self.labeled("New name", &self.field_a).into_any_element(), self.footer(Some(self.ok_button("ok", "Rename", cx)), cx), false),
+            Modal::RenameBranch { old } => (
+                format!("Rename \"{old}\"").into(),
+                self.labeled("New name", &self.field_a).into_any_element(),
+                self.footer(Some(self.ok_button("ok", "Rename", cx)), cx),
+                false,
+            ),
             Modal::DeleteBranch { name, has_remote } => {
                 let body = v_flex()
                     .gap_3()
                     .child(format!("Delete the branch \"{name}\"? A backup is kept so it can be restored from Backups."))
                     .when(has_remote, |el| {
-                        el.child(Checkbox::new("del-remote").label("Also delete it on the remote").checked(self.flag).on_click(cx.listener(|this, c: &bool, _, cx| {
-                            this.flag = *c;
-                            cx.notify()
-                        })))
+                        el.child(Checkbox::new("del-remote").label("Also delete it on the remote").checked(self.flag).on_click(cx.listener(
+                            |this, c: &bool, _, cx| {
+                                this.flag = *c;
+                                cx.notify()
+                            },
+                        )))
                     })
                     .into_any_element();
                 ("Delete branch".into(), body, self.footer(Some(self.ok_button("ok", "Delete", cx).danger()), cx), false)
@@ -826,22 +869,28 @@ impl AppView {
                 self.footer(Some(self.ok_button("ok", "Squash", cx)), cx),
                 true,
             ),
-            Modal::CreateRepo => ("New repository".into(), self.render_create_repo(cx), self.footer(Some(self.ok_button("ok", "Create repository", cx)), cx), true),
+            Modal::CreateRepo => {
+                ("New repository".into(), self.render_create_repo(cx), self.footer(Some(self.ok_button("ok", "Create repository", cx)), cx), true)
+            }
             Modal::Publish => {
                 let body = v_flex()
                     .gap_3()
                     .when(self.state.account.user.is_none(), |el| el.child(note("Sign in to GitHub first.".into())))
                     .child(self.labeled("Name", &self.field_a))
                     .child(self.labeled("Description", &self.field_c))
-                    .child(Checkbox::new("pub-private").label("Keep this code private").checked(self.publish_private).on_click(cx.listener(|this, c: &bool, _, cx| {
-                        this.publish_private = *c;
-                        cx.notify()
-                    })))
+                    .child(Checkbox::new("pub-private").label("Keep this code private").checked(self.publish_private).on_click(cx.listener(
+                        |this, c: &bool, _, cx| {
+                            this.publish_private = *c;
+                            cx.notify()
+                        },
+                    )))
                     .into_any_element();
                 let ok = self.ok_button("ok", "Publish", cx).disabled(self.state.account.user.is_none());
                 ("Publish repository".into(), body, self.footer(Some(ok), cx), false)
             }
-            Modal::SignIn => ("Sign in to GitHub".into(), self.render_sign_in(cx), self.footer(Some(self.ok_button("ok", "Sign in with token", cx)), cx), false),
+            Modal::SignIn => {
+                ("Sign in to GitHub".into(), self.render_sign_in(cx), self.footer(Some(self.ok_button("ok", "Sign in with token", cx)), cx), false)
+            }
             Modal::OpenUrl => (
                 "Open from URL".into(),
                 v_flex()
@@ -862,7 +911,11 @@ impl AppView {
             }
             Modal::ConfirmDiscardLines { path, lines } => (
                 "Discard lines".into(),
-                v_flex().gap_2().child(format!("Discard {} selected line(s) in {path}?", lines.len())).child(note("This can't be undone from gh-rustop.".into())).into_any_element(),
+                v_flex()
+                    .gap_2()
+                    .child(format!("Discard {} selected line(s) in {path}?", lines.len()))
+                    .child(note("This can't be undone from gh-rustop.".into()))
+                    .into_any_element(),
                 self.footer(Some(self.ok_button("ok", "Discard", cx).danger()), cx),
                 false,
             ),
@@ -870,10 +923,12 @@ impl AppView {
                 let body = v_flex()
                     .gap_3()
                     .child(format!("Remove \"{name}\" from the list? The folder stays on disk."))
-                    .child(Checkbox::new("rm-trash").label("Also move the folder to the trash").checked(self.flag).on_click(cx.listener(|this, c: &bool, _, cx| {
-                        this.flag = *c;
-                        cx.notify()
-                    })))
+                    .child(Checkbox::new("rm-trash").label("Also move the folder to the trash").checked(self.flag).on_click(cx.listener(
+                        |this, c: &bool, _, cx| {
+                            this.flag = *c;
+                            cx.notify()
+                        },
+                    )))
                     .into_any_element();
                 ("Remove repository".into(), body, self.footer(Some(self.ok_button("ok", "Remove", cx).danger()), cx), false)
             }
@@ -888,7 +943,8 @@ impl AppView {
             }
             Modal::ConfirmReset { oid } => (
                 "Reset to this commit?".into(),
-                note(format!("The branch moves back to {}. Later commits' changes stay in your working tree, and a backup is kept.", util::short(&oid))).into_any_element(),
+                note(format!("The branch moves back to {}. Later commits' changes stay in your working tree, and a backup is kept.", util::short(&oid)))
+                    .into_any_element(),
                 self.footer(Some(self.ok_button("ok", "Reset", cx).danger()), cx),
                 false,
             ),
@@ -896,7 +952,14 @@ impl AppView {
             Modal::Backups => ("Backups".into(), self.render_backups(cx), self.footer(None, cx), true),
             Modal::Stashes => ("Stashes".into(), self.render_stashes(cx), self.footer(None, cx), true),
             Modal::Checks { number } => (format!("Checks for #{number}").into(), self.render_checks(number, cx), self.render_checks_footer(number, cx), true),
-            Modal::Settings => ("Settings".into(), self.render_settings(window, cx), h_flex().child(Button::new("settings-done").primary().label("Done").on_click(cx.listener(|this, _, w, cx| this.close_modal(w, cx)))).into_any_element(), true),
+            Modal::Settings => (
+                "Settings".into(),
+                self.render_settings(window, cx),
+                h_flex()
+                    .child(Button::new("settings-done").primary().label("Done").on_click(cx.listener(|this, _, w, cx| this.close_modal(w, cx))))
+                    .into_any_element(),
+                true,
+            ),
         })
     }
 
@@ -907,16 +970,16 @@ impl AppView {
         v_flex()
             .gap_3()
             .child(self.labeled("Name", &self.field_a))
-            .child(
-                v_flex().gap_1().child(div().text_sm().child("Folder")).child(
-                    h_flex().gap_2().child(div().flex_1().child(Input::new(&self.field_b))).child(Button::new("cr-browse").label("Choose…").on_click(cx.listener(|this, _, window, cx| {
+            .child(v_flex().gap_1().child(div().text_sm().child("Folder")).child(
+                h_flex().gap_2().child(div().flex_1().child(Input::new(&self.field_b))).child(Button::new("cr-browse").label("Choose…").on_click(cx.listener(
+                    |this, _, window, cx| {
                         this.pick_folder(window, cx, "Parent folder", |v, p, window, cx| {
                             let p = p.to_string_lossy().to_string();
                             v.field_b.update(cx, |s, cx| s.set_value(p, window, cx));
                         });
-                    }))),
-                ),
-            )
+                    },
+                ))),
+            ))
             .child(self.labeled("Description", &self.field_c))
             .child(Checkbox::new("cr-readme").label("Add a README").checked(self.create_readme).on_click(cx.listener(|this, c: &bool, _, cx| {
                 this.create_readme = *c;
@@ -954,21 +1017,19 @@ impl AppView {
                         }))
                     })),
             )
-            .child(
-                Checkbox::new("cr-publish")
-                    .label("Publish to GitHub")
-                    .disabled(self.state.account.user.is_none())
-                    .checked(self.flag)
-                    .on_click(cx.listener(|this, c: &bool, _, cx| {
-                        this.flag = *c;
-                        cx.notify()
-                    })),
-            )
-            .when(self.flag, |el| {
-                el.child(Checkbox::new("cr-private").label("Keep this code private").checked(self.publish_private).on_click(cx.listener(|this, c: &bool, _, cx| {
-                    this.publish_private = *c;
+            .child(Checkbox::new("cr-publish").label("Publish to GitHub").disabled(self.state.account.user.is_none()).checked(self.flag).on_click(cx.listener(
+                |this, c: &bool, _, cx| {
+                    this.flag = *c;
                     cx.notify()
-                })))
+                },
+            )))
+            .when(self.flag, |el| {
+                el.child(Checkbox::new("cr-private").label("Keep this code private").checked(self.publish_private).on_click(cx.listener(
+                    |this, c: &bool, _, cx| {
+                        this.publish_private = *c;
+                        cx.notify()
+                    },
+                )))
             })
             .into_any_element()
     }
@@ -987,7 +1048,12 @@ impl AppView {
                     .child(
                         h_flex()
                             .gap_2()
-                            .child(Button::new("dc-copy").small().label("Copy code").on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(dc.user_code.clone()))))
+                            .child(
+                                Button::new("dc-copy")
+                                    .small()
+                                    .label("Copy code")
+                                    .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(dc.user_code.clone()))),
+                            )
                             .child(Button::new("dc-open").small().label("Open page again").on_click({
                                 let u = dc.verification_uri.clone();
                                 move |_, _, cx| cx.open_url(&u)
@@ -1029,8 +1095,19 @@ impl AppView {
                             .child(div().text_sm().truncate().child(format!("{repo}: {}", d.files.join(", "))))
                             .child(div().text_xs().text_color(t.muted_foreground).child(util::relative_time(d.created_at))),
                     )
-                    .child(Button::new(("rec-show", i)).xsmall().label("Show files").on_click(cx.listener(move |this, _, _, _| this.send(Action::ShowInFileManager(Some(folder.clone()))))))
-                    .child(Button::new(("rec-restore", i)).xsmall().primary().label("Restore").on_click(cx.listener(move |this, _, _, _| this.send(Action::RestoreDiscard(id.clone())))))
+                    .child(
+                        Button::new(("rec-show", i))
+                            .xsmall()
+                            .label("Show files")
+                            .on_click(cx.listener(move |this, _, _, _| this.send(Action::ShowInFileManager(Some(folder.clone()))))),
+                    )
+                    .child(
+                        Button::new(("rec-restore", i))
+                            .xsmall()
+                            .primary()
+                            .label("Restore")
+                            .on_click(cx.listener(move |this, _, _, _| this.send(Action::RestoreDiscard(id.clone())))),
+                    )
             }))
             .into_any_element()
     }
@@ -1041,7 +1118,12 @@ impl AppView {
         let t = cx.theme().clone();
         v_flex()
             .gap_1()
-            .child(div().text_sm().text_color(t.muted_foreground).child("Branches and stashes are backed up before history rewrites, deletes and force pushes. Backups are kept for 30 days."))
+            .child(
+                div()
+                    .text_sm()
+                    .text_color(t.muted_foreground)
+                    .child("Branches and stashes are backed up before history rewrites, deletes and force pushes. Backups are kept for 30 days."),
+            )
             .when(list.is_empty(), |el| el.child(div().py_2().text_sm().child("No backups yet.")))
             .children(list.iter().rev().enumerate().map(|(i, b)| {
                 let id = b.id.clone();
@@ -1058,9 +1140,13 @@ impl AppView {
                             .child(div().text_sm().child(format!("{} · {}", b.action, refs.join(", "))))
                             .child(div().text_xs().text_color(t.muted_foreground).child(util::relative_time(b.created_at))),
                     )
-                    .child(Button::new(("bk-restore", i)).xsmall().label("Restore").tooltip("Put the refs back where they were before").on_click(cx.listener(move |this, _, _, _| {
-                        this.send(Action::RestoreBackup(id.clone()))
-                    })))
+                    .child(
+                        Button::new(("bk-restore", i))
+                            .xsmall()
+                            .label("Restore")
+                            .tooltip("Put the refs back where they were before")
+                            .on_click(cx.listener(move |this, _, _, _| this.send(Action::RestoreBackup(id.clone())))),
+                    )
             }))
             .into_any_element()
     }
@@ -1090,11 +1176,28 @@ impl AppView {
                             .child(div().text_sm().truncate().child(label))
                             .child(div().text_xs().text_color(t.muted_foreground).child(format!("{} · {}", s.name, util::relative_time(s.time)))),
                     )
-                    .child(Button::new(("st-apply", i)).xsmall().label("Apply").on_click(cx.listener(move |this, _, _, _| this.send(Action::StashApply { oid: o1.clone(), pop: false }))))
-                    .child(Button::new(("st-pop", i)).xsmall().primary().label("Restore").tooltip("Apply and remove the stash").on_click(cx.listener(move |this, _, _, _| {
-                        this.send(Action::StashApply { oid: o2.clone(), pop: true })
-                    })))
-                    .child(Button::new(("st-drop", i)).xsmall().danger().label("Drop").tooltip("A backup is kept").on_click(cx.listener(move |this, _, _, _| this.send(Action::StashDrop(o3.clone())))))
+                    .child(
+                        Button::new(("st-apply", i))
+                            .xsmall()
+                            .label("Apply")
+                            .on_click(cx.listener(move |this, _, _, _| this.send(Action::StashApply { oid: o1.clone(), pop: false }))),
+                    )
+                    .child(
+                        Button::new(("st-pop", i))
+                            .xsmall()
+                            .primary()
+                            .label("Restore")
+                            .tooltip("Apply and remove the stash")
+                            .on_click(cx.listener(move |this, _, _, _| this.send(Action::StashApply { oid: o2.clone(), pop: true }))),
+                    )
+                    .child(
+                        Button::new(("st-drop", i))
+                            .xsmall()
+                            .danger()
+                            .label("Drop")
+                            .tooltip("A backup is kept")
+                            .on_click(cx.listener(move |this, _, _, _| this.send(Action::StashDrop(o3.clone())))),
+                    )
             }))
             .into_any_element()
     }
@@ -1117,7 +1220,9 @@ impl AppView {
                     .child(div().text_color(color).child(glyph))
                     .child(div().flex_1().text_sm().child(c.name.clone()))
                     .when_some(c.app.clone(), |el, a| el.child(div().text_xs().text_color(t.muted_foreground).child(a)))
-                    .when_some(url, |el, u| el.child(Button::new(("check-open", i)).xsmall().ghost().label("Details").on_click(move |_, _, cx| cx.open_url(&u))))
+                    .when_some(url, |el, u| {
+                        el.child(Button::new(("check-open", i)).xsmall().ghost().label("Details").on_click(move |_, _, cx| cx.open_url(&u)))
+                    })
             }))
             .into_any_element()
     }
@@ -1152,54 +1257,61 @@ impl AppView {
         let running = c.running;
         let body = v_flex()
             .gap_3()
-            .when(c.followup.is_some(), |el| el.child(div().text_sm().text_color(t.muted_foreground).child("A link asked to open this repository. It isn't on this computer yet — clone it?")))
+            .when(c.followup.is_some(), |el| {
+                el.child(
+                    div().text_sm().text_color(t.muted_foreground).child("A link asked to open this repository. It isn't on this computer yet — clone it?"),
+                )
+            })
             .when(acc.user.is_some() && c.followup.is_none(), |el| {
                 el.child(
-                    v_flex()
-                        .gap_1()
-                        .child(div().text_sm().child("Your repositories"))
-                        .child(Input::new(&self.modal_filter))
-                        .child(
-                            v_flex()
-                                .id("clone-repos")
-                                .max_h(px(200.))
-                                .overflow_y_scroll()
-                                .when(acc.repos_loading, |el| el.child(div().text_sm().text_color(t.muted_foreground).child("Loading…")))
-                                .children(idx.into_iter().take(200).map(|i| {
-                                    let r = &repos[i];
-                                    let url = r.clone_url.clone();
-                                    h_flex()
-                                        .id(("clone-repo", i))
-                                        .px_2()
-                                        .py_0p5()
-                                        .gap_2()
-                                        .rounded(t.radius)
-                                        .text_sm()
-                                        .cursor_pointer()
-                                        .when(url == c.url, |el| el.bg(t.list_active))
-                                        .hover(|s| s.bg(t.list_hover))
-                                        .child(div().flex_1().child(r.full_name.clone()))
-                                        .when(r.private, |el| el.child(div().text_xs().text_color(t.muted_foreground).child("private")))
-                                        .when(r.fork, |el| el.child(div().text_xs().text_color(t.muted_foreground).child("fork")))
-                                        .on_click(cx.listener(move |this, _, window, cx| {
-                                            let u = url.clone();
-                                            this.field_a.update(cx, |s, cx| s.set_value(u.clone(), window, cx));
-                                            this.send(Action::OpenCloneDialog { url: u });
-                                            this.clone_seen = false;
-                                        }))
-                                })),
-                        ),
+                    v_flex().gap_1().child(div().text_sm().child("Your repositories")).child(Input::new(&self.modal_filter)).child(
+                        v_flex()
+                            .id("clone-repos")
+                            .max_h(px(200.))
+                            .overflow_y_scroll()
+                            .when(acc.repos_loading, |el| el.child(div().text_sm().text_color(t.muted_foreground).child("Loading…")))
+                            .children(idx.into_iter().take(200).map(|i| {
+                                let r = &repos[i];
+                                let url = r.clone_url.clone();
+                                h_flex()
+                                    .id(("clone-repo", i))
+                                    .px_2()
+                                    .py_0p5()
+                                    .gap_2()
+                                    .rounded(t.radius)
+                                    .text_sm()
+                                    .cursor_pointer()
+                                    .when(url == c.url, |el| el.bg(t.list_active))
+                                    .hover(|s| s.bg(t.list_hover))
+                                    .child(div().flex_1().child(r.full_name.clone()))
+                                    .when(r.private, |el| el.child(div().text_xs().text_color(t.muted_foreground).child("private")))
+                                    .when(r.fork, |el| el.child(div().text_xs().text_color(t.muted_foreground).child("fork")))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        let u = url.clone();
+                                        this.field_a.update(cx, |s, cx| s.set_value(u.clone(), window, cx));
+                                        this.send(Action::OpenCloneDialog { url: u });
+                                        this.clone_seen = false;
+                                    }))
+                            })),
+                    ),
                 )
             })
             .child(self.labeled("URL or owner/name", &self.field_a))
-            .child(
-                v_flex().gap_1().child(div().text_sm().child("Local path")).child(
-                    h_flex().gap_2().child(div().flex_1().child(Input::new(&self.field_b))).child(Button::new("clone-browse").label("Choose…").disabled(running).on_click(cx.listener(|this, _, window, cx| {
-                        let name = this.text(&this.field_a, cx).trim_end_matches('/').rsplit(['/', ':']).next().unwrap_or("repository").trim_end_matches(".git").to_string();
+            .child(v_flex().gap_1().child(div().text_sm().child("Local path")).child(
+                h_flex().gap_2().child(div().flex_1().child(Input::new(&self.field_b))).child(
+                    Button::new("clone-browse").label("Choose…").disabled(running).on_click(cx.listener(|this, _, window, cx| {
+                        let name = this
+                            .text(&this.field_a, cx)
+                            .trim_end_matches('/')
+                            .rsplit(['/', ':'])
+                            .next()
+                            .unwrap_or("repository")
+                            .trim_end_matches(".git")
+                            .to_string();
                         this.pick_folder(window, cx, "Clone into", move |v, p, _, _| v.send(Action::SetCloneDest(p.join(&name))));
-                    }))),
+                    })),
                 ),
-            )
+            ))
             .when_some(c.error.clone(), |el, e| el.child(div().text_sm().text_color(t.danger).child(e)))
             .when(running, |el| {
                 let p = c.progress.clone();
@@ -1219,10 +1331,12 @@ impl AppView {
                 this.focus.focus(window);
                 cx.notify()
             })))
-            .child(Button::new("clone-ok").primary().label(if running { "Cloning…" } else { "Clone" }).disabled(running).on_click(cx.listener(|this, _, window, cx| {
-                this.last_confirm = None;
-                this.modal_confirm(window, cx)
-            })))
+            .child(Button::new("clone-ok").primary().label(if running { "Cloning…" } else { "Clone" }).disabled(running).on_click(cx.listener(
+                |this, _, window, cx| {
+                    this.last_confirm = None;
+                    this.modal_confirm(window, cx)
+                },
+            )))
             .into_any_element();
         ("Clone a repository".into(), body, footer)
     }
@@ -1263,18 +1377,36 @@ impl AppView {
                     note(format!("What should happen to them when you switch to {to}?")).into_any_element(),
                     row(vec![
                         cancel.into_any_element(),
-                        Button::new("leave").label(format!("Leave them on {cur}")).on_click(cx.listener(move |this, _, _, _| this.send(Action::SwitchTo { target: t1.clone(), bring_changes: false }))).into_any_element(),
-                        Button::new("bring").primary().label(format!("Bring them to {to}")).on_click(cx.listener(move |this, _, _, _| this.send(Action::SwitchTo { target: t2.clone(), bring_changes: true }))).into_any_element(),
+                        Button::new("leave")
+                            .label(format!("Leave them on {cur}"))
+                            .on_click(cx.listener(move |this, _, _, _| this.send(Action::SwitchTo { target: t1.clone(), bring_changes: false })))
+                            .into_any_element(),
+                        Button::new("bring")
+                            .primary()
+                            .label(format!("Bring them to {to}"))
+                            .on_click(cx.listener(move |this, _, _, _| this.send(Action::SwitchTo { target: t2.clone(), bring_changes: true })))
+                            .into_any_element(),
                     ]),
                 )
             }
             Prompt::PullDiverged => (
                 "Your branch and its upstream have diverged".into(),
-                v_flex().gap_3().child(note("Both have commits the other doesn't. How should they be combined?".into())).child(dont_ask("Remember for this repository", self, cx)).into_any_element(),
+                v_flex()
+                    .gap_3()
+                    .child(note("Both have commits the other doesn't. How should they be combined?".into()))
+                    .child(dont_ask("Remember for this repository", self, cx))
+                    .into_any_element(),
                 row(vec![
                     cancel.into_any_element(),
-                    Button::new("pull-merge").label("Merge").on_click(cx.listener(|this, _, _, _| this.send(Action::PullWith { rebase: false, remember: this.flag }))).into_any_element(),
-                    Button::new("pull-rebase").primary().label("Rebase").on_click(cx.listener(|this, _, _, _| this.send(Action::PullWith { rebase: true, remember: this.flag }))).into_any_element(),
+                    Button::new("pull-merge")
+                        .label("Merge")
+                        .on_click(cx.listener(|this, _, _, _| this.send(Action::PullWith { rebase: false, remember: this.flag })))
+                        .into_any_element(),
+                    Button::new("pull-rebase")
+                        .primary()
+                        .label("Rebase")
+                        .on_click(cx.listener(|this, _, _, _| this.send(Action::PullWith { rebase: true, remember: this.flag })))
+                        .into_any_element(),
                 ]),
             ),
             Prompt::ForcePush { overwritten, .. } => {
@@ -1283,7 +1415,11 @@ impl AppView {
                     .gap_2()
                     .child(note("Force pushing replaces the remote branch. These commits on the remote will be overwritten (a backup is kept):".into()))
                     .child(v_flex().id("fp-list").max_h(px(220.)).overflow_y_scroll().children(overwritten.iter().map(|(o, s)| {
-                        h_flex().gap_2().text_sm().child(div().font_family(t.mono_font_family.clone()).text_color(t.muted_foreground).child(util::short(o).to_string())).child(s.clone())
+                        h_flex()
+                            .gap_2()
+                            .text_sm()
+                            .child(div().font_family(t.mono_font_family.clone()).text_color(t.muted_foreground).child(util::short(o).to_string()))
+                            .child(s.clone())
                     })))
                     .into_any_element();
                 ("Force push?".into(), body, row(vec![cancel.into_any_element(), ok("Force push", cx).danger().into_any_element()]))
@@ -1300,14 +1436,21 @@ impl AppView {
             ),
             Prompt::PrBranchName { number, .. } => (
                 format!("Check out #{number}").into(),
-                v_flex().gap_2().child(note("A branch with the usual name already exists and tracks something else. Pick a name:".into())).child(Input::new(&self.field_a)).into_any_element(),
+                v_flex()
+                    .gap_2()
+                    .child(note("A branch with the usual name already exists and tracks something else. Pick a name:".into()))
+                    .child(Input::new(&self.field_a))
+                    .into_any_element(),
                 row(vec![cancel.into_any_element(), ok("Check out", cx).into_any_element()]),
             ),
             Prompt::SchemeOwnedByOther { owner } => (
                 "\"Open in Desktop\" links".into(),
                 note(format!("{owner} currently opens these links. Use gh-rustop instead?")).into_any_element(),
                 row(vec![
-                    Button::new("keep").label(format!("Keep {owner}")).on_click(cx.listener(|this, _, _, _| this.send(Action::KeepOtherSchemeOwner))).into_any_element(),
+                    Button::new("keep")
+                        .label(format!("Keep {owner}"))
+                        .on_click(cx.listener(|this, _, _, _| this.send(Action::KeepOtherSchemeOwner)))
+                        .into_any_element(),
                     ok("Use gh-rustop", cx).into_any_element(),
                 ]),
             ),
@@ -1397,18 +1540,36 @@ impl AppView {
         }
     }
 
-    fn choice<T: Copy + PartialEq + 'static>(&self, id: &'static str, options: &[(&'static str, T)], current: T, set: fn(&mut gh_rustop_state::store::Settings, T), cx: &mut Context<Self>) -> AnyElement {
+    fn choice<T: Copy + PartialEq + 'static>(
+        &self,
+        id: &'static str,
+        options: &[(&'static str, T)],
+        current: T,
+        set: fn(&mut gh_rustop_state::store::Settings, T),
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         h_flex()
             .gap_1()
             .flex_wrap()
             .children(options.iter().enumerate().map(|(i, (label, v))| {
                 let v = *v;
-                Button::new((id, i)).small().label(*label).when(v == current, |b| b.primary()).on_click(cx.listener(move |this, _, _, _| this.update(|s| set(s, v))))
+                Button::new((id, i))
+                    .small()
+                    .label(*label)
+                    .when(v == current, |b| b.primary())
+                    .on_click(cx.listener(move |this, _, _, _| this.update(|s| set(s, v))))
             }))
             .into_any_element()
     }
 
-    fn toggle(&self, id: &'static str, label: &'static str, on: bool, set: fn(&mut gh_rustop_state::store::Settings, bool), cx: &mut Context<Self>) -> AnyElement {
+    fn toggle(
+        &self,
+        id: &'static str,
+        label: &'static str,
+        on: bool,
+        set: fn(&mut gh_rustop_state::store::Settings, bool),
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         Checkbox::new(id).label(label).checked(on).on_click(cx.listener(move |this, c: &bool, _, _| this.update(|s| set(s, *c)))).into_any_element()
     }
 
@@ -1424,7 +1585,9 @@ impl AppView {
                 .gap_2()
                 .child(Self::section("GitHub"))
                 .child(format!("Signed in as {}{}", u.login, u.name.map(|n| format!(" ({n})")).unwrap_or_default()))
-                .when(acc.memory_only, |el| el.child(div().text_sm().text_color(muted).child("The system keychain isn't available, so you'll need to sign in again next time.")))
+                .when(acc.memory_only, |el| {
+                    el.child(div().text_sm().text_color(muted).child("The system keychain isn't available, so you'll need to sign in again next time."))
+                })
                 .child(Button::new("sign-out").label("Sign out").on_click(cx.listener(|this, _, _, _| this.send(Action::SignOut))))
                 .into_any_element(),
             None => v_flex()
@@ -1468,23 +1631,24 @@ impl AppView {
                 )))
             })
             .child(Self::section("New repositories"))
-            .child(
-                h_flex()
-                    .gap_2()
-                    .items_end()
-                    .child(div().flex_1().child(self.labeled("Default branch name", &self.field_b)))
-                    .child(Button::new("save-default-branch").small().label("Save").on_click(cx.listener(|this, _, _, cx| {
-                        let b = this.text(&this.field_b, cx).trim().to_string();
-                        if !b.is_empty() {
-                            this.update(|s| s.git.default_branch = b);
-                        }
-                    }))),
-            )
+            .child(h_flex().gap_2().items_end().child(div().flex_1().child(self.labeled("Default branch name", &self.field_b))).child(
+                Button::new("save-default-branch").small().label("Save").on_click(cx.listener(|this, _, _, cx| {
+                    let b = this.text(&this.field_b, cx).trim().to_string();
+                    if !b.is_empty() {
+                        this.update(|s| s.git.default_branch = b);
+                    }
+                })),
+            ))
             .child(Self::section("Clone folder"))
             .child(
                 h_flex()
                     .gap_2()
-                    .child(div().flex_1().text_sm().child(s.git.clone_folder.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "Default (~/Documents/GitHub)".into())))
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_sm()
+                            .child(s.git.clone_folder.as_ref().map(|p| p.display().to_string()).unwrap_or_else(|| "Default (~/Documents/GitHub)".into())),
+                    )
                     .child(Button::new("clone-folder").small().label("Choose…").on_click(cx.listener(|this, _, window, cx| {
                         this.pick_folder(window, cx, "Default clone folder", |v, p, _, _| v.update(|s| s.git.clone_folder = Some(p)));
                     }))),
@@ -1499,7 +1663,8 @@ impl AppView {
                         self.state.git.version.clone().unwrap_or_default()
                     )))
                     .child(Button::new("git-path").small().label("Choose…").on_click(cx.listener(|_, _, _, cx| {
-                        let rx = cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("Git executable".into()) });
+                        let rx =
+                            cx.prompt_for_paths(PathPromptOptions { files: true, directories: false, multiple: false, prompt: Some("Git executable".into()) });
                         cx.spawn(async move |this, cx| {
                             if let Ok(Ok(Some(mut p))) = rx.await {
                                 if let Some(p) = p.pop() {
@@ -1509,7 +1674,14 @@ impl AppView {
                         })
                         .detach();
                     })))
-                    .when(s.git.path.is_some(), |el| el.child(Button::new("git-auto").small().label("Find automatically").on_click(cx.listener(|this, _, _, _| this.send(Action::SetGitPath(None)))))),
+                    .when(s.git.path.is_some(), |el| {
+                        el.child(
+                            Button::new("git-auto")
+                                .small()
+                                .label("Find automatically")
+                                .on_click(cx.listener(|this, _, _, _| this.send(Action::SetGitPath(None)))),
+                        )
+                    }),
             )
             .into_any_element()
     }
@@ -1525,16 +1697,12 @@ impl AppView {
                 .flex_wrap()
                 .children(tools.iter().enumerate().map(|(i, tool)| {
                     let tid = tool.id.clone();
-                    Button::new((id, i)).small().label(tool.name.clone()).when(current.as_deref() == Some(tool.id.as_str()), |b| b.primary()).on_click(cx.listener(move |this, _, _, _| {
-                        let tid = tid.clone();
-                        this.update(|s| {
-                            if editor {
-                                s.integrations.editor = Some(tid)
-                            } else {
-                                s.integrations.terminal = Some(tid)
-                            }
-                        })
-                    }))
+                    Button::new((id, i)).small().label(tool.name.clone()).when(current.as_deref() == Some(tool.id.as_str()), |b| b.primary()).on_click(
+                        cx.listener(move |this, _, _, _| {
+                            let tid = tid.clone();
+                            this.update(|s| if editor { s.integrations.editor = Some(tid) } else { s.integrations.terminal = Some(tid) })
+                        }),
+                    )
                 }))
                 .when(tools.is_empty(), |el| el.child(div().text_sm().text_color(muted).child("None found.")))
         };
@@ -1560,9 +1728,21 @@ impl AppView {
         v_flex()
             .gap_3()
             .child(Self::section("Theme"))
-            .child(self.choice("theme", &[("System", Theme::System), ("Light", Theme::Light), ("Dark", Theme::Dark)], s.appearance.theme, |s, v| s.appearance.theme = v, cx))
+            .child(self.choice(
+                "theme",
+                &[("System", Theme::System), ("Light", Theme::Light), ("Dark", Theme::Dark)],
+                s.appearance.theme,
+                |s, v| s.appearance.theme = v,
+                cx,
+            ))
             .child(Self::section("Density"))
-            .child(self.choice("density", &[("Comfortable", Density::Comfortable), ("Compact", Density::Compact)], s.appearance.density, |s, v| s.appearance.density = v, cx))
+            .child(self.choice(
+                "density",
+                &[("Comfortable", Density::Comfortable), ("Compact", Density::Compact)],
+                s.appearance.density,
+                |s, v| s.appearance.density = v,
+                cx,
+            ))
             .into_any_element()
     }
 
@@ -1645,7 +1825,12 @@ impl AppView {
                 h_flex()
                     .gap_2()
                     .flex_wrap()
-                    .child(Button::new("recover").small().label("Recover discarded changes…").on_click(cx.listener(|this, _, w, cx| this.open_modal(Modal::Recover, w, cx))))
+                    .child(
+                        Button::new("recover")
+                            .small()
+                            .label("Recover discarded changes…")
+                            .on_click(cx.listener(|this, _, w, cx| this.open_modal(Modal::Recover, w, cx))),
+                    )
                     .child(Button::new("diag").small().label("Copy diagnostics").on_click(cx.listener(|this, _, _, cx| {
                         let text = this.diagnostics();
                         cx.write_to_clipboard(ClipboardItem::new_string(text));

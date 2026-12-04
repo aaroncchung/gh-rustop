@@ -14,13 +14,18 @@ pub enum Action {
     Startup,
     WindowFocus(bool),
     /// argv from this launch or a forwarded one (§7.4).
-    HandleLaunchArgs { argv: Vec<String>, cwd: PathBuf },
+    HandleLaunchArgs {
+        argv: Vec<String>,
+        cwd: PathBuf,
+    },
     DismissError(u64),
     DismissNotice(u64),
     DismissToast(u64),
     DismissPrompt,
     /// Accepts the current prompt (stash first, rewrite pushed commits…).
-    ConfirmPrompt { dont_ask_again: bool },
+    ConfirmPrompt {
+        dont_ask_again: bool,
+    },
     UpdateSettings(Box<gh_rustop_store::Settings>),
     SetGitPath(Option<PathBuf>),
     RecheckGit,
@@ -28,16 +33,32 @@ pub enum Action {
     OpenLogsFolder,
     /// Reads `user.name`/`user.email` (global and, with a repo open, local).
     LoadGitIdentity,
-    SetGitIdentity { name: String, email: String, repo: bool },
-    SaveUiState { key: String, json: String },
+    SetGitIdentity {
+        name: String,
+        email: String,
+        repo: bool,
+    },
+    SaveUiState {
+        key: String,
+        json: String,
+    },
 
     // ---------------------------------------------------------- repos
     AddLocalRepo(PathBuf),
     AddReposInFolder(PathBuf),
-    RemoveRepo { id: RepoId, move_to_trash: bool },
+    RemoveRepo {
+        id: RepoId,
+        move_to_trash: bool,
+    },
     SelectRepo(RepoId),
     SelectTab(Tab),
-    InitRepo { path: PathBuf, readme: bool, gitignore: Option<String>, license: Option<String>, publish: Option<PublishOptions> },
+    InitRepo {
+        path: PathBuf,
+        readme: bool,
+        gitignore: Option<String>,
+        license: Option<String>,
+        publish: Option<PublishOptions>,
+    },
     PublishRepo(PublishOptions),
     TrustFolder(PathBuf),
     RemoveIndexLock,
@@ -50,28 +71,48 @@ pub enum Action {
     // -------------------------------------------------------- changes
     RefreshStatus,
     SelectFile(Option<String>),
-    SetFileChecked { path: String, checked: bool },
+    SetFileChecked {
+        path: String,
+        checked: bool,
+    },
     SetAllChecked(bool),
     /// Toggle lines (indices into the loaded diff's lines) to `on`.
-    SetLinesSelected { path: String, lines: Vec<usize>, on: bool },
+    SetLinesSelected {
+        path: String,
+        lines: Vec<usize>,
+        on: bool,
+    },
     LoadLargeDiff,
     DiscardFiles(Vec<String>),
     DiscardFilesNoBackup(Vec<String>),
-    DiscardSelectedLines { path: String, lines: Vec<usize> },
+    DiscardSelectedLines {
+        path: String,
+        lines: Vec<usize>,
+    },
     IgnorePath(String),
     IgnoreExtension(String),
-    Commit { summary: String, description: String, amend: bool, co_authors: Vec<(String, String)> },
+    Commit {
+        summary: String,
+        description: String,
+        amend: bool,
+        co_authors: Vec<(String, String)>,
+    },
     UndoLastCommit,
     UndoRewrite(String),
     RestoreBackup(String),
     DismissUndo,
-    SaveDraft { summary: String, description: String },
+    SaveDraft {
+        summary: String,
+        description: String,
+    },
     RetryPendingSync,
     StashAll,
     RestoreBranchStash,
     DiscardBranchStash,
     LoadCoAuthors,
-    ContextExpand { lines: u32 },
+    ContextExpand {
+        lines: u32,
+    },
 
     // -------------------------------------------------------- history
     LoadHistoryPage(usize),
@@ -80,25 +121,60 @@ pub enum Action {
     SelectCommit(Option<ObjectId>),
     ToggleCommitMulti(ObjectId),
     SelectCommitFile(usize),
-    CreateBranchFrom { name: String, oid: String, checkout: bool },
-    CreateTag { name: String, oid: String },
+    CreateBranchFrom {
+        name: String,
+        oid: String,
+        checkout: bool,
+    },
+    CreateTag {
+        name: String,
+        oid: String,
+    },
     DeleteTag(String),
     CheckoutCommit(String),
     RevertCommit(String),
     ResetToCommit(String),
-    RewordCommit { oid: String, message: String },
-    SquashCommits { target: String, sources: Vec<String>, message: String },
+    RewordCommit {
+        oid: String,
+        message: String,
+    },
+    SquashCommits {
+        target: String,
+        sources: Vec<String>,
+        message: String,
+    },
     /// Moves `oid` to the position `to` has in the list now (F6 reorder).
-    MoveCommit { oid: String, to: String },
-    CherryPickOnto { branch: String, oids: Vec<String> },
+    MoveCommit {
+        oid: String,
+        to: String,
+    },
+    CherryPickOnto {
+        branch: String,
+        oids: Vec<String>,
+    },
 
     // -------------------------------------------------------- branches
     SwitchBranch(String),
-    SwitchTo { target: SwitchTarget, bring_changes: bool },
-    CreateBranch { name: String, from_current: bool },
-    RenameBranch { old: String, new: String },
-    DeleteBranch { name: String, delete_remote: bool },
-    MergeBranch { branch: String, squash: bool },
+    SwitchTo {
+        target: SwitchTarget,
+        bring_changes: bool,
+    },
+    CreateBranch {
+        name: String,
+        from_current: bool,
+    },
+    RenameBranch {
+        old: String,
+        new: String,
+    },
+    DeleteBranch {
+        name: String,
+        delete_remote: bool,
+    },
+    MergeBranch {
+        branch: String,
+        squash: bool,
+    },
     RebaseOnto(String),
     Compare(Option<String>),
     PreviewMerge(String),
@@ -106,20 +182,34 @@ pub enum Action {
     // ----------------------------------------------------------- sync
     Fetch,
     Pull,
-    PullWith { rebase: bool, remember: bool },
+    PullWith {
+        rebase: bool,
+        remember: bool,
+    },
     Push,
-    ForcePush { upstream_oid: String },
+    ForcePush {
+        upstream_oid: String,
+    },
     PublishBranch,
 
     // ---------------------------------------------------------- stash
-    StashApply { oid: String, pop: bool },
+    StashApply {
+        oid: String,
+        pop: bool,
+    },
     StashDrop(String),
 
     // ------------------------------------------------------- conflicts
-    UseSide { path: String, ours: bool },
+    UseSide {
+        path: String,
+        ours: bool,
+    },
     KeepFile(String),
     DeleteFile(String),
-    MarkResolved { path: String, resolved: bool },
+    MarkResolved {
+        path: String,
+        resolved: bool,
+    },
     ContinueOperation,
     AbortOperation,
     SkipOperation,
@@ -133,16 +223,27 @@ pub enum Action {
     LoadGitHubRepos,
 
     // ----------------------------------------------------------- clone
-    OpenCloneDialog { url: String },
+    OpenCloneDialog {
+        url: String,
+    },
     SetCloneDest(PathBuf),
-    StartClone { url: String, dest: PathBuf },
+    StartClone {
+        url: String,
+        dest: PathBuf,
+    },
     CloseCloneDialog,
-    AddUpstreamRemote { repo_id: RepoId, url: String },
+    AddUpstreamRemote {
+        repo_id: RepoId,
+        url: String,
+    },
 
     // ------------------------------------------------------------- PRs
     RefreshPullRequests,
     CheckoutPullRequest(u64),
-    CheckoutPullRequestAs { number: u64, branch: String },
+    CheckoutPullRequestAs {
+        number: u64,
+        branch: String,
+    },
     RerunFailedChecks(u64),
     CreatePullRequest,
 
@@ -154,8 +255,14 @@ pub enum Action {
     EnableLinks,
 
     // ------------------------------------------------------- helpers
-    AnswerEditor { request_id: u64, message: Option<String> },
-    AnswerAskpass { request_id: u64, answer: Option<String> },
+    AnswerEditor {
+        request_id: u64,
+        message: Option<String>,
+    },
+    AnswerAskpass {
+        request_id: u64,
+        answer: Option<String>,
+    },
 
     // ------------------------------------------------------- recover
     LoadDiscards,

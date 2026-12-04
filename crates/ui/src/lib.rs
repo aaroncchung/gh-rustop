@@ -5,8 +5,8 @@
 
 mod app_view;
 mod changes;
-mod diff;
 mod dialogs;
+mod diff;
 mod fuzzy;
 mod history;
 mod keymap;

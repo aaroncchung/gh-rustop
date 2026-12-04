@@ -10,13 +10,28 @@ use crate::runner::{GitRunner, literal_pathspec};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum OperationKind {
-    Merge { merge_head: String },
+    Merge {
+        merge_head: String,
+    },
     SquashMerge,
-    Rebase { step: Option<u32>, total: Option<u32>, onto: Option<String>, head_name: Option<String>, stopped_at: Option<String> },
-    CherryPick { head: String },
-    Revert { head: String },
+    Rebase {
+        step: Option<u32>,
+        total: Option<u32>,
+        onto: Option<String>,
+        head_name: Option<String>,
+        stopped_at: Option<String>,
+    },
+    CherryPick {
+        head: String,
+    },
+    Revert {
+        head: String,
+    },
     /// A stash apply/pop started by gh-rustop (saved in the database).
-    StashApply { stash_oid: String, pop: bool },
+    StashApply {
+        stash_oid: String,
+        pop: bool,
+    },
     /// Unmerged entries with no other clue: Abort only (`git reset --merge`).
     Unknown,
 }
@@ -106,9 +121,7 @@ pub fn strip_comments(s: &str, comment: &str) -> String {
 /// Conflict marker size from the `conflict-marker-size` attribute.
 pub async fn marker_size(runner: &GitRunner, wd: &Path, path: &str) -> usize {
     let out = runner.cmd(wd).args(["check-attr", "conflict-marker-size", "--"]).arg(path).run().await;
-    out.ok()
-        .and_then(|o| o.stdout_str().rsplit(": ").next().and_then(|v| v.trim().parse().ok()))
-        .unwrap_or(7)
+    out.ok().and_then(|o| o.stdout_str().rsplit(": ").next().and_then(|v| v.trim().parse().ok())).unwrap_or(7)
 }
 
 /// True if the content still contains conflict markers. Only lines that
@@ -183,9 +196,7 @@ pub struct SideNames {
 pub fn side_names(op: &OperationKind, current_branch: Option<&str>, other: Option<&str>) -> SideNames {
     let cur = current_branch.unwrap_or("current branch").to_string();
     match op {
-        OperationKind::Merge { .. } | OperationKind::SquashMerge => {
-            SideNames { ours: cur, theirs: other.unwrap_or("the merged branch").to_string() }
-        }
+        OperationKind::Merge { .. } | OperationKind::SquashMerge => SideNames { ours: cur, theirs: other.unwrap_or("the merged branch").to_string() },
         // During a rebase "ours" is the base plus commits already replayed,
         // and "theirs" is the commit being replayed (`other` = its summary).
         OperationKind::Rebase { onto, .. } => SideNames {

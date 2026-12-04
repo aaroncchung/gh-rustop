@@ -55,21 +55,14 @@ pub fn open(path: &Path) -> Result<RepoPaths, GitError> {
 }
 
 pub fn discover(path: &Path) -> Result<RepoPaths, GitError> {
-    let repo = gix::discover(path)
-        .map_err(|e| GitError::new(GitErrorKind::NotARepository, format!("{}: {e}", path.display())))?;
+    let repo = gix::discover(path).map_err(|e| GitError::new(GitErrorKind::NotARepository, format!("{}: {e}", path.display())))?;
     paths_of(&repo)
 }
 
 fn paths_of(repo: &gix::Repository) -> Result<RepoPaths, GitError> {
-    let workdir = repo
-        .workdir()
-        .ok_or_else(|| GitError::new(GitErrorKind::NotARepository, "bare repositories aren't supported"))?;
+    let workdir = repo.workdir().ok_or_else(|| GitError::new(GitErrorKind::NotARepository, "bare repositories aren't supported"))?;
     let canon = |p: &Path| dunce_canonicalize(p);
-    Ok(RepoPaths {
-        workdir: canon(workdir),
-        git_dir: canon(repo.git_dir()),
-        common_dir: canon(repo.common_dir()),
-    })
+    Ok(RepoPaths { workdir: canon(workdir), git_dir: canon(repo.git_dir()), common_dir: canon(repo.common_dir()) })
 }
 
 /// `canonicalize` without Windows' `\\?\` prefix where avoidable.
@@ -129,16 +122,8 @@ mod tests {
     #[test]
     fn detects_reftable() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(
-            dir.path().join("config"),
-            "[core]\n\trepositoryformatversion = 1\n[extensions]\n\trefStorage = reftable\n",
-        )
-        .unwrap();
-        let paths = RepoPaths {
-            workdir: dir.path().into(),
-            git_dir: dir.path().into(),
-            common_dir: dir.path().into(),
-        };
+        std::fs::write(dir.path().join("config"), "[core]\n\trepositoryformatversion = 1\n[extensions]\n\trefStorage = reftable\n").unwrap();
+        let paths = RepoPaths { workdir: dir.path().into(), git_dir: dir.path().into(), common_dir: dir.path().into() };
         assert_eq!(check_format(&paths), Some(FormatProblem::Reftable));
         std::fs::write(dir.path().join("config"), "[extensions]\n\tobjectFormat = sha256\n").unwrap();
         assert_eq!(check_format(&paths), None);

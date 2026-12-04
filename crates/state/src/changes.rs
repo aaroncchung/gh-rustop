@@ -46,8 +46,7 @@ fn line_key(text: &DiffText, i: usize) -> Option<(u8, u32)> {
 /// Carries a line selection over to a re-loaded diff with the same changes
 /// (for example after expanding context).
 pub fn remap_selection(old: &DiffText, sel: &[bool], new: &DiffText) -> Vec<bool> {
-    let map: HashMap<(u8, u32), bool> =
-        (0..old.lines.len()).filter_map(|i| line_key(old, i).map(|k| (k, sel.get(i).copied().unwrap_or(false)))).collect();
+    let map: HashMap<(u8, u32), bool> = (0..old.lines.len()).filter_map(|i| line_key(old, i).map(|k| (k, sel.get(i).copied().unwrap_or(false)))).collect();
     (0..new.lines.len()).map(|i| line_key(new, i).and_then(|k| map.get(&k).copied()).unwrap_or(false)).collect()
 }
 
@@ -142,23 +141,13 @@ impl Engine {
                 r.selection.insert(fc.path.clone(), FileSel::All);
             } else if let Some(nt) = diff.text() {
                 let remapped = remap_selection(&text, &selected, nt);
-                r.selection.insert(
-                    fc.path.clone(),
-                    FileSel::Lines { diff: diff.clone(), text: nt.clone(), selected: Arc::new(remapped), fingerprint: fp },
-                );
+                r.selection.insert(fc.path.clone(), FileSel::Lines { diff: diff.clone(), text: nt.clone(), selected: Arc::new(remapped), fingerprint: fp });
             }
         }
         if index_only {
             r.selection.insert(fc.path.clone(), FileSel::None);
         }
-        r.diff = Some(LoadedDiff {
-            path: fc.path.clone(),
-            old_path: fc.old_path.clone(),
-            diff,
-            fingerprint: fp,
-            images: images.map(Arc::new),
-            index_only,
-        });
+        r.diff = Some(LoadedDiff { path: fc.path.clone(), old_path: fc.old_path.clone(), diff, fingerprint: fp, images: images.map(Arc::new), index_only });
     }
 
     pub fn load_large_diff(&mut self) {
@@ -255,17 +244,15 @@ impl Engine {
                 }
                 ops::discard_files(&ctx.runner, ctx.wd(), &files, has_head).await
             },
-            move |e, r| {
-                match r {
-                    Ok(()) => {
-                        if let Some(rs) = e.repo_mut() {
-                            for p in &paths {
-                                rs.selection.remove(p);
-                            }
+            move |e, r| match r {
+                Ok(()) => {
+                    if let Some(rs) = e.repo_mut() {
+                        for p in &paths {
+                            rs.selection.remove(p);
                         }
                     }
-                    Err(err) => e.error("Couldn't discard the changes", &err),
                 }
+                Err(err) => e.error("Couldn't discard the changes", &err),
             },
         );
     }
@@ -341,10 +328,9 @@ impl Engine {
             HelperPermissions { askpass: true, ..Default::default() },
             move |ctx| async move {
                 if amend {
-                    let ((out, _), b) = with_backup(&ctx, "Amend", vec![branch_ref], || async {
-                        commit::create_commit(&ctx.runner, &ctx.paths, &req).await.map(|o| (o, ()))
-                    })
-                    .await?;
+                    let ((out, _), b) =
+                        with_backup(&ctx, "Amend", vec![branch_ref], || async { commit::create_commit(&ctx.runner, &ctx.paths, &req).await.map(|o| (o, ())) })
+                            .await?;
                     Ok((out, Some(b)))
                 } else {
                     Ok((commit::create_commit(&ctx.runner, &ctx.paths, &req).await?, None))
@@ -543,9 +529,7 @@ fn backup_files(ctx: &OpCtx, root: &Path, files: &[String]) -> Result<(), GitErr
         saved.push(f.clone());
     }
     if !saved.is_empty() {
-        ctx.store
-            .save_discard(&DiscardRecord { id, repo_id: ctx.repo_id, folder, files: saved, created_at: now() })
-            .map_err(other)?;
+        ctx.store.save_discard(&DiscardRecord { id, repo_id: ctx.repo_id, folder, files: saved, created_at: now() }).map_err(other)?;
     }
     Ok(())
 }
@@ -618,11 +602,7 @@ async fn undo_backup_op(ctx: &OpCtx, b: &Backup, current: Option<&str>, restore:
                     }
                 }
             } else {
-                others.push(ops::RefUpdate {
-                    name: r.name.clone(),
-                    new: r.old.clone(),
-                    old: if restore { None } else { r.new.clone() },
-                });
+                others.push(ops::RefUpdate { name: r.name.clone(), new: r.old.clone(), old: if restore { None } else { r.new.clone() } });
             }
         }
         if !others.is_empty() {
@@ -688,7 +668,9 @@ mod tests {
         let big = diff::parse_hunks(b"@@ -1,12 +1,12 @@\n a\n-b\n+B\n c\n d\n e\n f\n g\n h\n i\n x\n-y\n+Y\n z\n");
         assert_eq!(change_fingerprint(&small), change_fingerprint(&big));
         // Select only the second hunk's lines.
-        let sel: Vec<bool> = (0..small.lines.len()).map(|i| small.is_change(i) && small.lines[i].old_no.unwrap_or(0) >= 10 || small.lines[i].new_no.unwrap_or(0) >= 10 && small.is_change(i)).collect();
+        let sel: Vec<bool> = (0..small.lines.len())
+            .map(|i| small.is_change(i) && small.lines[i].old_no.unwrap_or(0) >= 10 || small.lines[i].new_no.unwrap_or(0) >= 10 && small.is_change(i))
+            .collect();
         let re = remap_selection(&small, &sel, &big);
         let picked: Vec<String> = (0..big.lines.len()).filter(|i| re[*i]).map(|i| big.line_str(i).into_owned()).collect();
         assert_eq!(picked, vec!["y", "Y"]);

@@ -57,14 +57,8 @@ impl Controller {
     /// Starts the controller on its own 2-worker tokio runtime (§5.3).
     /// `notify` is called (from a background thread) after each change.
     pub fn start(cfg: ControllerConfig, notify: Arc<dyn Fn() + Send + Sync>) -> Self {
-        let rt = Arc::new(
-            tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(2)
-                .thread_name("gh-rustop-io")
-                .enable_all()
-                .build()
-                .expect("tokio runtime"),
-        );
+        let rt =
+            Arc::new(tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("gh-rustop-io").enable_all().build().expect("tokio runtime"));
         let handle = rt.handle().clone();
         let mut c = Self::start_on(handle, cfg, notify);
         c._rt = Some(rt);
@@ -254,11 +248,7 @@ impl Engine {
     }
 
     /// Runs `fut` on the runtime and applies its result on the engine task.
-    pub fn spawn<T: Send + 'static>(
-        &self,
-        fut: impl Future<Output = T> + Send + 'static,
-        apply: impl FnOnce(&mut Engine, T) + Send + 'static,
-    ) -> AbortHandle {
+    pub fn spawn<T: Send + 'static>(&self, fut: impl Future<Output = T> + Send + 'static, apply: impl FnOnce(&mut Engine, T) + Send + 'static) -> AbortHandle {
         let tx = self.tx.clone();
         tokio::spawn(async move {
             let t = fut.await;
@@ -282,23 +272,13 @@ impl Engine {
 
     pub fn op_ctx(&self) -> Option<OpCtx> {
         let r = self.state.repo.as_ref()?;
-        Some(OpCtx {
-            runner: self.runner.clone(),
-            paths: r.paths.clone(),
-            store: self.store.clone(),
-            repo_id: r.id,
-            exe: self.exe.clone(),
-        })
+        Some(OpCtx { runner: self.runner.clone(), paths: r.paths.clone(), store: self.store.clone(), repo_id: r.id, exe: self.exe.clone() })
     }
 
     /// `-c` options for network calls: our credential helper, only while
     /// signed in (§8.3).
     pub fn network_config(&self) -> Vec<(String, String)> {
-        if self.token.is_some() && self.helper.is_some() {
-            gh_rustop_git::ops::credential_config(&self.exe)
-        } else {
-            Vec::new()
-        }
+        if self.token.is_some() && self.helper.is_some() { gh_rustop_git::ops::credential_config(&self.exe) } else { Vec::new() }
     }
 
     /// A runner whose calls can reach the helpers with a fresh token.
@@ -402,13 +382,7 @@ impl Engine {
 
     pub fn error_text(&mut self, title: &str, message: &str, fix: Option<ErrorFix>) {
         let id = self.id();
-        self.state.errors.push(ErrorBanner {
-            id,
-            title: title.to_string(),
-            message: gh_rustop_platform::redact::redact(message),
-            git_output: None,
-            fix,
-        });
+        self.state.errors.push(ErrorBanner { id, title: title.to_string(), message: gh_rustop_platform::redact::redact(message), git_output: None, fix });
     }
 
     pub fn toast(&mut self, text: impl Into<String>) {
@@ -646,9 +620,7 @@ impl Engine {
     fn dismiss_prompt(&mut self) {
         if let Some(p) = self.state.prompt.take() {
             match p {
-                Prompt::EditMessage { request_id, .. } | Prompt::Askpass { request_id, .. } => {
-                    self.answer_helper(request_id, HelperResponse::Cancelled)
-                }
+                Prompt::EditMessage { request_id, .. } | Prompt::Askpass { request_id, .. } => self.answer_helper(request_id, HelperResponse::Cancelled),
                 Prompt::SchemeOwnedByOther { .. } => {}
                 _ => {}
             }
@@ -781,9 +753,7 @@ impl Engine {
                 }
             }
         }
-        if self.state.tab == Tab::PullRequests
-            && self.last_pr_refresh.map(|t| t.elapsed() > Duration::from_secs(300)).unwrap_or(true)
-        {
+        if self.state.tab == Tab::PullRequests && self.last_pr_refresh.map(|t| t.elapsed() > Duration::from_secs(300)).unwrap_or(true) {
             self.refresh_pull_requests(false);
         }
         self.dirty = true;

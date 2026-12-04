@@ -70,14 +70,7 @@ pub fn parse_app_url(input: &str) -> Result<OpenRepoRequest, UrlError> {
     };
     let remote = percent_decode(remote).ok_or_else(|| UrlError::InvalidRemote(remote.into()))?;
     let (owner, repo) = parse_github_remote(&remote)?;
-    let mut req = OpenRepoRequest {
-        remote_url: format!("https://github.com/{owner}/{repo}"),
-        owner,
-        repo,
-        branch: None,
-        pr: None,
-        filepath: None,
-    };
+    let mut req = OpenRepoRequest { remote_url: format!("https://github.com/{owner}/{repo}"), owner, repo, branch: None, pr: None, filepath: None };
     if let Some(q) = query {
         for pair in q.split('&').filter(|p| !p.is_empty()) {
             let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
@@ -151,8 +144,8 @@ pub fn parse_github_remote(url: &str) -> Result<(String, String), UrlError> {
 }
 
 const WINDOWS_RESERVED: &[&str] = &[
-    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "COM¹",
-    "COM²", "COM³", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "LPT¹", "LPT²", "LPT³",
+    "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9", "COM¹", "COM²", "COM³", "LPT1", "LPT2", "LPT3", "LPT4",
+    "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "LPT¹", "LPT²", "LPT³",
 ];
 
 fn valid_name_component(s: &str) -> bool {
@@ -246,14 +239,7 @@ pub fn parse_github_web_url(input: &str) -> Result<OpenRepoRequest, UrlError> {
         return Err(UrlError::NotGitHub);
     }
     let (owner, repo) = parse_github_remote(&format!("https://github.com/{}/{}", segs[0], segs[1]))?;
-    let mut req = OpenRepoRequest {
-        remote_url: format!("https://github.com/{owner}/{repo}"),
-        owner,
-        repo,
-        branch: None,
-        pr: None,
-        filepath: None,
-    };
+    let mut req = OpenRepoRequest { remote_url: format!("https://github.com/{owner}/{repo}"), owner, repo, branch: None, pr: None, filepath: None };
     match segs.get(2).copied() {
         Some("pull") => req.pr = Some(parse_pr(segs.get(3).ok_or(UrlError::InvalidPr)?)?),
         Some("tree") => {
@@ -283,11 +269,7 @@ pub fn normalize_remote(url: &str) -> Option<String> {
         let (host, path) = r.split_once(':')?;
         format!("{host}/{path}")
     } else {
-        let r = u
-            .strip_prefix("https://")
-            .or_else(|| u.strip_prefix("http://"))
-            .or_else(|| u.strip_prefix("ssh://"))
-            .or_else(|| u.strip_prefix("git://"))?;
+        let r = u.strip_prefix("https://").or_else(|| u.strip_prefix("http://")).or_else(|| u.strip_prefix("ssh://")).or_else(|| u.strip_prefix("git://"))?;
         let (auth, path) = r.split_once('/')?;
         let host = auth.rsplit('@').next()?;
         let host = host.split(':').next()?;
@@ -459,9 +441,6 @@ mod tests {
 
     #[test]
     fn compare_urls() {
-        assert_eq!(
-            compare_url("o", "r", "main", Some("me"), "feat/a b"),
-            "https://github.com/o/r/compare/main...me:feat/a%20b?expand=1"
-        );
+        assert_eq!(compare_url("o", "r", "main", Some("me"), "feat/a b"), "https://github.com/o/r/compare/main...me:feat/a%20b?expand=1");
     }
 }

@@ -229,10 +229,7 @@ impl Store {
 
     /// (json, etag, fetched_at)
     pub fn cache_get(&self, key: &str) -> Result<Option<(String, Option<String>, i64)>> {
-        self.with(|c| {
-            c.query_row("SELECT json, etag, fetched_at FROM api_cache WHERE key = ?1", [key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))
-                .optional()
-        })
+        self.with(|c| c.query_row("SELECT json, etag, fetched_at FROM api_cache WHERE key = ?1", [key], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?))).optional())
     }
 
     // ----------------------------------------------------------- backups
@@ -281,8 +278,7 @@ impl Store {
     }
 
     fn get_json<T: DeserializeOwned>(&self, table: &str, repo: RepoId) -> Result<Option<T>> {
-        let s: Option<String> =
-            self.with(|c| c.query_row(&format!("SELECT json FROM {table} WHERE repo_id = ?1"), [repo], |r| r.get(0)).optional())?;
+        let s: Option<String> = self.with(|c| c.query_row(&format!("SELECT json FROM {table} WHERE repo_id = ?1"), [repo], |r| r.get(0)).optional())?;
         Ok(match s {
             Some(s) => Some(serde_json::from_str(&s)?),
             None => None,
@@ -379,8 +375,7 @@ impl Store {
     pub fn set_ui<T: Serialize>(&self, key: &str, v: &T) -> Result<()> {
         let json = serde_json::to_string(v)?;
         self.with(|c| {
-            c.execute("INSERT INTO ui_state(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value", params![key, json])
-                .map(|_| ())
+            c.execute("INSERT INTO ui_state(key, value) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET value = excluded.value", params![key, json]).map(|_| ())
         })
     }
 

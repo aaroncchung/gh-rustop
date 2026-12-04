@@ -35,7 +35,12 @@ pub fn dispatch(args: &[String]) -> Option<i32> {
     }
     // 2. Askpass: exactly one argument that isn't a subcommand, with the
     //    marker variable (hooks and editors inherit it, hence the checks).
-    if std::env::var("GH_RUSTOP_ASKPASS").as_deref() == Ok("1") && args.len() == 2 && !SUBCOMMANDS.contains(&args[1].as_str()) && !args[1].starts_with("x-github-client:") && args[1] != "open" {
+    if std::env::var("GH_RUSTOP_ASKPASS").as_deref() == Ok("1")
+        && args.len() == 2
+        && !SUBCOMMANDS.contains(&args[1].as_str())
+        && !args[1].starts_with("x-github-client:")
+        && args[1] != "open"
+    {
         return Some(askpass(&args[1]));
     }
     None
@@ -92,10 +97,7 @@ fn git_dir() -> Option<PathBuf> {
 }
 
 fn comment_string() -> String {
-    git_output(&["config", "core.commentString"])
-        .or_else(|| git_output(&["config", "core.commentChar"]))
-        .filter(|c| c != "auto")
-        .unwrap_or_else(|| "#".into())
+    git_output(&["config", "core.commentString"]).or_else(|| git_output(&["config", "core.commentChar"])).filter(|c| c != "auto").unwrap_or_else(|| "#".into())
 }
 
 fn editor(file: &Path) -> i32 {

@@ -61,14 +61,8 @@ pub fn parse_line(line: &str) -> Option<Progress> {
         let (a, b) = inner.split_once('/')?;
         let done: u64 = a.trim().parse().ok()?;
         let total: u64 = b.trim().parse().ok()?;
-        let pct = if total > 0 { (done * 100 / total) as u8 } else { 0 };
-        return Some(Progress {
-            phase: "Rebasing".into(),
-            done: Some(done),
-            total: Some(total),
-            percent: Some(pct),
-            overall: Some(pct),
-        });
+        let pct = (done * 100).checked_div(total).unwrap_or(0) as u8;
+        return Some(Progress { phase: "Rebasing".into(), done: Some(done), total: Some(total), percent: Some(pct), overall: Some(pct) });
     }
     let (phase, rest) = line.split_once(':').map(|(a, b)| (a.to_string(), b))?;
     let (phase, rest) = if phase == "remote" {
@@ -94,10 +88,9 @@ pub fn parse_line(line: &str) -> Option<Progress> {
                 }
             }
         }
-    } else if let Some(n) = rest.split(',').next().and_then(|n| n.trim().parse::<u64>().ok()) {
-        done = Some(n);
     } else {
-        return None;
+        let n = rest.split(',').next().and_then(|n| n.trim().parse::<u64>().ok())?;
+        done = Some(n);
     }
     let phase_trim = phase.trim().to_string();
     let overall = PHASES.iter().find(|(p, _, _)| phase_trim.starts_with(p)).map(|(_, start, width)| {

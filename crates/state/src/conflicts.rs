@@ -189,12 +189,7 @@ impl Engine {
                 if tool.is_none() {
                     return Err(ops::not_supported("No merge tool is configured (merge.tool)."));
                 }
-                ctx.runner
-                    .cmd(ctx.wd())
-                    .args(["mergetool", "--no-prompt", "--"])
-                    .arg(gh_rustop_git::runner::literal_pathspec(&path))
-                    .run()
-                    .await?;
+                ctx.runner.cmd(ctx.wd()).args(["mergetool", "--no-prompt", "--"]).arg(gh_rustop_git::runner::literal_pathspec(&path)).run().await?;
                 Ok(())
             },
             |e, r| {

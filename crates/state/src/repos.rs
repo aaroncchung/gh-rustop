@@ -110,11 +110,7 @@ impl Engine {
                 let _ = discarded;
                 let entries: Vec<RepoEntry> = repos
                     .into_iter()
-                    .map(|r| RepoEntry {
-                        missing: !r.path.is_dir(),
-                        summary: summaries.get(&r.id).cloned().unwrap_or_default(),
-                        record: r,
-                    })
+                    .map(|r| RepoEntry { missing: !r.path.is_dir(), summary: summaries.get(&r.id).cloned().unwrap_or_default(), record: r })
                     .collect();
                 let editors = launch::detect_editors();
                 let terminals = launch::detect_terminals();
@@ -252,7 +248,7 @@ impl Engine {
                     if !e.state.repos.iter().any(|x| x.record.id == id) {
                         let mut v = (*e.state.repos).clone();
                         v.push(RepoEntry { record: rec, summary: RepoSummary::default(), missing: false });
-                        v.sort_by(|a, b| a.record.name.to_lowercase().cmp(&b.record.name.to_lowercase()));
+                        v.sort_by_key(|a| a.record.name.to_lowercase());
                         e.state.repos = Arc::new(v);
                     }
                     if select {
@@ -312,11 +308,7 @@ impl Engine {
         self.spawn_blocking(
             move || {
                 let _ = store.remove_repo(id);
-                if move_to_trash {
-                    launch::move_to_trash(&entry.record.path).map_err(|e| e.to_string())
-                } else {
-                    Ok(())
-                }
+                if move_to_trash { launch::move_to_trash(&entry.record.path).map_err(|e| e.to_string()) } else { Ok(()) }
             },
             |e, r| {
                 if let Err(msg) = r {
@@ -354,7 +346,10 @@ impl Engine {
         self.spawn_blocking(
             move || -> Result<(RepoPaths, Option<repo::FormatProblem>), GitError> {
                 if !path.is_dir() {
-                    return Err(GitError::new(gh_rustop_git::GitErrorKind::NotARepository, format!("{} can't be found. It may have been moved or deleted.", path.display())));
+                    return Err(GitError::new(
+                        gh_rustop_git::GitErrorKind::NotARepository,
+                        format!("{} can't be found. It may have been moved or deleted.", path.display()),
+                    ));
                 }
                 let paths = repo::open(&path)?;
                 commit::cleanup_temp_indexes(&paths.git_dir);
@@ -438,17 +433,14 @@ impl Engine {
                 let mut scans = Vec::new();
                 if op.is_some() {
                     for f in status.files.iter().filter(|f| f.conflict.is_some()) {
-                        let res = conflict::scan_conflicted_file(&runner, &paths.workdir, &f.path)
-                            .await
-                            .unwrap_or(gh_rustop_git::conflict::Resolution::Unresolved);
+                        let res =
+                            conflict::scan_conflicted_file(&runner, &paths.workdir, &f.path).await.unwrap_or(gh_rustop_git::conflict::Resolution::Unresolved);
                         scans.push((f.path.clone(), res, f.conflict.map(|c| c.is_delete_modify()).unwrap_or(false)));
                     }
                 }
                 let other = match &op {
                     Some(OperationKind::Merge { merge_head }) => name_rev(&runner, &paths.workdir, merge_head).await,
-                    Some(OperationKind::Rebase { stopped_at: Some(s), .. }) => {
-                        gh_rustop_git::history::commit_info(&paths, s).ok().map(|c| c.summary)
-                    }
+                    Some(OperationKind::Rebase { stopped_at: Some(s), .. }) => gh_rustop_git::history::commit_info(&paths, s).ok().map(|c| c.summary),
                     Some(OperationKind::CherryPick { head }) => gh_rustop_git::history::commit_info(&paths, head).ok().map(|c| c.summary),
                     _ => None,
                 };
@@ -502,11 +494,8 @@ impl Engine {
         r.status_loaded = true;
         // Conflicts.
         r.conflicts = op.map(|op| {
-            let prev: HashMap<String, bool> = r
-                .conflicts
-                .as_ref()
-                .map(|c| c.files.iter().map(|f| (f.path.clone(), f.marked_resolved)).collect())
-                .unwrap_or_default();
+            let prev: HashMap<String, bool> =
+                r.conflicts.as_ref().map(|c| c.files.iter().map(|f| (f.path.clone(), f.marked_resolved)).collect()).unwrap_or_default();
             let sides = conflict::side_names(&op, r.head.as_ref().and_then(|h| h.branch()), other.as_deref());
             ConflictState {
                 files: scans
@@ -532,10 +521,7 @@ impl Engine {
             let key = "staged_notice";
             if self.store.answer(repo_id, key).ok().flatten().is_none() {
                 let _ = self.store.set_answer(repo_id, key, Some("1"));
-                self.notice(
-                    "gh-rustop commits what's checked. Changes you staged elsewhere stay staged but aren't included unless they're checked.",
-                    vec![],
-                );
+                self.notice("gh-rustop commits what's checked. Changes you staged elsewhere stay staged but aren't included unless they're checked.", vec![]);
             }
         }
         // Reload the open diff (selection survives only while unchanged).
@@ -765,11 +751,7 @@ impl Engine {
             self.watcher = None;
             return;
         };
-        let conflict_files: Vec<PathBuf> = r
-            .conflicts
-            .as_ref()
-            .map(|c| c.files.iter().map(|f| r.paths.workdir.join(&f.path)).collect())
-            .unwrap_or_default();
+        let conflict_files: Vec<PathBuf> = r.conflicts.as_ref().map(|c| c.files.iter().map(|f| r.paths.workdir.join(&f.path)).collect()).unwrap_or_default();
         let tx = self.tx.clone();
         let pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
         match crate::watch::RepoWatcher::start(&r.paths, &conflict_files, move || {
@@ -794,11 +776,7 @@ impl Engine {
     /// Re-arms the watcher when the set of conflicted files changes.
     fn update_conflict_watch(&mut self) {
         let Some(r) = self.repo() else { return };
-        let want: Vec<PathBuf> = r
-            .conflicts
-            .as_ref()
-            .map(|c| c.files.iter().map(|f| r.paths.workdir.join(&f.path)).collect())
-            .unwrap_or_default();
+        let want: Vec<PathBuf> = r.conflicts.as_ref().map(|c| c.files.iter().map(|f| r.paths.workdir.join(&f.path)).collect()).unwrap_or_default();
         let have = self.watcher.as_ref().map(|w| w.conflict_files.clone());
         if have.is_some() && have.as_ref() != Some(&want) {
             self.start_watching();
@@ -835,10 +813,7 @@ impl Engine {
                 if !files.is_empty() {
                     let paths = repo::open(&p2)?;
                     let req = commit::CommitRequest {
-                        files: files
-                            .iter()
-                            .map(|f| commit::FileSelection { path: f.clone(), old_path: None, selection: commit::Selection::All })
-                            .collect(),
+                        files: files.iter().map(|f| commit::FileSelection { path: f.clone(), old_path: None, selection: commit::Selection::All }).collect(),
                         message: "Initial commit".into(),
                         amend: false,
                         co_authors: vec![],
@@ -1035,13 +1010,18 @@ impl Engine {
     }
 
     pub fn write_commit_graph(&mut self) {
-        self.run_op("Writing commit-graph", Default::default(), |ctx| async move { ops::write_commit_graph(&ctx.runner, ctx.wd()).await }, |e, r| match r {
-            Ok(()) => {
-                e.toast("History will load faster from now on");
-                e.on_head_changed();
-            }
-            Err(err) => e.error("Couldn't write the commit-graph", &err),
-        });
+        self.run_op(
+            "Writing commit-graph",
+            Default::default(),
+            |ctx| async move { ops::write_commit_graph(&ctx.runner, ctx.wd()).await },
+            |e, r| match r {
+                Ok(()) => {
+                    e.toast("History will load faster from now on");
+                    e.on_head_changed();
+                }
+                Err(err) => e.error("Couldn't write the commit-graph", &err),
+            },
+        );
     }
 
     pub fn load_discards(&mut self) {
@@ -1071,10 +1051,8 @@ impl Engine {
                         std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
                     }
                     if dst.exists() {
-                        let keep = dst.with_file_name(format!(
-                            "{}.before-restore",
-                            dst.file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default()
-                        ));
+                        let keep =
+                            dst.with_file_name(format!("{}.before-restore", dst.file_name().map(|x| x.to_string_lossy().into_owned()).unwrap_or_default()));
                         std::fs::rename(&dst, &keep).map_err(|e| e.to_string())?;
                     }
                     std::fs::copy(&src, &dst).map_err(|e| e.to_string())?;
@@ -1110,7 +1088,7 @@ impl Engine {
                         Some(gh_rustop_git::backup::Backup { id: bid, action, refs: serde_json::from_str(&refs_json).ok()?, created_at: created })
                     })
                     .collect();
-                v.sort_by(|a, b| b.created_at.cmp(&a.created_at));
+                v.sort_by_key(|d| std::cmp::Reverse(d.created_at));
                 // Prune: 30 days or more than 50 per repo (§9.3).
                 for pid in gh_rustop_git::backup::to_prune(&v, now(), 30 * 86400, 50) {
                     if let Some(b) = v.iter().find(|b| b.id == pid) {

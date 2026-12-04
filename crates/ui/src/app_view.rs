@@ -426,7 +426,7 @@ impl AppView {
         self.send(Action::Commit { summary, description, amend: self.amend, co_authors: self.co_authors.clone() });
     }
 
-pub fn pick_folder(
+    pub fn pick_folder(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -535,7 +535,9 @@ pub fn pick_folder(
         let Some(r) = self.repo() else { return div().into_any_element() };
         let info = r.current_branch_info();
         let (label, action): (String, Action) = match info {
-            None if r.current_branch().is_some() && r.head.as_ref().map(|h| !h.is_unborn()).unwrap_or(false) => ("Publish branch".into(), Action::PublishBranch),
+            None if r.current_branch().is_some() && r.head.as_ref().map(|h| !h.is_unborn()).unwrap_or(false) => {
+                ("Publish branch".into(), Action::PublishBranch)
+            }
             None => ("Fetch".into(), Action::Fetch),
             Some(b) if b.upstream.is_none() => ("Publish branch".into(), Action::PublishBranch),
             Some(b) if b.behind > 0 && b.ahead > 0 => (format!("Pull ↓{} ↑{}", b.behind, b.ahead), Action::Pull),
@@ -570,13 +572,14 @@ pub fn pick_folder(
                 None => "Git wasn't found. Install Git, or set its path in Settings › Git.".to_string(),
             };
             col = col.child(
-                banner("git-missing".into(), t.danger.opacity(0.15)).child(div().flex_1().child(msg)).child(
-                    Button::new("recheck-git").xsmall().label("Check again").on_click(cx.listener(|this, _, _, _| this.send(Action::RecheckGit))),
-                ),
+                banner("git-missing".into(), t.danger.opacity(0.15))
+                    .child(div().flex_1().child(msg))
+                    .child(Button::new("recheck-git").xsmall().label("Check again").on_click(cx.listener(|this, _, _, _| this.send(Action::RecheckGit)))),
             );
         }
         if let Some(e) = &s.settings_error {
-            col = col.child(banner("settings-error".into(), t.warning.opacity(0.15)).child(format!("settings.toml couldn't be read, so defaults are used: {e}")));
+            col =
+                col.child(banner("settings-error".into(), t.warning.opacity(0.15)).child(format!("settings.toml couldn't be read, so defaults are used: {e}")));
         }
         if s.links_disabled_notice {
             col = col.child(
@@ -603,7 +606,13 @@ pub fn pick_folder(
                             .child(div().font_weight(FontWeight::SEMIBOLD).child(e.title.clone()))
                             .child(div().flex_1().child(e.message.clone()))
                             .when_some(fix.and_then(|f| self.fix_button(id, f, cx)), |el, b| el.child(b))
-                            .child(Button::new(("dismiss-err", id as usize)).ghost().xsmall().label("✕").on_click(cx.listener(move |this, _, _, _| this.send(Action::DismissError(id))))),
+                            .child(
+                                Button::new(("dismiss-err", id as usize))
+                                    .ghost()
+                                    .xsmall()
+                                    .label("✕")
+                                    .on_click(cx.listener(move |this, _, _, _| this.send(Action::DismissError(id)))),
+                            ),
                     )
                     .when_some(output, |el, out| {
                         el.child(
@@ -629,7 +638,13 @@ pub fn pick_folder(
                     this.send(Action::DismissNotice(id));
                 })));
             }
-            row = row.child(Button::new(("dismiss-notice", id as usize)).ghost().xsmall().label("✕").on_click(cx.listener(move |this, _, _, _| this.send(Action::DismissNotice(id)))));
+            row = row.child(
+                Button::new(("dismiss-notice", id as usize))
+                    .ghost()
+                    .xsmall()
+                    .label("✕")
+                    .on_click(cx.listener(move |this, _, _, _| this.send(Action::DismissNotice(id)))),
+            );
             col = col.child(row);
         }
         if let Some(r) = s.repo.as_deref() {
@@ -652,13 +667,14 @@ pub fn pick_folder(
                 );
             }
             if r.status.branch.head.is_none() && r.head.as_ref().map(|h| h.branch().is_none()).unwrap_or(false) && r.conflicts.is_none() {
-                col = col.child(
-                    banner("detached".into(), t.warning.opacity(0.12))
-                        .child(div().flex_1().child("You're not on a branch (detached HEAD). New commits won't belong to any branch."))
-                        .child(Button::new("detached-new").xsmall().label("Create branch").on_click(cx.listener(|this, _, window, cx| {
-                            this.open_modal(Modal::CreateBranch { from_current: true, start: None }, window, cx)
-                        }))),
-                );
+                col =
+                    col.child(
+                        banner("detached".into(), t.warning.opacity(0.12))
+                            .child(div().flex_1().child("You're not on a branch (detached HEAD). New commits won't belong to any branch."))
+                            .child(Button::new("detached-new").xsmall().label("Create branch").on_click(
+                                cx.listener(|this, _, window, cx| this.open_modal(Modal::CreateBranch { from_current: true, start: None }, window, cx)),
+                            )),
+                    );
             }
         }
         col
@@ -712,8 +728,16 @@ pub fn pick_folder(
             .bg(t.warning.opacity(0.15))
             .text_sm()
             .child(div().flex_1().child(text))
-            .when(c.op.supports_skip(), |el| el.child(Button::new("op-skip").xsmall().label("Skip").on_click(cx.listener(|this, _, _, _| this.send(Action::SkipOperation)))))
-            .child(Button::new("op-abort").xsmall().danger().label("Abort").on_click(cx.listener(|this, _, window, cx| this.open_modal(Modal::ConfirmAbort, window, cx))))
+            .when(c.op.supports_skip(), |el| {
+                el.child(Button::new("op-skip").xsmall().label("Skip").on_click(cx.listener(|this, _, _, _| this.send(Action::SkipOperation))))
+            })
+            .child(
+                Button::new("op-abort")
+                    .xsmall()
+                    .danger()
+                    .label("Abort")
+                    .on_click(cx.listener(|this, _, window, cx| this.open_modal(Modal::ConfirmAbort, window, cx))),
+            )
             .child(
                 Button::new("op-continue")
                     .xsmall()
@@ -777,11 +801,19 @@ pub fn pick_folder(
             .child(
                 h_flex()
                     .gap_2()
-                    .child(Button::new("empty-add").label("Add local repository…").on_click(cx.listener(|this, _, window, cx| {
-                        this.pick_folder(window, cx, "Add repository", |v, p, _, _| v.send(Action::AddLocalRepo(p)))
-                    })))
-                    .child(Button::new("empty-clone").label("Clone repository…").on_click(cx.listener(|this, _, window, cx| this.open_modal(Modal::Clone, window, cx))))
-                    .child(Button::new("empty-new").label("New repository…").on_click(cx.listener(|this, _, window, cx| this.open_modal(Modal::CreateRepo, window, cx)))),
+                    .child(Button::new("empty-add").label("Add local repository…").on_click(
+                        cx.listener(|this, _, window, cx| this.pick_folder(window, cx, "Add repository", |v, p, _, _| v.send(Action::AddLocalRepo(p)))),
+                    ))
+                    .child(
+                        Button::new("empty-clone")
+                            .label("Clone repository…")
+                            .on_click(cx.listener(|this, _, window, cx| this.open_modal(Modal::Clone, window, cx))),
+                    )
+                    .child(
+                        Button::new("empty-new")
+                            .label("New repository…")
+                            .on_click(cx.listener(|this, _, window, cx| this.open_modal(Modal::CreateRepo, window, cx))),
+                    ),
             )
             .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Tip: drop a folder onto this window to add it."))
     }
@@ -879,20 +911,15 @@ impl Render for AppView {
             }))
             .child(TitleBar::new().child(self.render_title_bar(window, cx)))
             .child(
-                h_flex()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .when(self.sidebar_open, |el| el.child(self.render_sidebar(window, cx)))
-                    .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .h_full()
-                            .child(self.render_banners(cx))
-                            .when(has_repo, |el| el.child(self.render_tabs(cx)))
-                            .child(div().flex_1().min_h_0().child(main)),
-                    ),
+                h_flex().flex_1().min_h_0().w_full().when(self.sidebar_open, |el| el.child(self.render_sidebar(window, cx))).child(
+                    v_flex()
+                        .flex_1()
+                        .min_w_0()
+                        .h_full()
+                        .child(self.render_banners(cx))
+                        .when(has_repo, |el| el.child(self.render_tabs(cx)))
+                        .child(div().flex_1().min_h_0().child(main)),
+                ),
             )
             .child(self.render_toasts(cx))
             .children(modal)

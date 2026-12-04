@@ -1,8 +1,8 @@
 //! The Pull requests tab (F7): open PRs of the repository's GitHub base,
 //! with checks and checkout.
 
-use gh_rustop_state::gh::{CheckState, PullRequest};
 use gh_rustop_state::Action;
+use gh_rustop_state::gh::{CheckState, PullRequest};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::button::{Button, ButtonVariants};
@@ -55,10 +55,25 @@ impl AppView {
             }))
             .when_some(prs.fetched_at, |el, f| {
                 let s = f.elapsed().as_secs();
-                el.child(div().text_xs().text_color(t.muted_foreground).child(if s < 60 { "updated just now".to_string() } else { format!("updated {}m ago", s / 60) }))
+                el.child(div().text_xs().text_color(t.muted_foreground).child(if s < 60 {
+                    "updated just now".to_string()
+                } else {
+                    format!("updated {}m ago", s / 60)
+                }))
             })
-            .child(Button::new("pr-refresh").ghost().xsmall().label(if prs.loading { "Refreshing…" } else { "Refresh" }).disabled(prs.loading).on_click(cx.listener(|this, _, _, _| this.send(Action::RefreshPullRequests))))
-            .when(r.is_github, |el| el.child(Button::new("pr-create").xsmall().label("Create pull request").on_click(cx.listener(|this, _, _, _| this.send(Action::CreatePullRequest)))));
+            .child(
+                Button::new("pr-refresh")
+                    .ghost()
+                    .xsmall()
+                    .label(if prs.loading { "Refreshing…" } else { "Refresh" })
+                    .disabled(prs.loading)
+                    .on_click(cx.listener(|this, _, _, _| this.send(Action::RefreshPullRequests))),
+            )
+            .when(r.is_github, |el| {
+                el.child(
+                    Button::new("pr-create").xsmall().label("Create pull request").on_click(cx.listener(|this, _, _, _| this.send(Action::CreatePullRequest))),
+                )
+            });
         let body: AnyElement = if !r.is_github {
             self.pr_message("This repository isn't on GitHub.", cx)
         } else if !signed_in {
@@ -130,7 +145,11 @@ impl AppView {
                             .child(format!(
                                 "{} · {} → {}{}",
                                 pr.author.clone().unwrap_or_default(),
-                                pr.head_owner.as_ref().filter(|_| pr.is_cross_repository).map(|o| format!("{o}:{}", pr.head_ref)).unwrap_or_else(|| pr.head_ref.clone()),
+                                pr.head_owner
+                                    .as_ref()
+                                    .filter(|_| pr.is_cross_repository)
+                                    .map(|o| format!("{o}:{}", pr.head_ref))
+                                    .unwrap_or_else(|| pr.head_ref.clone()),
                                 pr.base_ref,
                                 if current { " · checked out" } else { "" }
                             ))
@@ -138,10 +157,23 @@ impl AppView {
                     ),
             )
             .when(!badge.is_empty(), |el| {
-                el.child(Button::new(("pr-checks", n as usize)).ghost().xsmall().label(badge).text_color(badge_color).on_click(cx.listener(move |this, _, w, cx| this.open_modal(Modal::Checks { number: n }, w, cx))))
+                el.child(
+                    Button::new(("pr-checks", n as usize))
+                        .ghost()
+                        .xsmall()
+                        .label(badge)
+                        .text_color(badge_color)
+                        .on_click(cx.listener(move |this, _, w, cx| this.open_modal(Modal::Checks { number: n }, w, cx))),
+                )
             })
             .child(Button::new(("pr-web", n as usize)).ghost().xsmall().label("Open").on_click(move |_, _, cx| cx.open_url(&url)))
-            .child(Button::new(("pr-checkout", n as usize)).xsmall().label(if current { "Checked out" } else { "Check out" }).disabled(current || busy).on_click(cx.listener(move |this, _, _, _| this.send(Action::CheckoutPullRequest(n)))))
+            .child(
+                Button::new(("pr-checkout", n as usize))
+                    .xsmall()
+                    .label(if current { "Checked out" } else { "Check out" })
+                    .disabled(current || busy)
+                    .on_click(cx.listener(move |this, _, _, _| this.send(Action::CheckoutPullRequest(n)))),
+            )
             .into_any_element()
     }
 }

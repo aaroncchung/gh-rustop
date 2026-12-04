@@ -363,7 +363,12 @@ mod tests {
         let InstanceRole::Primary(p) = first else { panic!("expected primary") };
         let (tx, rx) = std::sync::mpsc::channel();
         p.serve(move |l| tx.send(l).unwrap());
-        let launch = ForwardedLaunch { argv: vec!["x-github-client://openRepo/https://github.com/o/r".into()], cwd: "/".into(), activation_token: Some("tok".into()), pid: 2 };
+        let launch = ForwardedLaunch {
+            argv: vec!["x-github-client://openRepo/https://github.com/o/r".into()],
+            cwd: "/".into(),
+            activation_token: Some("tok".into()),
+            pid: 2,
+        };
         let started = Instant::now();
         match acquire_or_forward(&launch).unwrap() {
             InstanceRole::Forwarded => {}

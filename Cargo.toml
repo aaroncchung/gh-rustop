@@ -47,6 +47,15 @@ tempfile = "3"
 proptest = "1"
 libc = "0.2"
 
+[workspace.lints.clippy]
+# GitError carries Git's output for the error banner; boxing it everywhere
+# would add noise for no measurable gain.
+result_large_err = "allow"
+# Nested `if let` reads better than long let-chains in the UI code.
+collapsible_if = "allow"
+too_many_arguments = "allow"
+type_complexity = "allow"
+
 [profile.release]
 lto = "fat"
 codegen-units = 1

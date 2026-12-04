@@ -77,10 +77,7 @@ impl AppView {
     }
 
     pub fn render_changes_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let left = v_flex()
-            .size_full()
-            .child(self.render_file_list(window, cx))
-            .child(self.render_commit_box(window, cx));
+        let left = v_flex().size_full().child(self.render_file_list(window, cx)).child(self.render_commit_box(window, cx));
         let has_files = self.repo().map(|r| !r.status.files.is_empty()).unwrap_or(false);
         let right: AnyElement = if has_files { self.render_diff(DiffSource::Changes, window, cx) } else { self.render_no_changes(cx).into_any_element() };
         h_resizable("changes-split")
@@ -105,7 +102,12 @@ impl AppView {
                 .border_1()
                 .border_color(t.border)
                 .rounded(t.radius)
-                .child(v_flex().flex_1().child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(title)).child(div().text_xs().text_color(t.muted_foreground).child(detail)))
+                .child(
+                    v_flex()
+                        .flex_1()
+                        .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(title))
+                        .child(div().text_xs().text_color(t.muted_foreground).child(detail)),
+                )
                 .child(button)
         };
         v_flex()
@@ -114,18 +116,45 @@ impl AppView {
             .justify_center()
             .gap_3()
             .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("No local changes"))
-            .when(stash, |el| el.child(div().text_sm().text_color(t.muted_foreground).child("You have stashed changes on this branch — restore them from the left.")))
+            .when(stash, |el| {
+                el.child(div().text_sm().text_color(t.muted_foreground).child("You have stashed changes on this branch — restore them from the left."))
+            })
             .when(no_upstream, |el| {
-                el.child(card("c-publish", "Publish your branch".into(), "Share it on the remote so others can see it.", Button::new("cb-publish").primary().small().label("Publish branch").on_click(cx.listener(|this, _, _, _| this.send(Action::PublishBranch)))))
+                el.child(card(
+                    "c-publish",
+                    "Publish your branch".into(),
+                    "Share it on the remote so others can see it.",
+                    Button::new("cb-publish").primary().small().label("Publish branch").on_click(cx.listener(|this, _, _, _| this.send(Action::PublishBranch))),
+                ))
             })
             .when(ahead > 0 && !no_upstream, |el| {
-                el.child(card("c-push", format!("Push {ahead} commit(s)"), "Your branch has commits the remote doesn't.", Button::new("cb-push").primary().small().label("Push").on_click(cx.listener(|this, _, _, _| this.send(Action::Push)))))
+                el.child(card(
+                    "c-push",
+                    format!("Push {ahead} commit(s)"),
+                    "Your branch has commits the remote doesn't.",
+                    Button::new("cb-push").primary().small().label("Push").on_click(cx.listener(|this, _, _, _| this.send(Action::Push))),
+                ))
             })
             .when(is_github && !has_pr && !no_upstream, |el| {
-                el.child(card("c-pr", "Create a pull request".into(), "Opens GitHub to propose these changes.", Button::new("cb-pr").small().label("Create pull request").on_click(cx.listener(|this, _, _, _| this.send(Action::CreatePullRequest)))))
+                el.child(card(
+                    "c-pr",
+                    "Create a pull request".into(),
+                    "Opens GitHub to propose these changes.",
+                    Button::new("cb-pr").small().label("Create pull request").on_click(cx.listener(|this, _, _, _| this.send(Action::CreatePullRequest))),
+                ))
             })
-            .child(card("c-editor", "Open the repository in your editor".into(), "", Button::new("cb-editor").small().label("Open in editor").on_click(cx.listener(|this, _, _, _| this.send(Action::OpenInEditor(None))))))
-            .child(card("c-files", "View the files".into(), "", Button::new("cb-files").small().label("Show in file manager").on_click(cx.listener(|this, _, _, _| this.send(Action::ShowInFileManager(None))))))
+            .child(card(
+                "c-editor",
+                "Open the repository in your editor".into(),
+                "",
+                Button::new("cb-editor").small().label("Open in editor").on_click(cx.listener(|this, _, _, _| this.send(Action::OpenInEditor(None)))),
+            ))
+            .child(card(
+                "c-files",
+                "View the files".into(),
+                "",
+                Button::new("cb-files").small().label("Show in file manager").on_click(cx.listener(|this, _, _, _| this.send(Action::ShowInFileManager(None)))),
+            ))
     }
 
     fn render_file_list(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -181,7 +210,15 @@ impl AppView {
                     )
                     .child(div().flex_1().child(if n == 1 { "1 changed file".to_string() } else { format!("{n} changed files") }))
                     .when(n > 0, |el| {
-                        el.child(Button::new("stash-all").ghost().xsmall().label("Stash").tooltip("Stash all changes (Ctrl+Shift+S)").disabled(busy).on_click(cx.listener(|this, _, _, _| this.send(Action::StashAll))))
+                        el.child(
+                            Button::new("stash-all")
+                                .ghost()
+                                .xsmall()
+                                .label("Stash")
+                                .tooltip("Stash all changes (Ctrl+Shift+S)")
+                                .disabled(busy)
+                                .on_click(cx.listener(|this, _, _, _| this.send(Action::StashAll))),
+                        )
                     }),
             )
             .child(
@@ -207,8 +244,22 @@ impl AppView {
                         .bg(t.secondary)
                         .text_sm()
                         .child(div().flex_1().child(format!("Stashed changes · {}", util::relative_time(s.time))))
-                        .child(Button::new("stash-restore").xsmall().primary().label("Restore").disabled(busy).on_click(cx.listener(|this, _, _, _| this.send(Action::RestoreBranchStash))))
-                        .child(Button::new("stash-discard").xsmall().ghost().label("Discard").tooltip("A backup is kept").on_click(cx.listener(|this, _, _, _| this.send(Action::DiscardBranchStash)))),
+                        .child(
+                            Button::new("stash-restore")
+                                .xsmall()
+                                .primary()
+                                .label("Restore")
+                                .disabled(busy)
+                                .on_click(cx.listener(|this, _, _, _| this.send(Action::RestoreBranchStash))),
+                        )
+                        .child(
+                            Button::new("stash-discard")
+                                .xsmall()
+                                .ghost()
+                                .label("Discard")
+                                .tooltip("A backup is kept")
+                                .on_click(cx.listener(|this, _, _, _| this.send(Action::DiscardBranchStash))),
+                        ),
                 )
             })
             .into_any_element()
@@ -292,15 +343,22 @@ impl AppView {
                     } else {
                         let (a, b, c) = (p.clone(), p.clone(), p.clone());
                         menu = menu
-                            .item(PopupMenuItem::new(format!("Use {}", s.ours)).on_click(on_menu(&view, move |v, _, _| v.send(Action::UseSide { path: a.clone(), ours: true }))))
-                            .item(PopupMenuItem::new(format!("Use {}", s.theirs)).on_click(on_menu(&view, move |v, _, _| v.send(Action::UseSide { path: b.clone(), ours: false }))))
+                            .item(
+                                PopupMenuItem::new(format!("Use {}", s.ours))
+                                    .on_click(on_menu(&view, move |v, _, _| v.send(Action::UseSide { path: a.clone(), ours: true }))),
+                            )
+                            .item(
+                                PopupMenuItem::new(format!("Use {}", s.theirs))
+                                    .on_click(on_menu(&view, move |v, _, _| v.send(Action::UseSide { path: b.clone(), ours: false }))),
+                            )
                             .item(PopupMenuItem::new("Open in merge tool").on_click(on_menu(&view, move |v, _, _| v.send(Action::OpenMergeTool(c.clone())))));
                     }
                     let d = p.clone();
                     menu = menu
-                        .item(PopupMenuItem::new(if marked { "Mark as unresolved" } else { "Mark as resolved" }).on_click(on_menu(&view, move |v, _, _| {
-                            v.send(Action::MarkResolved { path: d.clone(), resolved: !marked })
-                        })))
+                        .item(
+                            PopupMenuItem::new(if marked { "Mark as unresolved" } else { "Mark as resolved" })
+                                .on_click(on_menu(&view, move |v, _, _| v.send(Action::MarkResolved { path: d.clone(), resolved: !marked }))),
+                        )
                         .separator();
                 }
             }
@@ -309,7 +367,10 @@ impl AppView {
             menu = menu
                 .item(PopupMenuItem::new("Discard changes…").on_click(on_menu(&view, move |v, w, cx| v.request_discard(vec![a.clone()], w, cx))))
                 .item(PopupMenuItem::new("Discard all changes…").on_click(on_menu(&view, move |v, w, cx| {
-                    let all = v.repo().map(|r| r.status.files.iter().filter(|f| f.kind != ChangeKind::Conflicted).map(|f| f.path.clone()).collect()).unwrap_or_default();
+                    let all = v
+                        .repo()
+                        .map(|r| r.status.files.iter().filter(|f| f.kind != ChangeKind::Conflicted).map(|f| f.path.clone()).collect())
+                        .unwrap_or_default();
                     v.request_discard(all, w, cx)
                 })))
                 .separator()
@@ -331,7 +392,11 @@ impl AppView {
         let Some(r) = self.repo() else { return div().into_any_element() };
         let t = cx.theme().clone();
         let branch = r.current_branch().unwrap_or("HEAD").to_string();
-        let any_checked = r.status.files.iter().any(|f| f.kind != ChangeKind::IndexOnly && f.kind != ChangeKind::Conflicted && r.file_sel(&f.path).is_checked() != Some(false));
+        let any_checked = r
+            .status
+            .files
+            .iter()
+            .any(|f| f.kind != ChangeKind::IndexOnly && f.kind != ChangeKind::Conflicted && r.file_sel(&f.path).is_checked() != Some(false));
         let summary_empty = self.summary.read(cx).value().trim().is_empty();
         let conflicts = r.conflicts.is_some();
         let busy = r.busy.is_some();
@@ -366,30 +431,43 @@ impl AppView {
             .child(Input::new(&self.summary))
             .child(Input::new(&self.description))
             .when(!co.is_empty(), |el| {
-                el.child(div().text_xs().text_color(t.muted_foreground).child(format!("Co-authored by {}", co.iter().map(|c| c.0.clone()).collect::<Vec<_>>().join(", "))))
+                el.child(
+                    div()
+                        .text_xs()
+                        .text_color(t.muted_foreground)
+                        .child(format!("Co-authored by {}", co.iter().map(|c| c.0.clone()).collect::<Vec<_>>().join(", "))),
+                )
             })
-            .when(protected, |el| el.child(div().text_xs().text_color(t.warning).child(format!("{branch} is protected on GitHub. You may not be able to push to it — consider a new branch."))))
+            .when(protected, |el| {
+                el.child(
+                    div()
+                        .text_xs()
+                        .text_color(t.warning)
+                        .child(format!("{branch} is protected on GitHub. You may not be able to push to it — consider a new branch.")),
+                )
+            })
             .child(
                 h_flex()
                     .gap_2()
-                    .child(
-                        Checkbox::new("amend")
-                            .label("Amend")
-                            .checked(self.amend)
-                            .on_click(cx.listener(|this, c: &bool, window, cx| {
-                                this.amend = *c;
-                                if *c && this.summary.read(cx).value().trim().is_empty() {
-                                    // Pre-fill with the last commit's message.
-                                    if let Some((s, b)) = this.last_commit_message() {
-                                        this.summary.update(cx, |st, cx| st.set_value(s, window, cx));
-                                        this.description.update(cx, |st, cx| st.set_value(b, window, cx));
-                                    }
-                                }
-                                cx.notify()
-                            })),
-                    )
+                    .child(Checkbox::new("amend").label("Amend").checked(self.amend).on_click(cx.listener(|this, c: &bool, window, cx| {
+                        this.amend = *c;
+                        if *c && this.summary.read(cx).value().trim().is_empty() {
+                            // Pre-fill with the last commit's message.
+                            if let Some((s, b)) = this.last_commit_message() {
+                                this.summary.update(cx, |st, cx| st.set_value(s, window, cx));
+                                this.description.update(cx, |st, cx| st.set_value(b, window, cx));
+                            }
+                        }
+                        cx.notify()
+                    })))
                     .child(div().flex_1())
-                    .child(Button::new("co-authors").ghost().xsmall().label("Co-authors…").on_click(cx.listener(|this, _, w, cx| this.open_modal(Modal::CoAuthors, w, cx)))),
+                    .child(
+                        Button::new("co-authors")
+                            .ghost()
+                            .xsmall()
+                            .label("Co-authors…")
+                            .on_click(cx.listener(|this, _, w, cx| this.open_modal(Modal::CoAuthors, w, cx))),
+                    ),
             )
             .child(
                 Button::new("commit")

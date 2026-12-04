@@ -17,13 +17,7 @@ pub async fn init(runner: &GitRunner, dir: &Path, default_branch: &str) -> Resul
 }
 
 /// Clones `url` into `dest`. Never call this without the user confirming (§9.1).
-pub async fn clone(
-    runner: &GitRunner,
-    url: &str,
-    dest: &Path,
-    progress: Option<ProgressFn>,
-    config: &[(&str, &str)],
-) -> Result<(), GitError> {
+pub async fn clone(runner: &GitRunner, url: &str, dest: &Path, progress: Option<ProgressFn>, config: &[(&str, &str)]) -> Result<(), GitError> {
     reject_option_like(url)?;
     let parent = dest.parent().ok_or_else(|| GitError::other("invalid destination"))?;
     std::fs::create_dir_all(parent)?;
@@ -53,14 +47,7 @@ pub async fn is_valid_branch_name(runner: &GitRunner, name: &str) -> bool {
     if name.is_empty() || name.starts_with('-') {
         return false;
     }
-    runner
-        .cmd(std::env::temp_dir())
-        .arg("check-ref-format")
-        .arg(format!("refs/heads/{name}"))
-        .ok_codes(&[0])
-        .run()
-        .await
-        .is_ok()
+    runner.cmd(std::env::temp_dir()).arg("check-ref-format").arg(format!("refs/heads/{name}")).ok_codes(&[0]).run().await.is_ok()
 }
 
 /// Pure-Rust approximation of `check-ref-format` for instant UI feedback.
@@ -82,11 +69,7 @@ pub fn branch_name_ok(name: &str) -> bool {
 
 pub async fn create_branch(runner: &GitRunner, wd: &Path, name: &str, start: Option<&str>, checkout: bool) -> Result<(), GitError> {
     reject_option_like(name)?;
-    let mut cmd = if checkout {
-        runner.cmd(wd).args(["checkout", "-q", "-b"]).arg(name)
-    } else {
-        runner.cmd(wd).args(["branch", "--no-track"]).arg(name)
-    };
+    let mut cmd = if checkout { runner.cmd(wd).args(["checkout", "-q", "-b"]).arg(name) } else { runner.cmd(wd).args(["branch", "--no-track"]).arg(name) };
     if let Some(s) = start {
         reject_option_like(s)?;
         cmd = cmd.arg(s);
@@ -217,13 +200,7 @@ fn with_config(mut cmd: crate::runner::GitCommand, config: &[(String, String)]) 
     cmd
 }
 
-pub async fn fetch(
-    runner: &GitRunner,
-    wd: &Path,
-    remote: Option<&str>,
-    progress: Option<ProgressFn>,
-    config: &[(String, String)],
-) -> Result<(), GitError> {
+pub async fn fetch(runner: &GitRunner, wd: &Path, remote: Option<&str>, progress: Option<ProgressFn>, config: &[(String, String)]) -> Result<(), GitError> {
     let mut cmd = with_config(runner.cmd(wd), config).args(["fetch", "--progress", "--prune"]);
     match remote {
         Some(r) => {
@@ -357,12 +334,7 @@ pub struct StashEntry {
 }
 
 pub async fn stash_list(runner: &GitRunner, wd: &Path) -> Result<Vec<StashEntry>, GitError> {
-    let out = runner
-        .cmd(wd)
-        .args(["log", "-g", "--format=%H%x1f%gd%x1f%gs%x1f%ct%x1e", "refs/stash", "--"])
-        .ok_codes(&[0, 128])
-        .run()
-        .await?;
+    let out = runner.cmd(wd).args(["log", "-g", "--format=%H%x1f%gd%x1f%gs%x1f%ct%x1e", "refs/stash", "--"]).ok_codes(&[0, 128]).run().await?;
     if out.exit_code != 0 {
         return Ok(Vec::new());
     }
@@ -406,10 +378,7 @@ pub async fn stash_apply(runner: &GitRunner, wd: &Path, oid: &str) -> Result<(),
 /// Drops the entry whose commit is `oid`.
 pub async fn stash_drop(runner: &GitRunner, wd: &Path, oid: &str) -> Result<(), GitError> {
     let list = stash_list(runner, wd).await?;
-    let entry = list
-        .iter()
-        .find(|e| e.oid == oid)
-        .ok_or_else(|| GitError::other("That stash entry no longer exists."))?;
+    let entry = list.iter().find(|e| e.oid == oid).ok_or_else(|| GitError::other("That stash entry no longer exists."))?;
     runner.cmd(wd).args(["stash", "drop", "-q"]).arg(&entry.name).run().await?;
     Ok(())
 }
@@ -422,13 +391,7 @@ pub async fn stash_store(runner: &GitRunner, wd: &Path, oid: &str, message: &str
 
 /// Untracked files a `-u` stash would restore (its third parent's tree).
 pub async fn stash_untracked_files(runner: &GitRunner, wd: &Path, oid: &str) -> Result<Vec<String>, GitError> {
-    let out = runner
-        .cmd(wd)
-        .args(["ls-tree", "-r", "-z", "--name-only", "--full-tree"])
-        .arg(format!("{oid}^3"))
-        .ok_codes(&[0, 128])
-        .run()
-        .await?;
+    let out = runner.cmd(wd).args(["ls-tree", "-r", "-z", "--name-only", "--full-tree"]).arg(format!("{oid}^3")).ok_codes(&[0, 128]).run().await?;
     if out.exit_code != 0 {
         return Ok(Vec::new());
     }
@@ -438,8 +401,7 @@ pub async fn stash_untracked_files(runner: &GitRunner, wd: &Path, oid: &str) -> 
 /// Paths a stash changes (tracked part, relative to its base).
 pub async fn stash_paths(runner: &GitRunner, wd: &Path, oid: &str) -> Result<Vec<String>, GitError> {
     let out = runner.cmd(wd).args(["diff", "--name-only", "-z", "--no-renames"]).arg(format!("{oid}^1")).arg(oid).run().await?;
-    let mut v: Vec<String> =
-        out.stdout.split(|b| *b == 0).filter(|s| !s.is_empty()).map(|s| String::from_utf8_lossy(s).into_owned()).collect();
+    let mut v: Vec<String> = out.stdout.split(|b| *b == 0).filter(|s| !s.is_empty()).map(|s| String::from_utf8_lossy(s).into_owned()).collect();
     v.extend(stash_untracked_files(runner, wd, oid).await?);
     Ok(v)
 }
@@ -461,13 +423,7 @@ impl MergePreview {
 /// `git merge-tree --write-tree --name-only --messages -z HEAD <branch>` (§5.4).
 pub async fn merge_preview(runner: &GitRunner, wd: &Path, branch: &str) -> Result<MergePreview, GitError> {
     reject_option_like(branch)?;
-    let out = runner
-        .cmd(wd)
-        .args(["merge-tree", "--write-tree", "--name-only", "--messages", "-z", "HEAD"])
-        .arg(branch)
-        .ok_codes(&[0, 1])
-        .run()
-        .await?;
+    let out = runner.cmd(wd).args(["merge-tree", "--write-tree", "--name-only", "--messages", "-z", "HEAD"]).arg(branch).ok_codes(&[0, 1]).run().await?;
     let mut fields = out.stdout.split(|b| *b == 0).map(|s| String::from_utf8_lossy(s).into_owned());
     let tree = fields.next();
     let mut conflicted = Vec::new();
@@ -580,12 +536,7 @@ pub async fn discard_files(runner: &GitRunner, wd: &Path, files: &[FileChange], 
         }
     }
     if !remove_from_index.is_empty() {
-        runner
-            .cmd(wd)
-            .args(["rm", "--cached", "-q", "-r", "--ignore-unmatch", "-f"])
-            .pathspecs_stdin(&remove_from_index)
-            .run()
-            .await?;
+        runner.cmd(wd).args(["rm", "--cached", "-q", "-r", "--ignore-unmatch", "-f"]).pathspecs_stdin(&remove_from_index).run().await?;
     }
     if !restore.is_empty() {
         runner.cmd(wd).args(["checkout", "-q", "HEAD"]).pathspecs_stdin(&restore).run().await?;
@@ -679,12 +630,7 @@ pub async fn config_set(runner: &GitRunner, wd: &Path, scope: ConfigScope, key: 
 
 /// "Trust this folder" for dubious-ownership errors (§9.1), after confirming.
 pub async fn trust_folder(runner: &GitRunner, path: &Path) -> Result<(), GitError> {
-    runner
-        .cmd(std::env::temp_dir())
-        .args(["config", "--global", "--add", "safe.directory"])
-        .arg(path.to_string_lossy().replace('\\', "/"))
-        .run()
-        .await?;
+    runner.cmd(std::env::temp_dir()).args(["config", "--global", "--add", "safe.directory"]).arg(path.to_string_lossy().replace('\\', "/")).run().await?;
     Ok(())
 }
 
@@ -694,12 +640,7 @@ pub fn index_lock_path(paths: &RepoPaths) -> std::path::PathBuf {
 
 /// Checks out one side of a conflicted file.
 pub async fn checkout_side(runner: &GitRunner, wd: &Path, path: &str, ours: bool) -> Result<(), GitError> {
-    runner
-        .cmd(wd)
-        .args(["checkout", if ours { "--ours" } else { "--theirs" }, "--"])
-        .arg(literal_pathspec(path))
-        .run()
-        .await?;
+    runner.cmd(wd).args(["checkout", if ours { "--ours" } else { "--theirs" }, "--"]).arg(literal_pathspec(path)).run().await?;
     Ok(())
 }
 

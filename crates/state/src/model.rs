@@ -47,7 +47,12 @@ pub enum FileSel {
     All,
     None,
     /// Some lines, remembered while the diff is unchanged.
-    Lines { diff: Arc<FileDiff>, text: Arc<DiffText>, selected: Arc<Vec<bool>>, fingerprint: u64 },
+    Lines {
+        diff: Arc<FileDiff>,
+        text: Arc<DiffText>,
+        selected: Arc<Vec<bool>>,
+        fingerprint: u64,
+    },
 }
 
 impl FileSel {
@@ -173,11 +178,7 @@ pub struct ConflictState {
 
 impl ConflictState {
     pub fn unresolved(&self) -> Vec<&str> {
-        self.files
-            .iter()
-            .filter(|f| !f.marked_resolved && f.resolution != Resolution::MarkersGone)
-            .map(|f| f.path.as_str())
-            .collect()
+        self.files.iter().filter(|f| !f.marked_resolved && f.resolution != Resolution::MarkersGone).map(|f| f.path.as_str()).collect()
     }
 }
 
@@ -269,9 +270,7 @@ impl RepoState {
     pub fn pr_for_current_branch(&self) -> Option<&PullRequest> {
         let info = self.current_branch_info()?;
         let up_branch = info.upstream_branch.as_deref().unwrap_or(&info.name);
-        self.prs.list.iter().find(|p| {
-            p.head_ref == up_branch || (info.name.starts_with("pr/") && info.name == format!("pr/{}", p.number))
-        })
+        self.prs.list.iter().find(|p| p.head_ref == up_branch || (info.name.starts_with("pr/") && info.name == format!("pr/{}", p.number)))
     }
 }
 
@@ -338,7 +337,10 @@ pub enum SwitchTarget {
     Track(String, String),
     Detached(String),
     /// Cherry-pick onto another branch after switching.
-    CherryPickOnto { branch: String, oids: Vec<String> },
+    CherryPickOnto {
+        branch: String,
+        oids: Vec<String>,
+    },
 }
 
 #[derive(Debug, Clone, Default)]

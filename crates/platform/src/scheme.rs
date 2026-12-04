@@ -207,11 +207,9 @@ mod tests {
     fn edits_mimeapps() {
         let input = "[Default Applications]\nx-scheme-handler/x-github-client=gh-rustop.desktop;\ntext/plain=gedit.desktop;\n";
         let out = edit_mimeapps(input);
-        assert_eq!(
-            out,
-            "[Default Applications]\ntext/plain=gedit.desktop;\n\n[Removed Associations]\nx-scheme-handler/x-github-client=gh-rustop.desktop;\n"
-        );
-        let input2 = "[Default Applications]\nx-scheme-handler/x-github-client=github-desktop.desktop;gh-rustop.desktop;\n[Removed Associations]\ntext/x=y.desktop;\n";
+        assert_eq!(out, "[Default Applications]\ntext/plain=gedit.desktop;\n\n[Removed Associations]\nx-scheme-handler/x-github-client=gh-rustop.desktop;\n");
+        let input2 =
+            "[Default Applications]\nx-scheme-handler/x-github-client=github-desktop.desktop;gh-rustop.desktop;\n[Removed Associations]\ntext/x=y.desktop;\n";
         let out2 = edit_mimeapps(input2);
         assert!(out2.contains("x-scheme-handler/x-github-client=github-desktop.desktop;\n"));
         assert!(out2.ends_with("[Removed Associations]\ntext/x=y.desktop;\nx-scheme-handler/x-github-client=gh-rustop.desktop;\n"));

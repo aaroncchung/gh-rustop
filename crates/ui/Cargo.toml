@@ -17,3 +17,6 @@ toml.workspace = true
 chrono.workspace = true
 nucleo-matcher.workspace = true
 imagesize.workspace = true
+
+[lints]
+workspace = true

@@ -153,13 +153,9 @@ pub fn build_forward_patch(fd: &FileDiff, text: &DiffText, selected: &dyn Fn(usi
             let content = text.line_bytes(i);
             match l.kind {
                 LineKind::Context => lines.push(OutLine { prefix: Prefix::Ctx, content, no_nl: l.no_newline }),
-                LineKind::Delete if selected(i) => {
-                    lines.push(OutLine { prefix: Prefix::Del, content, no_nl: l.no_newline })
-                }
+                LineKind::Delete if selected(i) => lines.push(OutLine { prefix: Prefix::Del, content, no_nl: l.no_newline }),
                 LineKind::Delete => lines.push(OutLine { prefix: Prefix::Ctx, content, no_nl: l.no_newline }),
-                LineKind::Add if selected(i) => {
-                    lines.push(OutLine { prefix: Prefix::Add, content, no_nl: l.no_newline })
-                }
+                LineKind::Add if selected(i) => lines.push(OutLine { prefix: Prefix::Add, content, no_nl: l.no_newline }),
                 LineKind::Add | LineKind::HunkHeader => {}
             }
         }
@@ -191,13 +187,9 @@ pub fn build_reverse_patch(fd: &FileDiff, text: &DiffText, selected: &dyn Fn(usi
             let content = text.line_bytes(i);
             match l.kind {
                 LineKind::Context => lines.push(OutLine { prefix: Prefix::Ctx, content, no_nl: l.no_newline }),
-                LineKind::Add if selected(i) => {
-                    lines.push(OutLine { prefix: Prefix::Add, content, no_nl: l.no_newline })
-                }
+                LineKind::Add if selected(i) => lines.push(OutLine { prefix: Prefix::Add, content, no_nl: l.no_newline }),
                 LineKind::Add => lines.push(OutLine { prefix: Prefix::Ctx, content, no_nl: l.no_newline }),
-                LineKind::Delete if selected(i) => {
-                    lines.push(OutLine { prefix: Prefix::Del, content, no_nl: l.no_newline })
-                }
+                LineKind::Delete if selected(i) => lines.push(OutLine { prefix: Prefix::Del, content, no_nl: l.no_newline }),
                 LineKind::Delete | LineKind::HunkHeader => {}
             }
         }
@@ -433,15 +425,13 @@ mod tests {
     }
 
     fn content_strategy() -> impl Strategy<Value = Vec<u8>> {
-        (prop::collection::vec(prop::sample::select(vec!["a", "b", "c", "d\r", ""]), 0..8), any::<bool>()).prop_map(
-            |(lines, trailing)| {
-                let mut s = lines.join("\n");
-                if trailing && !lines.is_empty() {
-                    s.push('\n');
-                }
-                s.into_bytes()
-            },
-        )
+        (prop::collection::vec(prop::sample::select(vec!["a", "b", "c", "d\r", ""]), 0..8), any::<bool>()).prop_map(|(lines, trailing)| {
+            let mut s = lines.join("\n");
+            if trailing && !lines.is_empty() {
+                s.push('\n');
+            }
+            s.into_bytes()
+        })
     }
 
     proptest! {

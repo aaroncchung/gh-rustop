@@ -3,8 +3,8 @@
 
 use std::collections::BTreeMap;
 
-use gh_rustop_state::*;
 use gh_rustop_state::Action;
+use gh_rustop_state::*;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::button::{Button, ButtonVariants};
@@ -56,9 +56,16 @@ impl AppView {
             .border_r_1()
             .border_color(t.border)
             .bg(t.sidebar)
-            .child(h_flex().p_2().gap_1().child(div().flex_1().child(Input::new(&self.repo_filter).small())).child(
-                Button::new("sidebar-add").ghost().small().label("+").tooltip("Add, clone or create a repository").on_click(cx.listener(|this, _, w, cx| this.open_modal(Modal::RepoSwitcher, w, cx))),
-            ))
+            .child(
+                h_flex().p_2().gap_1().child(div().flex_1().child(Input::new(&self.repo_filter).small())).child(
+                    Button::new("sidebar-add")
+                        .ghost()
+                        .small()
+                        .label("+")
+                        .tooltip("Add, clone or create a repository")
+                        .on_click(cx.listener(|this, _, w, cx| this.open_modal(Modal::RepoSwitcher, w, cx))),
+                ),
+            )
             .child(
                 v_flex()
                     .id("sidebar-list")
@@ -67,10 +74,14 @@ impl AppView {
                     .overflow_y_scroll()
                     .pb_2()
                     .children(rows.into_iter().enumerate().map(|(ri, row)| match row {
-                        Row::Group(g) => div().px_3().pt_2().pb_0p5().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(t.muted_foreground).child(g).into_any_element(),
+                        Row::Group(g) => {
+                            div().px_3().pt_2().pb_0p5().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(t.muted_foreground).child(g).into_any_element()
+                        }
                         Row::Repo(i) => self.render_sidebar_repo(ri, &self.state.repos[i], selected, cx),
                     }))
-                    .when(self.state.repos.is_empty() && self.state.ready, |el| el.child(div().p_3().text_sm().text_color(t.muted_foreground).child("No repositories yet."))),
+                    .when(self.state.repos.is_empty() && self.state.ready, |el| {
+                        el.child(div().p_3().text_sm().text_color(t.muted_foreground).child("No repositories yet."))
+                    }),
             )
     }
 
@@ -97,34 +108,33 @@ impl AppView {
             }
         }
         let path = e.record.path.clone();
-        let el = h_flex()
-            .id(("repo", ri))
-            .mx_1()
-            .px_2()
-            .h(px(28.))
-            .gap_2()
-            .rounded(t.radius)
-            .text_sm()
-            .cursor_pointer()
-            .when(is_sel, |el| el.bg(t.sidebar_accent).text_color(t.sidebar_accent_foreground))
-            .when(!is_sel, |el| el.hover(|s| s.bg(t.sidebar_accent.opacity(0.6))))
-            .on_click(cx.listener(move |this, _, _, _| {
-                if this.state.selected != Some(id) {
-                    this.send(Action::SelectRepo(id));
-                }
-            }))
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w_0()
-                    .child(div().truncate().child(e.record.name.clone()))
-                    .when(is_sel, |el| el.when_some(s.branch.clone(), |el, b| el.child(div().text_xs().truncate().text_color(t.muted_foreground).child(b)))),
-            )
-            .children(badges.into_iter().map(|(b, c)| div().text_xs().text_color(c).child(b)))
-            .tooltip({
-                let p = SharedString::from(path.display().to_string());
-                move |window, cx| gpui_component::tooltip::Tooltip::new(p.clone()).build(window, cx)
-            });
+        let el =
+            h_flex()
+                .id(("repo", ri))
+                .mx_1()
+                .px_2()
+                .h(px(28.))
+                .gap_2()
+                .rounded(t.radius)
+                .text_sm()
+                .cursor_pointer()
+                .when(is_sel, |el| el.bg(t.sidebar_accent).text_color(t.sidebar_accent_foreground))
+                .when(!is_sel, |el| el.hover(|s| s.bg(t.sidebar_accent.opacity(0.6))))
+                .on_click(cx.listener(move |this, _, _, _| {
+                    if this.state.selected != Some(id) {
+                        this.send(Action::SelectRepo(id));
+                    }
+                }))
+                .child(
+                    v_flex().flex_1().min_w_0().child(div().truncate().child(e.record.name.clone())).when(is_sel, |el| {
+                        el.when_some(s.branch.clone(), |el, b| el.child(div().text_xs().truncate().text_color(t.muted_foreground).child(b)))
+                    }),
+                )
+                .children(badges.into_iter().map(|(b, c)| div().text_xs().text_color(c).child(b)))
+                .tooltip({
+                    let p = SharedString::from(path.display().to_string());
+                    move |window, cx| gpui_component::tooltip::Tooltip::new(p.clone()).build(window, cx)
+                });
         let view = cx.entity().downgrade();
         let p = path.to_string_lossy().to_string();
         el.context_menu(move |menu, _, _| {

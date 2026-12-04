@@ -3,11 +3,11 @@
 //! context menu (branch, tag, revert, reset, reword, squash, reorder,
 //! cherry-pick).
 
+use gh_rustop_state::Action;
 use gh_rustop_state::git::ObjectId;
 use gh_rustop_state::git::history::PAGE_SIZE;
 use gh_rustop_state::git::refs::RefLabelKind;
 use gh_rustop_state::*;
-use gh_rustop_state::Action;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::button::{Button, ButtonVariants};
@@ -96,9 +96,15 @@ impl AppView {
         let compare = self.repo().and_then(|r| r.compare.clone());
         let left = v_flex()
             .size_full()
-            .child(h_flex().p_2().gap_2().border_b_1().border_color(t.border).child(div().flex_1().child(Input::new(&self.history_search))).child(
-                Button::new("compare").ghost().xsmall().label("Compare…").on_click(cx.listener(|this, _, w, cx| this.open_modal(Modal::Branches(crate::dialogs::BranchMode::Compare), w, cx))),
-            ))
+            .child(
+                h_flex().p_2().gap_2().border_b_1().border_color(t.border).child(div().flex_1().child(Input::new(&self.history_search))).child(
+                    Button::new("compare")
+                        .ghost()
+                        .xsmall()
+                        .label("Compare…")
+                        .on_click(cx.listener(|this, _, w, cx| this.open_modal(Modal::Branches(crate::dialogs::BranchMode::Compare), w, cx))),
+                ),
+            )
             .when_some(compare, |el, c| el.child(self.render_compare(&c, cx)))
             .child(self.render_commit_list(window, cx));
         let right = self.render_commit_detail(window, cx);
@@ -124,14 +130,24 @@ impl AppView {
             .border_color(t.border)
             .bg(t.secondary)
             .text_sm()
-            .child(h_flex().gap_2().child(div().flex_1().child(format!("{cur} vs {branch}"))).child(Button::new("compare-close").ghost().xsmall().label("✕").on_click(cx.listener(|this, _, _, _| this.send(Action::Compare(None))))))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(div().flex_1().child(format!("{cur} vs {branch}")))
+                    .child(Button::new("compare-close").ghost().xsmall().label("✕").on_click(cx.listener(|this, _, _, _| this.send(Action::Compare(None))))),
+            )
             .child(div().text_xs().text_color(t.muted_foreground).child(format!("{} behind · {} ahead · {}", c.behind.len(), c.ahead.len(), preview)))
             .child(
                 h_flex()
                     .gap_2()
-                    .child(Button::new("compare-merge").xsmall().primary().label(format!("Merge {branch} into {cur}")).disabled(c.behind.is_empty()).on_click(cx.listener(move |this, _, _, _| {
-                        this.send(Action::MergeBranch { branch: b2.clone(), squash: false })
-                    })))
+                    .child(
+                        Button::new("compare-merge")
+                            .xsmall()
+                            .primary()
+                            .label(format!("Merge {branch} into {cur}"))
+                            .disabled(c.behind.is_empty())
+                            .on_click(cx.listener(move |this, _, _, _| this.send(Action::MergeBranch { branch: b2.clone(), squash: false }))),
+                    )
                     .children(c.behind.iter().take(1).map(|_| div())),
             )
     }
@@ -185,7 +201,9 @@ impl AppView {
             .min_h_0()
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, _| this.list_focus.focus(window)))
             .when_some(err, |el, e| el.child(div().p_2().text_sm().text_color(cx.theme().danger).child(e)))
-            .when(n == 0 && !more, |el| el.child(div().p_3().text_sm().text_color(cx.theme().muted_foreground).child(if searching { "No commits match." } else { "No commits yet." })))
+            .when(n == 0 && !more, |el| {
+                el.child(div().p_3().text_sm().text_color(cx.theme().muted_foreground).child(if searching { "No commits match." } else { "No commits yet." }))
+            })
             .child(list)
     }
 
@@ -233,13 +251,12 @@ impl AppView {
                     }))
                     .when(unpushed, |el| el.child(div().text_xs().text_color(t.muted_foreground).child("↑"))),
             )
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(t.muted_foreground)
-                    .truncate()
-                    .child(format!("{} · {}{}", row.author, util::relative_time(row.time), if row.merge { " · merge" } else { "" })),
-            );
+            .child(div().text_xs().text_color(t.muted_foreground).truncate().child(format!(
+                "{} · {}{}",
+                row.author,
+                util::relative_time(row.time),
+                if row.merge { " · merge" } else { "" }
+            )));
         let view = cx.entity().downgrade();
         let multi_list: Vec<String> = h.multi.iter().map(|o| o.to_string()).collect();
         let is_github = self.repo().is_some_and(|r| r.is_github);
@@ -247,13 +264,22 @@ impl AppView {
             let o = oid_s.clone();
             let (a, b, c, d, e, f, g, hh, k) = (o.clone(), o.clone(), o.clone(), o.clone(), o.clone(), o.clone(), o.clone(), o.clone(), o.clone());
             let mut menu = menu
-                .item(PopupMenuItem::new("Create branch from this commit…").on_click(on_menu(&view, move |v, w, cx| v.open_modal(Modal::CreateBranch { from_current: false, start: Some(a.clone()) }, w, cx))))
+                .item(
+                    PopupMenuItem::new("Create branch from this commit…")
+                        .on_click(on_menu(&view, move |v, w, cx| v.open_modal(Modal::CreateBranch { from_current: false, start: Some(a.clone()) }, w, cx))),
+                )
                 .item(PopupMenuItem::new("Create tag…").on_click(on_menu(&view, move |v, w, cx| v.open_modal(Modal::CreateTag { oid: b.clone() }, w, cx))))
                 .item(PopupMenuItem::new("Check out this commit").on_click(on_menu(&view, move |v, _, _| v.send(Action::CheckoutCommit(c.clone())))))
-                .item(PopupMenuItem::new("Cherry-pick onto…").on_click(on_menu(&view, move |v, w, cx| v.open_modal(Modal::CherryPickTo { oids: vec![d.clone()] }, w, cx))))
+                .item(
+                    PopupMenuItem::new("Cherry-pick onto…")
+                        .on_click(on_menu(&view, move |v, w, cx| v.open_modal(Modal::CherryPickTo { oids: vec![d.clone()] }, w, cx))),
+                )
                 .separator()
                 .item(PopupMenuItem::new("Revert this commit").on_click(on_menu(&view, move |v, _, _| v.send(Action::RevertCommit(e.clone())))))
-                .item(PopupMenuItem::new("Reset to this commit…").on_click(on_menu(&view, move |v, w, cx| v.open_modal(Modal::ConfirmReset { oid: f.clone() }, w, cx))))
+                .item(
+                    PopupMenuItem::new("Reset to this commit…")
+                        .on_click(on_menu(&view, move |v, w, cx| v.open_modal(Modal::ConfirmReset { oid: f.clone() }, w, cx))),
+                )
                 .item(PopupMenuItem::new("Edit message…").on_click(on_menu(&view, move |v, w, cx| {
                     v.send(Action::SelectCommit(ObjectId::from_hex(g.as_bytes()).ok()));
                     v.open_modal(Modal::Reword { oid: g.clone() }, w, cx)
@@ -261,19 +287,28 @@ impl AppView {
             if multi_list.len() >= 2 {
                 let mut sources = multi_list.clone();
                 let target = sources.pop().unwrap_or_default();
-                menu = menu.item(PopupMenuItem::new(format!("Squash {} commits…", multi_list.len())).on_click(on_menu(&view, move |v, w, cx| {
-                    v.open_modal(Modal::Squash { target: target.clone(), sources: sources.clone() }, w, cx)
-                })));
+                menu = menu.item(
+                    PopupMenuItem::new(format!("Squash {} commits…", multi_list.len()))
+                        .on_click(on_menu(&view, move |v, w, cx| v.open_modal(Modal::Squash { target: target.clone(), sources: sources.clone() }, w, cx))),
+                );
                 let picks = multi_list.clone();
-                menu = menu.item(PopupMenuItem::new(format!("Cherry-pick {} commits onto…", picks.len())).on_click(on_menu(&view, move |v, w, cx| v.open_modal(Modal::CherryPickTo { oids: picks.clone() }, w, cx))));
+                menu = menu.item(
+                    PopupMenuItem::new(format!("Cherry-pick {} commits onto…", picks.len()))
+                        .on_click(on_menu(&view, move |v, w, cx| v.open_modal(Modal::CherryPickTo { oids: picks.clone() }, w, cx))),
+                );
             }
             if let Some(p) = prev.clone() {
                 let x = hh.clone();
-                menu = menu.item(PopupMenuItem::new("Move up (later)").on_click(on_menu(&view, move |v, _, _| v.send(Action::MoveCommit { oid: x.clone(), to: p.clone() }))));
+                menu = menu.item(
+                    PopupMenuItem::new("Move up (later)").on_click(on_menu(&view, move |v, _, _| v.send(Action::MoveCommit { oid: x.clone(), to: p.clone() }))),
+                );
             }
             if let Some(nx) = next.clone() {
                 let x = hh.clone();
-                menu = menu.item(PopupMenuItem::new("Move down (earlier)").on_click(on_menu(&view, move |v, _, _| v.send(Action::MoveCommit { oid: x.clone(), to: nx.clone() }))));
+                menu = menu.item(
+                    PopupMenuItem::new("Move down (earlier)")
+                        .on_click(on_menu(&view, move |v, _, _| v.send(Action::MoveCommit { oid: x.clone(), to: nx.clone() }))),
+                );
             }
             menu = menu.separator().item(PopupMenuItem::new("Copy SHA").on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(k.clone()))));
             if is_github {
@@ -327,7 +362,9 @@ impl AppView {
             .border_b_1()
             .border_color(t.border)
             .child(div().text_base().font_weight(FontWeight::SEMIBOLD).child(info.summary.clone()))
-            .when(!info.body.trim().is_empty(), |el| el.child(div().id("commit-body").max_h(px(120.)).overflow_y_scroll().text_sm().whitespace_normal().child(info.body.clone())))
+            .when(!info.body.trim().is_empty(), |el| {
+                el.child(div().id("commit-body").max_h(px(120.)).overflow_y_scroll().text_sm().whitespace_normal().child(info.body.clone()))
+            })
             .child(
                 h_flex()
                     .gap_2()
@@ -336,7 +373,9 @@ impl AppView {
                     .child(format!("{} <{}>", info.author.name, info.author.email))
                     .child(util::relative_time(info.author.time))
                     .child(div().font_family(t.mono_font_family.clone()).child(util::short(&info.id).to_string()))
-                    .when(info.parents.len() > 1, |el| el.child(format!("merge of {}", info.parents.iter().map(|p| util::short(p).to_string()).collect::<Vec<_>>().join(", ")))),
+                    .when(info.parents.len() > 1, |el| {
+                        el.child(format!("merge of {}", info.parents.iter().map(|p| util::short(p).to_string()).collect::<Vec<_>>().join(", ")))
+                    }),
             );
         let file_list = v_flex().id("commit-files").size_full().overflow_y_scroll().children(files.iter().enumerate().map(|(i, f)| {
             let path = if f.new_path.is_empty() { f.old_path.clone() } else { f.new_path.clone() };

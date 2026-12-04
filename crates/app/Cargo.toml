@@ -29,6 +29,9 @@ chrono.workspace = true
 [dev-dependencies]
 tempfile.workspace = true
 
+[lints]
+workspace = true
+
 [package.metadata.deb]
 name = "gh-rustop"
 maintainer = "The gh-rustop contributors"

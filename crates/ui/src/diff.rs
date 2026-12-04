@@ -170,7 +170,10 @@ impl AppView {
         };
         let header = self.render_diff_header(&ld, src, cx);
         let body: AnyElement = if ld.index_only {
-            self.diff_message("This file differs only in the index (staged by another tool). Its working copy matches the last commit, so there's nothing to commit here.", cx)
+            self.diff_message(
+                "This file differs only in the index (staged by another tool). Its working copy matches the last commit, so there's nothing to commit here.",
+                cx,
+            )
         } else if let Some(images) = ld.images.clone() {
             self.render_images(&images, cx)
         } else {
@@ -211,15 +214,7 @@ impl AppView {
     }
 
     fn diff_message(&self, msg: &str, cx: &mut Context<Self>) -> AnyElement {
-        v_flex()
-            .size_full()
-            .items_center()
-            .justify_center()
-            .px_6()
-            .text_sm()
-            .text_color(cx.theme().muted_foreground)
-            .child(msg.to_string())
-            .into_any_element()
+        v_flex().size_full().items_center().justify_center().px_6().text_sm().text_color(cx.theme().muted_foreground).child(msg.to_string()).into_any_element()
     }
 
     fn render_diff_header(&self, ld: &LoadedDiff, src: DiffSource, cx: &mut Context<Self>) -> AnyElement {
@@ -240,12 +235,19 @@ impl AppView {
             .border_color(t.border)
             .text_sm()
             .child(div().flex_1().min_w_0().truncate().font_family(t.mono_font_family.clone()).child(name))
-            .when(ld.diff.mode_changed(), |el| el.child(div().text_xs().text_color(t.warning).child(format!("mode {:o} → {:o}", ld.diff.old_mode, ld.diff.new_mode))))
+            .when(ld.diff.mode_changed(), |el| {
+                el.child(div().text_xs().text_color(t.warning).child(format!("mode {:o} → {:o}", ld.diff.old_mode, ld.diff.new_mode)))
+            })
             .when_some(stats, |el, s| el.child(div().text_xs().text_color(t.muted_foreground).child(s)))
             .when(src == DiffSource::Changes && ld.diff.text().is_some(), |el| {
-                el.child(Button::new("more-context").ghost().xsmall().label("More context").tooltip("Show 10 more lines around each change").on_click(
-                    cx.listener(|this, _, _, _| this.send(gh_rustop_state::Action::ContextExpand { lines: 10 })),
-                ))
+                el.child(
+                    Button::new("more-context")
+                        .ghost()
+                        .xsmall()
+                        .label("More context")
+                        .tooltip("Show 10 more lines around each change")
+                        .on_click(cx.listener(|this, _, _, _| this.send(gh_rustop_state::Action::ContextExpand { lines: 10 }))),
+                )
             })
             .child(
                 Button::new("ws-toggle")
@@ -272,9 +274,14 @@ impl AppView {
                     })),
             )
             .when(src == DiffSource::Changes, |el| {
-                el.child(Button::new("open-file").ghost().xsmall().label("Open").tooltip("Open in editor").on_click(cx.listener(move |this, _, _, _| {
-                    this.send(gh_rustop_state::Action::OpenInEditor(Some(path.clone())))
-                })))
+                el.child(
+                    Button::new("open-file")
+                        .ghost()
+                        .xsmall()
+                        .label("Open")
+                        .tooltip("Open in editor")
+                        .on_click(cx.listener(move |this, _, _, _| this.send(gh_rustop_state::Action::OpenInEditor(Some(path.clone()))))),
+                )
             })
             .into_any_element()
     }
@@ -304,7 +311,12 @@ impl AppView {
                 .child(match bytes {
                     Some(b) => {
                         let image = Arc::new(Image::from_bytes(fmt, b.clone()));
-                        div().p_2().border_1().border_color(t.border).child(img(image).max_w(px(480.)).max_h(px(480.)).object_fit(ObjectFit::Contain)).into_any_element()
+                        div()
+                            .p_2()
+                            .border_1()
+                            .border_color(t.border)
+                            .child(img(image).max_w(px(480.)).max_h(px(480.)).object_fit(ObjectFit::Contain))
+                            .into_any_element()
                     }
                     None => div().text_sm().text_color(t.muted_foreground).child("(none)").into_any_element(),
                 })
@@ -378,8 +390,9 @@ impl AppView {
         el.context_menu(move |menu, _window, _cx| {
             let p1 = path.clone();
             let p2 = path.clone();
-            menu.item(PopupMenuItem::new("Discard selected lines…").on_click(on_menu(&view, move |v, w, cx| v.request_discard_lines(p1.clone(), w, cx))))
-                .item(PopupMenuItem::new("Open in editor").on_click(on_menu(&view, move |v, _, _| v.send(gh_rustop_state::Action::OpenInEditor(Some(p2.clone()))))))
+            menu.item(PopupMenuItem::new("Discard selected lines…").on_click(on_menu(&view, move |v, w, cx| v.request_discard_lines(p1.clone(), w, cx)))).item(
+                PopupMenuItem::new("Open in editor").on_click(on_menu(&view, move |v, _, _| v.send(gh_rustop_state::Action::OpenInEditor(Some(p2.clone()))))),
+            )
         })
         .into_any_element()
     }
@@ -394,7 +407,11 @@ impl AppView {
         let mut syn: Vec<(std::ops::Range<usize>, HighlightStyle)> = Vec::new();
         if let Some(lines) = self.syntax.get(&ld.path, &ld.diff) {
             if let Some(runs) = lines.get(&i) {
-                syn = runs.iter().map(|(r, st)| (remap(r, &map), *st)).filter(|(r, _)| r.end <= s.len() && s.is_char_boundary(r.start) && s.is_char_boundary(r.end)).collect();
+                syn = runs
+                    .iter()
+                    .map(|(r, st)| (remap(r, &map), *st))
+                    .filter(|(r, _)| r.end <= s.len() && s.is_char_boundary(r.start) && s.is_char_boundary(r.end))
+                    .collect();
             }
         }
         let mut words: Vec<(std::ops::Range<usize>, HighlightStyle)> = Vec::new();
@@ -506,13 +523,7 @@ impl AppView {
     }
 
     fn line_no(n: Option<u32>, cx: &App) -> Div {
-        div()
-            .w(px(44.))
-            .flex_none()
-            .pr_1()
-            .text_right()
-            .text_color(cx.theme().muted_foreground)
-            .child(n.map(|n| n.to_string()).unwrap_or_default())
+        div().w(px(44.)).flex_none().pr_1().text_right().text_color(cx.theme().muted_foreground).child(n.map(|n| n.to_string()).unwrap_or_default())
     }
 
     fn render_unified_row(&self, ld: &LoadedDiff, text: &DiffText, i: usize, sel: Option<&[bool]>, cx: &mut Context<Self>) -> AnyElement {
@@ -544,7 +555,16 @@ impl AppView {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn render_split_row(&self, ld: &LoadedDiff, text: &DiffText, ix: usize, a: Option<usize>, b: Option<usize>, sel: Option<&[bool]>, cx: &mut Context<Self>) -> AnyElement {
+    fn render_split_row(
+        &self,
+        ld: &LoadedDiff,
+        text: &DiffText,
+        ix: usize,
+        a: Option<usize>,
+        b: Option<usize>,
+        sel: Option<&[bool]>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         // Hunk header spans both columns.
         if let (Some(h), None) = (a, b) {
             if text.lines[h].kind == LineKind::HunkHeader {
@@ -571,7 +591,9 @@ impl AppView {
                         .h_full()
                         .overflow_hidden()
                         .when_some(bg, |el, bg| el.bg(bg))
-                        .when(l.kind != LineKind::Context || new_side, |el| el.child(this.render_gutter(text, i, if l.kind == LineKind::Context { None } else { sel }, cx)))
+                        .when(l.kind != LineKind::Context || new_side, |el| {
+                            el.child(this.render_gutter(text, i, if l.kind == LineKind::Context { None } else { sel }, cx))
+                        })
                         .when(l.kind == LineKind::Context && !new_side, |el| el.child(div().w(px(14.)).flex_none()))
                         .child(Self::line_no(no, cx))
                         .child(this.line_text(ld, text, i, cx))
