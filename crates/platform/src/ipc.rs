@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::io::{self, Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -169,7 +169,7 @@ impl PrimaryInstance {
     }
 
     #[cfg(unix)]
-    pub fn socket_path(&self) -> &Path {
+    pub fn socket_path(&self) -> &std::path::Path {
         &self.socket_path
     }
 }

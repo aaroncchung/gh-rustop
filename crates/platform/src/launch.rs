@@ -262,7 +262,7 @@ pub fn show_in_file_manager(path: &Path) -> Result<(), LaunchError> {
         // it mis-parses commas; open the folder instead when the API isn't
         // reachable from here.
         let dir = if path.is_dir() { path } else { path.parent().unwrap_or(path) };
-        return spawn_detached(Path::new("explorer.exe"), &[dir.to_string_lossy().into_owned()], None);
+        spawn_detached(Path::new("explorer.exe"), &[dir.to_string_lossy().into_owned()], None)
     }
     #[cfg(not(windows))]
     {
@@ -312,10 +312,8 @@ pub fn open_url(url: &str) -> Result<(), LaunchError> {
     if !url.starts_with("https://") {
         return Err(LaunchError::Spawn(url.into(), std::io::Error::other("only https URLs are opened")));
     }
-    #[cfg(windows)]
-    return spawn_detached(Path::new("explorer.exe"), &[url.to_string()], None);
-    #[cfg(not(windows))]
-    spawn_detached(Path::new("xdg-open"), &[url.to_string()], None)
+    let program = if cfg!(windows) { "explorer.exe" } else { "xdg-open" };
+    spawn_detached(Path::new(program), &[url.to_string()], None)
 }
 
 /// Moves a folder to the Trash / Recycle Bin (F1 "remove repo"), never

@@ -4,60 +4,123 @@ on:
   push:
     branches: [main]
     tags: ["v*"]
+    paths-ignore:
+      - "**/*.md"
+      - "bench/results/**"
   pull_request:
+    paths-ignore:
+      - "**/*.md"
+      - "bench/results/**"
+  workflow_dispatch:
   schedule:
     # Nightly cut-down bench (§12): records timings, never gates on them.
     - cron: "17 3 * * *"
+
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ !startsWith(github.ref, 'refs/tags/') }}
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
+  fmt:
+    name: fmt
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+      - run: cargo fmt --all -- --check
+
   check:
     name: ${{ matrix.os }}
+    if: github.event_name != 'schedule'
     strategy:
       fail-fast: false
       matrix:
         os: [ubuntu-24.04, windows-2025]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
+      - name: Stabilize vendored crate mtimes
+        shell: bash
+        run: |
+          tree_hash=$(git rev-parse HEAD:vendor/xattr)
+          ts=$((1600000000 + 0x${tree_hash:0:7} % 100000000))
+          find vendor/xattr -type f -exec touch -d "@$ts" {} +
       - uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
+          components: clippy
       - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: check-v1
+          cache-all-crates: true
+          cache-on-failure: true
       - name: Linux build dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
             libvulkan-dev libx11-xcb-dev libxcb1-dev libfontconfig1-dev libfreetype-dev \
-            libdbus-1-dev pkg-config
+            libdbus-1-dev pkg-config clang mold
+      - name: Configure fast CI profile
+        shell: bash
+        run: |
+          cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+          mkdir -p "$cargo_home"
+          cat > "$cargo_home/config.toml" <<'EOF'
+          [profile.dev]
+          debug = 0
+
+          [profile.dev.package."*"]
+          opt-level = 0
+          EOF
+          if [ "${RUNNER_OS}" = "Linux" ]; then
+            cat >> "$cargo_home/config.toml" <<'EOF'
+
+          [target.x86_64-unknown-linux-gnu]
+          linker = "clang"
+          rustflags = ["-C", "link-arg=-fuse-ld=mold"]
+          EOF
+          fi
       - name: Git identity for tests
         run: |
           git config --global user.name "CI"
           git config --global user.email "ci@example.invalid"
-      - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
 
   package:
     name: package (${{ matrix.os }})
-    needs: check
+    needs: [fmt, check]
     if: startsWith(github.ref, 'refs/tags/v')
     strategy:
       matrix:
         os: [ubuntu-24.04, windows-2025]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
+      - name: Stabilize vendored crate mtimes
+        shell: bash
+        run: |
+          tree_hash=$(git rev-parse HEAD:vendor/xattr)
+          ts=$((1600000000 + 0x${tree_hash:0:7} % 100000000))
+          find vendor/xattr -type f -exec touch -d "@$ts" {} +
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-all-crates: true
+          cache-on-failure: true
       - name: Linux build dependencies
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
             libvulkan-dev libx11-xcb-dev libxcb1-dev libfontconfig1-dev libfreetype-dev \
             libdbus-1-dev pkg-config
       - name: Build .deb
@@ -88,12 +151,22 @@ jobs:
     if: github.event_name == 'schedule'
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
+      - name: Stabilize vendored crate mtimes
+        shell: bash
+        run: |
+          tree_hash=$(git rev-parse HEAD:vendor/xattr)
+          ts=$((1600000000 + 0x${tree_hash:0:7} % 100000000))
+          find vendor/xattr -type f -exec touch -d "@$ts" {} +
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-all-crates: true
+          cache-on-failure: true
       - run: |
           sudo apt-get update
-          sudo apt-get install -y libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
+          sudo apt-get install -y --no-install-recommends \
+            libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
             libvulkan-dev libx11-xcb-dev libxcb1-dev libfontconfig1-dev libfreetype-dev \
             libdbus-1-dev pkg-config
       # No display on hosted runners: only the in-process measurements run.
@@ -102,3 +175,4 @@ jobs:
         with:
           name: bench-results
           path: bench/results/*.json
+          retention-days: 30

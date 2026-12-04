@@ -3,7 +3,9 @@
 //! gh-rustop never takes the scheme silently: `status()` tells the caller who
 //! owns it, and the UI asks before `register()` when another app does.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
+#[cfg(not(windows))]
+use std::path::PathBuf;
 use std::process::Command;
 
 /// A hidden, user-level entry used only as the link handler. The menu entry
