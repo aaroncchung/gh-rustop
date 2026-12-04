@@ -181,7 +181,7 @@ fn tip_info(repo: &gix::Repository, oid: ObjectId) -> (i64, String) {
 
 /// Ref labels per commit for the history list (branches and tags pointing
 /// at it). Backup refs (§9.3) are left out.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RefLabels {
     pub by_commit: HashMap<ObjectId, Vec<RefLabel>>,
 }

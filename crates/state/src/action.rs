@@ -1,0 +1,167 @@
+//! Everything the UI can ask for. The UI only reads snapshots and sends
+//! actions (§5.1).
+
+use std::path::PathBuf;
+
+use gh_rustop_git::ObjectId;
+use gh_rustop_store::RepoId;
+
+use crate::model::{SwitchTarget, Tab};
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum Action {
+    // ------------------------------------------------------------ app
+    Startup,
+    WindowFocus(bool),
+    /// argv from this launch or a forwarded one (§7.4).
+    HandleLaunchArgs { argv: Vec<String>, cwd: PathBuf },
+    DismissError(u64),
+    DismissNotice(u64),
+    DismissToast(u64),
+    DismissPrompt,
+    /// Accepts the current prompt (stash first, rewrite pushed commits…).
+    ConfirmPrompt { dont_ask_again: bool },
+    UpdateSettings(Box<gh_rustop_store::Settings>),
+    SetGitPath(Option<PathBuf>),
+    RecheckGit,
+    CheckForUpdates,
+    SaveUiState { key: String, json: String },
+
+    // ---------------------------------------------------------- repos
+    AddLocalRepo(PathBuf),
+    AddReposInFolder(PathBuf),
+    RemoveRepo { id: RepoId, move_to_trash: bool },
+    SelectRepo(RepoId),
+    SelectTab(Tab),
+    InitRepo { path: PathBuf, readme: bool, gitignore: Option<String>, license: Option<String>, publish: Option<PublishOptions> },
+    PublishRepo(PublishOptions),
+    TrustFolder(PathBuf),
+    RemoveIndexLock,
+    OpenInEditor(Option<String>),
+    OpenInTerminal,
+    ShowInFileManager(Option<String>),
+    ViewOnGitHub,
+    WriteCommitGraph,
+
+    // -------------------------------------------------------- changes
+    RefreshStatus,
+    SelectFile(Option<String>),
+    SetFileChecked { path: String, checked: bool },
+    SetAllChecked(bool),
+    /// Toggle lines (indices into the loaded diff's lines) to `on`.
+    SetLinesSelected { path: String, lines: Vec<usize>, on: bool },
+    LoadLargeDiff,
+    DiscardFiles(Vec<String>),
+    DiscardFilesNoBackup(Vec<String>),
+    DiscardSelectedLines { path: String, lines: Vec<usize> },
+    IgnorePath(String),
+    IgnoreExtension(String),
+    Commit { summary: String, description: String, amend: bool, co_authors: Vec<(String, String)> },
+    UndoLastCommit,
+    UndoRewrite(String),
+    RestoreBackup(String),
+    DismissUndo,
+    SaveDraft { summary: String, description: String },
+    RetryPendingSync,
+    StashAll,
+    RestoreBranchStash,
+    DiscardBranchStash,
+    LoadCoAuthors,
+    ContextExpand { lines: u32 },
+
+    // -------------------------------------------------------- history
+    LoadHistoryPage(usize),
+    WalkAllHistory,
+    SearchHistory(String),
+    SelectCommit(Option<ObjectId>),
+    ToggleCommitMulti(ObjectId),
+    SelectCommitFile(usize),
+    CreateBranchFrom { name: String, oid: String, checkout: bool },
+    CreateTag { name: String, oid: String },
+    DeleteTag(String),
+    CheckoutCommit(String),
+    RevertCommit(String),
+    ResetToCommit(String),
+    RewordCommit { oid: String, message: String },
+    SquashCommits { target: String, sources: Vec<String>, message: String },
+    /// Moves `oid` to the position `to` has in the list now (F6 reorder).
+    MoveCommit { oid: String, to: String },
+    CherryPickOnto { branch: String, oids: Vec<String> },
+
+    // -------------------------------------------------------- branches
+    SwitchBranch(String),
+    SwitchTo { target: SwitchTarget, bring_changes: bool },
+    CreateBranch { name: String, from_current: bool },
+    RenameBranch { old: String, new: String },
+    DeleteBranch { name: String, delete_remote: bool },
+    MergeBranch { branch: String, squash: bool },
+    RebaseOnto(String),
+    Compare(Option<String>),
+    PreviewMerge(String),
+
+    // ----------------------------------------------------------- sync
+    Fetch,
+    Pull,
+    PullWith { rebase: bool, remember: bool },
+    Push,
+    ForcePush { upstream_oid: String },
+    PublishBranch,
+
+    // ---------------------------------------------------------- stash
+    StashApply { oid: String, pop: bool },
+    StashDrop(String),
+
+    // ------------------------------------------------------- conflicts
+    UseSide { path: String, ours: bool },
+    KeepFile(String),
+    DeleteFile(String),
+    MarkResolved { path: String, resolved: bool },
+    ContinueOperation,
+    AbortOperation,
+    SkipOperation,
+    OpenMergeTool(String),
+
+    // --------------------------------------------------------- account
+    SignInWithToken(String),
+    StartDeviceFlow,
+    CancelDeviceFlow,
+    SignOut,
+    LoadGitHubRepos,
+
+    // ----------------------------------------------------------- clone
+    OpenCloneDialog { url: String },
+    SetCloneDest(PathBuf),
+    StartClone { url: String, dest: PathBuf },
+    CloseCloneDialog,
+    AddUpstreamRemote { repo_id: RepoId, url: String },
+
+    // ------------------------------------------------------------- PRs
+    RefreshPullRequests,
+    CheckoutPullRequest(u64),
+    CheckoutPullRequestAs { number: u64, branch: String },
+    RerunFailedChecks(u64),
+    CreatePullRequest,
+
+    // ----------------------------------------------------------- links
+    OpenLink(String),
+    ConfirmAddFoundRepo,
+    UseSchemeAnyway,
+    KeepOtherSchemeOwner,
+    EnableLinks,
+
+    // ------------------------------------------------------- helpers
+    AnswerEditor { request_id: u64, message: Option<String> },
+    AnswerAskpass { request_id: u64, answer: Option<String> },
+
+    // ------------------------------------------------------- recover
+    LoadDiscards,
+    RestoreDiscard(String),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishOptions {
+    pub name: String,
+    pub description: String,
+    pub private: bool,
+    pub org: Option<String>,
+}

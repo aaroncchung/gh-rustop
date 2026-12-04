@@ -37,7 +37,7 @@ rand = "0.10"
 chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
 imara-diff = "0.2"
 notify = "9"
-reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "http2", "charset"] }
+reqwest = { version = "0.13", default-features = false, features = ["json", "rustls", "http2", "charset", "system-proxy"] }
 keyring = "4"
 interprocess = "2"
 parking_lot = "0.12"
