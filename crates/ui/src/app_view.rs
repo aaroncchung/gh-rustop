@@ -264,6 +264,13 @@ impl AppView {
         if signed_in && matches!(self.modal, Modal::SignIn) {
             self.close_local_modal(window, cx);
         }
+        // Copy a new Device Flow code so the user only has to paste it on
+        // GitHub's page, which the controller opens next.
+        if let Some(dc) = &self.state.account.device_code
+            && old.account.device_code.as_ref().map(|o| &o.user_code) != Some(&dc.user_code)
+        {
+            cx.write_to_clipboard(ClipboardItem::new_string(dc.user_code.clone()));
+        }
         if old.identity != self.state.identity && matches!(self.modal, Modal::Settings) {
             if let Some(id) = self.state.identity.as_ref() {
                 let (n, e) = crate::dialogs::identity_fields(id);

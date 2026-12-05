@@ -18,6 +18,9 @@ use gpui_component::{ActiveTheme, Disableable, Sizable, h_flex, v_flex};
 
 use crate::app_view::AppView;
 use crate::fuzzy;
+
+/// GitHub's "new classic token" page with the Device Flow scopes ticked.
+const NEW_PAT_URL: &str = "https://github.com/settings/tokens/new?scopes=repo,read:org,workflow&description=gh-rustop";
 use crate::keymap::{self, CTX_MODAL};
 use crate::util;
 
@@ -1324,7 +1327,7 @@ impl AppView {
             .child(match acc.device_code.clone() {
                 Some(dc) => v_flex()
                     .gap_2()
-                    .child(format!("Enter this code at {}:", dc.verification_uri))
+                    .child(format!("Paste this code at {} (it's already copied):", dc.verification_uri))
                     .child(div().text_2xl().font_family(t.mono_font_family.clone()).font_weight(FontWeight::BOLD).child(dc.user_code.clone()))
                     .child(
                         h_flex()
@@ -1358,7 +1361,17 @@ impl AppView {
                     .child("Browser sign-in requires a GitHub OAuth App client ID (GH_RUSTOP_OAUTH_CLIENT_ID). Until one is configured, sign in with a personal access token below.")
                     .into_any_element(),
             })
-            .child(div().text_sm().text_color(t.muted_foreground).child("Or paste a personal access token (classic, with the repo and workflow scopes):"))
+            .child(
+                h_flex()
+                    .gap_2()
+                    .child(div().text_sm().text_color(t.muted_foreground).child("Or paste a personal access token (classic, with the repo, read:org and workflow scopes):"))
+                    .child(
+                        Button::new("pat-create")
+                            .small()
+                            .label("Create token on GitHub")
+                            .on_click(|_, _, cx| crate::util::open_safe_url(cx, NEW_PAT_URL)),
+                    ),
+            )
             .child(Input::new(&self.field_a).mask_toggle().disabled(acc.sign_in_busy))
             .when_some(acc.sign_in_error.clone(), |el, e| el.child(div().text_sm().text_color(t.danger).child(e)))
             .into_any_element()
