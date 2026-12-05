@@ -151,9 +151,13 @@ jobs:
           if-no-files-found: ignore
 
   bench:
-    name: nightly bench (quick)
-    if: github.event_name == 'schedule'
-    runs-on: ubuntu-24.04
+    name: nightly eval (${{ matrix.os }})
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-24.04, windows-2025]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v5
       - name: Stabilize vendored crate mtimes
@@ -165,18 +169,21 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
         with:
+          shared-key: bench-v1
           cache-all-crates: true
           cache-on-failure: true
-      - run: |
+      - name: Linux build dependencies
+        if: runner.os == 'Linux'
+        run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
             libvulkan-dev libx11-xcb-dev libxcb1-dev libfontconfig1-dev libfreetype-dev \
             libdbus-1-dev pkg-config
-      # No display on hosted runners: only the in-process measurements run.
-      - run: cargo run --release -p gh-rustop-bench -- run --quick
+      # Hosted runners have no hardware GPU: run Tier 1 headless micro + allocation eval on both OSes.
+      - run: cargo run --profile bench-fast -p gh-rustop-bench -- run --tier micro --out bench/results/nightly-${{ matrix.os }}.json
       - uses: actions/upload-artifact@v4
         with:
-          name: bench-results
-          path: bench/results/*.json
+          name: bench-results-${{ matrix.os }}
+          path: bench/results/nightly-${{ matrix.os }}.json
           retention-days: 30

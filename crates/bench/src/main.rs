@@ -1,56 +1,69 @@
-//! `gh-rustop-bench` (§3.2). Usually run through `cargo xtask bench`.
+//! `gh-rustop-bench`: Cross-OS (Ubuntu + Windows) performance & resource eval (§3).
+//!
+//! Usually invoked via `cargo xtask eval`, `cargo xtask eval-compare`,
+//! `cargo xtask eval-merge`, `cargo xtask eval-gate`, or `cargo xtask bench`.
 //!
 //! ```text
 //! gh-rustop-bench fixtures [--dir bench/fixtures/repos]
-//! gh-rustop-bench run [--quick] [--app <gh-rustop built with --features bench>]
+//! gh-rustop-bench run [--tier micro|gui|full] [--quick] [--runs N]
+//!                     [--profile bench-fast|release] [--app <path>]
 //!                     [--repo <name>=<path>]... [--dir bench]
+//!                     [--out <report.json>] [--save-baseline] [--json] [--strict]
+//! gh-rustop-bench compare <base.json> <cand.json> [--min-pct 3.0] [--max-regression-pct 5.0] [--json]
+//! gh-rustop-bench merge <a.json> <b.json>... [--json]
+//! gh-rustop-bench gate <report.json>
 //! gh-rustop-bench table [--dir bench]
 //! ```
-//!
-//! Results go to `bench/results/<date>-<os>.json`; `table` regenerates the
-//! table in `bench/README.md` from them.
 
+mod alloc;
+mod compare;
 mod fixtures;
-mod measure;
+mod gui;
+mod micro;
+mod report;
+mod stats;
+mod sys;
+
+#[global_allocator]
+static ALLOC: alloc::CountingAlloc = alloc::CountingAlloc;
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::process::Command;
 
-use serde::{Deserialize, Serialize};
-
-#[derive(Debug, Default, Serialize, Deserialize)]
-struct Results {
-    date: String,
-    os: String,
-    quick: bool,
-    git: String,
-    /// metric → value (ms or MB), e.g. "P8.history_first_page_ms.small".
-    metrics: BTreeMap<String, f64>,
-    notes: Vec<String>,
-}
+use report::{EvalReport, SCHEMA_VERSION, load_report};
 
 fn arg_value(args: &[String], flag: &str) -> Option<String> {
     args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned()
+}
+
+fn has_flag(args: &[String], flag: &str) -> bool {
+    args.iter().any(|a| a == flag)
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let dir = PathBuf::from(arg_value(&args, "--dir").unwrap_or_else(|| "bench".into()));
     let code = match args.first().map(String::as_str) {
-        Some("fixtures") => match fixtures::generate_all(&dir.join("fixtures").join("repos")) {
-            Ok(v) => {
-                for (n, p) in v {
-                    println!("{n}: {}", p.display());
+        Some("fixtures") => {
+            let fdir = arg_value(&args, "--dir").map(PathBuf::from).unwrap_or_else(|| dir.join("fixtures").join("repos"));
+            match fixtures::generate_all(&fdir) {
+                Ok(v) => {
+                    for (n, p) in v {
+                        println!("{n}: {}", p.display());
+                    }
+                    0
                 }
-                0
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    1
+                }
             }
-            Err(e) => {
-                eprintln!("error: {e}");
-                1
-            }
-        },
-        Some("run") => run(&args, &dir),
+        }
+        Some("run") => cmd_run(&args[1..], &dir),
+        Some("compare") => cmd_compare(&args[1..]),
+        Some("merge") => cmd_merge(&args[1..]),
+        Some("gate") => cmd_gate(&args[1..]),
         Some("table") => match write_table(&dir) {
             Ok(()) => 0,
             Err(e) => {
@@ -59,7 +72,7 @@ fn main() {
             }
         },
         _ => {
-            eprintln!("usage: gh-rustop-bench <fixtures|run|table> [options]  (see the crate docs)");
+            eprintln!("usage: gh-rustop-bench <fixtures|run|compare|merge|gate|table> [options]");
             2
         }
     };
@@ -67,32 +80,45 @@ fn main() {
 }
 
 fn git_version() -> String {
-    std::process::Command::new("git").arg("--version").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default()
+    Command::new("git").arg("--version").output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default()
 }
 
-fn run(args: &[String], dir: &Path) -> i32 {
-    let quick = args.iter().any(|a| a == "--quick");
-    let runs = if quick { 3 } else { 5 };
-    let mut res =
-        Results { date: chrono::Utc::now().format("%Y-%m-%d").to_string(), os: std::env::consts::OS.into(), quick, git: git_version(), ..Default::default() };
+fn git_commit_and_dirty() -> (String, bool) {
+    let commit =
+        Command::new("git").args(["rev-parse", "--short", "HEAD"]).output().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).unwrap_or_default();
+    let dirty = Command::new("git").args(["status", "--porcelain"]).output().map(|o| !o.stdout.is_empty()).unwrap_or(false);
+    (commit, dirty)
+}
 
-    // Repos: generated fixtures plus any `--repo name=path` given.
+fn cmd_run(args: &[String], dir: &Path) -> i32 {
+    let quick = has_flag(args, "--quick");
+    let tier = arg_value(args, "--tier").unwrap_or_else(|| if quick { "gui".into() } else { "full".into() });
+    let profile = arg_value(args, "--profile").unwrap_or_else(|| if tier == "full" { "release".into() } else { "bench-fast".into() });
+    let json_out = has_flag(args, "--json");
+    let strict = has_flag(args, "--strict");
+    let save_baseline = has_flag(args, "--save-baseline");
+    let out_path = arg_value(args, "--out").map(PathBuf::from);
+
+    let default_runs = match tier.as_str() {
+        "micro" => 7,
+        "gui" => 3,
+        _ => 5,
+    };
+    let runs = arg_value(args, "--runs").and_then(|v| v.parse::<usize>().ok()).unwrap_or(default_runs).max(1);
+
+    // Ensure synthetic fixtures exist.
     let fixture_root = dir.join("fixtures").join("repos");
     let mut repos: BTreeMap<String, PathBuf> = BTreeMap::new();
-    for n in ["small", "dirty", "conflict"] {
-        let p = fixture_root.join(n);
-        if !p.join(".git").exists() {
-            let gen_result = match n {
-                "small" => fixtures::small(&p),
-                "dirty" => fixtures::dirty(&p),
-                _ => fixtures::conflict(&p),
-            };
-            if let Err(e) = gen_result {
-                eprintln!("error generating {n}: {e}");
+    for name in ["small", "dirty", "conflict", "busy", "medium_synth"] {
+        match fixtures::ensure_synthetic(&fixture_root, name) {
+            Ok(p) => {
+                repos.insert(name.into(), p);
+            }
+            Err(e) => {
+                eprintln!("error generating fixture {name}: {e}");
                 return 1;
             }
         }
-        repos.insert(n.into(), p);
     }
     for (i, a) in args.iter().enumerate() {
         if a == "--repo" {
@@ -101,126 +127,205 @@ fn run(args: &[String], dir: &Path) -> i32 {
             }
         }
     }
-    if !repos.contains_key("medium") || !repos.contains_key("large") {
-        res.notes.push("medium/large not given (pass --repo medium=<cargo checkout> --repo large=<linux checkout>); their targets weren't measured".into());
-    }
 
-    let mut put = |k: String, v: f64| {
-        println!("{k:<48} {v:>10.1}");
-        res.metrics.insert(k, v);
+    let git_ver = git_version();
+    let (commit, dirty_tree) = git_commit_and_dirty();
+    let host = sys::collect_host_info(git_ver.clone());
+    let now = chrono::Utc::now();
+
+    let mut report = EvalReport {
+        schema_version: SCHEMA_VERSION,
+        date: now.format("%Y-%m-%d").to_string(),
+        timestamp_utc: now.to_rfc3339(),
+        os: std::env::consts::OS.into(),
+        commit,
+        dirty_tree,
+        profile: profile.clone(),
+        tier: tier.clone(),
+        quick: tier != "full",
+        git: git_ver,
+        host,
+        metrics: BTreeMap::new(),
+        startup_phases_ms: BTreeMap::new(),
+        resources: Default::default(),
+        invariants: Vec::new(),
+        score: Default::default(),
+        notes: Vec::new(),
     };
 
-    for (name, path) in &repos {
-        match measure::status_ms(path, runs) {
-            Ok(v) => put(format!("P7.status_ms.{name}"), v),
-            Err(e) => eprintln!("status {name}: {e}"),
-        }
-        if name != "conflict" {
-            match measure::history_first_page_ms(path, runs) {
-                Ok(v) => put(format!("P8.history_first_page_ms.{name}"), v),
-                Err(e) => eprintln!("history {name}: {e}"),
-            }
-        }
+    if !repos.contains_key("medium") || !repos.contains_key("large") {
+        report.notes.push("medium/large checkouts not passed (--repo medium=<cargo> --repo large=<linux>); synthetic proxies ran instead.".into());
     }
-    if let Some(small) = repos.get("small") {
-        match measure::diff_ms(small, "diff5k.rs", runs) {
-            Ok((v, lines)) => {
-                put("P10.diff_plain_ms.5k".into(), v);
-                put("P10.diff_lines.5k".into(), lines as f64);
+
+    // Tier 1 microbenchmarks always run (fast, deterministic, allocation-tracked).
+    micro::run_all(&mut report, &repos, runs);
+
+    // Tier 2 / Tier 3 live GUI + Resource eval.
+    if tier != "micro" {
+        let app = arg_value(args, "--app").map(PathBuf::from).or_else(|| {
+            let exe = format!("gh-rustop{}", std::env::consts::EXE_SUFFIX);
+            let p1 = PathBuf::from("target").join(&profile).join(&exe);
+            if p1.exists() {
+                return Some(p1);
             }
-            Err(e) => eprintln!("diff: {e}"),
+            let p2 = PathBuf::from("target/release").join(&exe);
+            p2.exists().then_some(p2)
+        });
+        match app {
+            Some(app_path) => {
+                let opts = if tier == "full" {
+                    gui::GuiEvalOptions { app: app_path, runs, idle_secs: 60, unfocused_secs: 20, recovery_checkpoints_secs: vec![5, 15, 30], leak_cycles: 10 }
+                } else {
+                    gui::GuiEvalOptions { app: app_path, runs, idle_secs: 10, unfocused_secs: 5, recovery_checkpoints_secs: vec![3, 8, 15], leak_cycles: 5 }
+                };
+                gui::run_all(&mut report, &repos, &opts);
+            }
+            None => {
+                report.notes.push(format!("app binary not found; build with `cargo build --profile {profile} -p gh-rustop --features bench` or pass --app"));
+            }
         }
     }
 
-    // The app itself, if a bench build is available.
-    let app = arg_value(args, "--app").map(PathBuf::from).or_else(|| {
-        let p = PathBuf::from("target/release").join(if cfg!(windows) { "gh-rustop.exe" } else { "gh-rustop" });
-        p.exists().then_some(p)
-    });
-    match app {
-        Some(app) => {
-            let home = match tempfile::tempdir() {
-                Ok(h) => h,
-                Err(e) => {
-                    eprintln!("error: {e}");
-                    return 1;
-                }
-            };
-            let repo = repos.get("medium").or(repos.get("small")).cloned().unwrap_or_default();
-            // First launch on a fresh profile, then warm launches.
-            let mut warm = Vec::new();
-            for i in 0..=runs {
-                match measure::run_app(&app, home.path(), &repo, None) {
-                    Ok(r) => match r.ready_ms {
-                        Some(ms) if i == 0 => put("P1.first_start_ms".into(), ms),
-                        Some(ms) => warm.push(ms),
-                        None => eprintln!("no GH_RUSTOP_READY (was the app built with --features bench?)"),
-                    },
-                    Err(e) => eprintln!("app: {e}"),
-                }
-            }
-            if let Some(m) = measure::median(warm) {
-                put("P2.warm_start_ms".into(), m);
-            }
-            let idle = Duration::from_secs(if quick { 10 } else { 60 });
-            match measure::run_app(&app, home.path(), &repo, Some(idle)) {
-                Ok(r) => {
-                    if let Some(p) = r.pss_kb {
-                        put("P3.idle_pss_mb".into(), p as f64 / 1024.0);
-                    }
-                    if let Some(r) = r.rss_kb {
-                        put("P3.idle_rss_mb".into(), r as f64 / 1024.0);
-                    }
-                }
-                Err(e) => eprintln!("app memory: {e}"),
-            }
-            res.notes.push("P1 here is the first start on a fresh profile; a true cold start needs a reboot (or dropped caches) first".into());
-        }
-        None => res.notes.push("app not measured: build it with `cargo build --release -p gh-rustop --features bench` or pass --app".into()),
-    }
-    res.notes.push("P4 (busy session) needs the debug IPC command, which isn't implemented yet".into());
+    report.finalize_score();
 
-    let out_dir = dir.join("results");
-    let _ = std::fs::create_dir_all(&out_dir);
-    let out = out_dir.join(format!("{}-{}.json", res.date, res.os));
-    match serde_json::to_string_pretty(&res).map_err(|e| e.to_string()).and_then(|s| std::fs::write(&out, s).map_err(|e| e.to_string())) {
-        Ok(()) => println!("\nwrote {}", out.display()),
-        Err(e) => {
-            eprintln!("error writing results: {e}");
+    // Write JSON output if `--out` or `--save-baseline` was requested.
+    if let Some(p) = &out_path {
+        if let Some(parent) = p.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        match serde_json::to_string_pretty(&report).map_err(|e| e.to_string()).and_then(|s| std::fs::write(p, s).map_err(|e| e.to_string())) {
+            Ok(()) => eprintln!("wrote {}", p.display()),
+            Err(e) => {
+                eprintln!("error writing {}: {e}", p.display());
+                return 1;
+            }
+        }
+    }
+    if save_baseline {
+        let out_dir = dir.join("results");
+        let _ = std::fs::create_dir_all(&out_dir);
+        let out = out_dir.join(format!("{}-{}.json", report.date, report.os));
+        match serde_json::to_string_pretty(&report).map_err(|e| e.to_string()).and_then(|s| std::fs::write(&out, s).map_err(|e| e.to_string())) {
+            Ok(()) => eprintln!("saved baseline {}", out.display()),
+            Err(e) => {
+                eprintln!("error writing baseline: {e}");
+                return 1;
+            }
+        }
+        if let Err(e) = write_table(dir) {
+            eprintln!("error updating bench/README.md table: {e}");
             return 1;
         }
     }
-    for n in &res.notes {
-        println!("note: {n}");
+
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
+    } else {
+        compare::print_agent_report(&report);
+        for n in &report.notes {
+            println!("note: {n}");
+        }
     }
-    match write_table(dir) {
-        Ok(()) => 0,
+
+    if !report.score.valid {
+        return 3;
+    }
+    if strict && report.score.budget_passed < report.score.budget_total {
+        return 1;
+    }
+    0
+}
+
+fn cmd_compare(args: &[String]) -> i32 {
+    let positionals: Vec<&String> = args
+        .iter()
+        .enumerate()
+        .filter(|(i, a)| !a.starts_with('-') && (*i == 0 || !matches!(args[i - 1].as_str(), "--min-pct" | "--max-regression-pct")))
+        .map(|(_, a)| a)
+        .collect();
+    if positionals.len() < 2 {
+        eprintln!("usage: gh-rustop-bench compare <baseline.json> <candidate.json> [--min-pct 3.0] [--max-regression-pct 5.0] [--json]");
+        return 2;
+    }
+    let min_pct = arg_value(args, "--min-pct").and_then(|v| v.parse::<f64>().ok()).unwrap_or(3.0);
+    let max_reg = arg_value(args, "--max-regression-pct").and_then(|v| v.parse::<f64>().ok()).unwrap_or(5.0);
+    let json_out = has_flag(args, "--json");
+
+    let base = match load_report(Path::new(positionals[0])) {
+        Ok(r) => r,
         Err(e) => {
-            eprintln!("error updating the README table: {e}");
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+    let cand = match load_report(Path::new(positionals[1])) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+    let cmp = compare::compare(&base, &cand, min_pct, max_reg);
+    compare::print_compare(&cmp, json_out);
+    if cmp.accepted { 0 } else { 1 }
+}
+
+fn cmd_merge(args: &[String]) -> i32 {
+    let json_out = has_flag(args, "--json");
+    let strict = has_flag(args, "--strict");
+    let files: Vec<String> = args.iter().filter(|a| !a.starts_with('-')).cloned().collect();
+    match compare::merge_reports(&files, json_out, strict) {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("error: {e}");
             1
         }
     }
 }
 
+fn cmd_gate(args: &[String]) -> i32 {
+    let Some(path) = args.iter().find(|a| !a.starts_with('-')) else {
+        eprintln!("usage: gh-rustop-bench gate <report.json>");
+        return 2;
+    };
+    let rep = match load_report(Path::new(path)) {
+        Ok(r) => r,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 1;
+        }
+    };
+    compare::print_agent_report(&rep);
+    if !rep.score.valid {
+        eprintln!("GATE FAILED: correctness invariants failed");
+        return 3;
+    }
+    if rep.score.budget_passed < rep.score.budget_total {
+        eprintln!("GATE FAILED: {}/{} SPEC budgets passed", rep.score.budget_passed, rep.score.budget_total);
+        return 1;
+    }
+    println!("GATE PASSED: {}/{} SPEC budgets and all invariants passed", rep.score.budget_passed, rep.score.budget_total);
+    0
+}
+
 const TABLE_START: &str = "<!-- results:start -->";
 const TABLE_END: &str = "<!-- results:end -->";
 
-/// Regenerates the results table in `bench/README.md`.
+/// Regenerates the results table in `bench/README.md` from both v1 and v2 JSON files.
 fn write_table(dir: &Path) -> Result<(), String> {
-    let mut all: Vec<Results> = Vec::new();
+    let mut all: Vec<EvalReport> = Vec::new();
     if let Ok(rd) = std::fs::read_dir(dir.join("results")) {
         for e in rd.flatten() {
             if e.path().extension().is_some_and(|x| x == "json") {
-                if let Ok(r) =
-                    std::fs::read_to_string(e.path()).map_err(|e| e.to_string()).and_then(|s| serde_json::from_str::<Results>(&s).map_err(|e| e.to_string()))
-                {
+                if let Ok(r) = load_report(&e.path()) {
                     all.push(r);
                 }
             }
         }
     }
     all.sort_by(|a, b| (&b.date, &b.os).cmp(&(&a.date, &a.os)));
-    let mut keys: Vec<String> = all.iter().flat_map(|r| r.metrics.keys().cloned()).collect();
+    let flats: Vec<BTreeMap<String, f64>> = all.iter().take(6).map(EvalReport::flat_medians).collect();
+    let mut keys: Vec<String> = flats.iter().flat_map(|m| m.keys().cloned()).collect();
     keys.sort();
     keys.dedup();
     let mut t = String::from(TABLE_START);
@@ -235,8 +340,8 @@ fn write_table(dir: &Path) -> Result<(), String> {
     t.push('\n');
     for k in &keys {
         t.push_str(&format!("| `{k}` |"));
-        for r in all.iter().take(6) {
-            t.push_str(&r.metrics.get(k).map(|v| format!(" {v:.1} |")).unwrap_or_else(|| " – |".into()));
+        for m in &flats {
+            t.push_str(&m.get(k).map(|v| format!(" {v:.1} |")).unwrap_or_else(|| " – |".into()));
         }
         t.push('\n');
     }

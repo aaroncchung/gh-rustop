@@ -49,7 +49,7 @@ fn blob(stream: &mut Vec<u8>, path: &str, content: &str) {
 }
 
 fn source_file(i: usize, variant: usize, lines: usize) -> String {
-    let mut s = String::with_capacity(lines * 40);
+    let mut s = String::with_capacity(lines * 42);
     for l in 0..lines {
         s.push_str(&format!("fn f_{i}_{l}() -> u32 {{ {} }}\n", (l * 7 + variant) % 1000));
     }
@@ -81,6 +81,7 @@ pub fn small(dir: &Path) -> Result<()> {
         }
     }
     fast_import(dir, &s)?;
+    let _ = git(dir, &["commit-graph", "write", "--reachable", "--split"]);
     std::fs::write(dir.join("diff5k.rs"), source_file(9999, 1, 2500)).map_err(|e| e.to_string())?;
     Ok(())
 }
@@ -126,9 +127,91 @@ pub fn conflict(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// `busy`: deterministic fixture for P4 busy-session eval — 2,000 commits,
+/// commit-graph, plus `diff20k.rs` (10,000-line file fully modified → 20,001-line diff).
+pub fn busy(dir: &Path) -> Result<()> {
+    init(dir)?;
+    let mut s = Vec::new();
+    let t0 = 1_700_000_000i64;
+    for c in 0..2_000usize {
+        let msg = format!("Busy commit {c}: touch crate {}", c % 40);
+        s.extend_from_slice(b"commit refs/heads/main\n");
+        s.extend_from_slice(format!("committer Bench{} <bench{}@example.invalid> {} +0000\n", c % 12, c % 12, t0 + c as i64 * 1800).as_bytes());
+        s.extend_from_slice(format!("data {}\n{msg}\n", msg.len()).as_bytes());
+        if c == 0 {
+            for i in 0..40 {
+                blob(&mut s, &format!("pkg/m_{i}.rs"), &source_file(i, 0, 80));
+            }
+            blob(&mut s, "README.md", "# busy\n\nP4 busy-session fixture.\n");
+        } else {
+            blob(&mut s, &format!("pkg/m_{}.rs", c % 40), &source_file(c % 40, c, 80));
+        }
+        if c == 1_999 {
+            blob(&mut s, "diff20k.rs", &source_file(20000, 0, 10_000));
+        }
+    }
+    fast_import(dir, &s)?;
+    let _ = git(dir, &["commit-graph", "write", "--reachable", "--split"]);
+    std::fs::write(dir.join("diff20k.rs"), source_file(20000, 1, 10_000)).map_err(|e| e.to_string())?;
+    Ok(())
+}
+
+/// `medium_synth`: offline deterministic mid-size repo (5,000 commits, 1,200 tracked files,
+/// 10 branches, commit-graph) used when real `rust-lang/cargo` isn't passed via `--repo`.
+pub fn medium_synth(dir: &Path) -> Result<()> {
+    init(dir)?;
+    let mut s = Vec::new();
+    let t0 = 1_680_000_000i64;
+    for c in 0..5_000usize {
+        let msg = format!("Synth commit {c}: update component {}", c % 120);
+        s.extend_from_slice(b"commit refs/heads/main\n");
+        if c % 500 == 0 && c > 0 {
+            s.extend_from_slice(format!("mark :{}\n", c / 500).as_bytes());
+        }
+        s.extend_from_slice(format!("committer Dev{} <dev{}@example.invalid> {} +0000\n", c % 25, c % 25, t0 + c as i64 * 900).as_bytes());
+        s.extend_from_slice(format!("data {}\n{msg}\n", msg.len()).as_bytes());
+        if c == 0 {
+            for i in 0..1_200 {
+                blob(&mut s, &format!("crates/c{}/f_{i}.rs", i / 100), &format!("pub const V_{i}: u32 = {i};\n"));
+            }
+            blob(&mut s, "README.md", "# medium_synth\n\nSynthetic mid-size repo.\n");
+        } else {
+            let i = c % 1_200;
+            blob(&mut s, &format!("crates/c{}/f_{i}.rs", i / 100), &format!("pub const V_{i}: u32 = {};\n", i + c));
+        }
+    }
+    for b in 1..=9usize {
+        let msg = format!("Branch feature-{b} tip");
+        s.extend_from_slice(format!("commit refs/heads/feature-{b}\n").as_bytes());
+        s.extend_from_slice(format!("committer Dev{b} <dev{b}@example.invalid> {} +0000\n", t0 + 5_000 * 900 + b as i64 * 60).as_bytes());
+        s.extend_from_slice(format!("data {}\n{msg}\nfrom :{b}\n", msg.len()).as_bytes());
+        blob(&mut s, &format!("branch_{b}.txt"), &format!("branch {b}\n"));
+    }
+    fast_import(dir, &s)?;
+    let _ = git(dir, &["commit-graph", "write", "--reachable", "--split"]);
+    Ok(())
+}
+
+pub fn ensure_synthetic(root: &Path, name: &str) -> Result<PathBuf> {
+    let p = root.join(name);
+    let ready = p.join(".git").join("refs/heads/main").exists() || p.join(".git").join("packed-refs").exists();
+    if !ready {
+        eprintln!("generating synthetic fixture '{name}' in {}...", p.display());
+        match name {
+            "small" => small(&p)?,
+            "dirty" => dirty(&p)?,
+            "conflict" => conflict(&p)?,
+            "busy" => busy(&p)?,
+            "medium_synth" => medium_synth(&p)?,
+            other => return Err(format!("unknown synthetic fixture '{other}'")),
+        }
+    }
+    Ok(p)
+}
+
 pub fn generate_all(root: &Path) -> Result<Vec<(String, PathBuf)>> {
     let mut out = Vec::new();
-    for (name, f) in [("small", small as fn(&Path) -> Result<()>), ("dirty", dirty), ("conflict", conflict)] {
+    for (name, f) in [("small", small as fn(&Path) -> Result<()>), ("dirty", dirty), ("conflict", conflict), ("busy", busy), ("medium_synth", medium_synth)] {
         let p = root.join(name);
         eprintln!("generating {name} in {}", p.display());
         f(&p)?;

@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+bench = ["gh-rustop-state/bench", "dep:serde_json"]
+
 [dependencies]
 gh-rustop-state.workspace = true
 gpui.workspace = true
@@ -13,6 +16,7 @@ anyhow.workspace = true
 futures.workspace = true
 tracing.workspace = true
 serde.workspace = true
+serde_json = { workspace = true, optional = true }
 toml.workspace = true
 chrono.workspace = true
 nucleo-matcher.workspace = true

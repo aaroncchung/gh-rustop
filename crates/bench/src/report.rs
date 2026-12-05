@@ -1,0 +1,224 @@
+//! Unified EvalReport schema (v2) with v1 compatibility for `bench/results/`.
+
+use std::collections::BTreeMap;
+
+use serde::{Deserialize, Serialize};
+
+use crate::stats::{MetricCategory, MetricSummary, MetricUnit, spec_budget};
+use crate::sys::{HostInfo, MemoryBreakdown, WindowResourceSummary};
+
+pub const SCHEMA_VERSION: u32 = 2;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct InvariantResult {
+    pub name: String,
+    pub passed: bool,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ResourceReport {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idle_focused: Option<WindowResourceSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idle_unfocused: Option<WindowResourceSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub busy_session: Option<WindowResourceSummary>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub recovery_after_close_mb: Option<Vec<(u64, f64)>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub leak_cycle_mem_mb: Option<Vec<f64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub leak_slope_mb_per_cycle: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub idle_breakdown_mb: Option<BTreeMap<String, f64>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub busy_breakdown_mb: Option<BTreeMap<String, f64>>,
+}
+
+/// Normalized optimization score (0..100+, higher is better; 100 = exactly at all SPEC budgets).
+/// Lower latency/memory/CPU increases score; failing invariants invalidates the run.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct CompositeScore {
+    pub valid: bool,
+    pub overall: f64,
+    pub latency_score: f64,
+    pub resource_score: f64,
+    pub budget_passed: usize,
+    pub budget_total: usize,
+    pub invariants_passed: usize,
+    pub invariants_total: usize,
+    pub noisy_metrics: usize,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EvalReport {
+    pub schema_version: u32,
+    pub date: String,
+    pub timestamp_utc: String,
+    pub os: String,
+    pub commit: String,
+    pub dirty_tree: bool,
+    pub profile: String,
+    pub tier: String,
+    pub quick: bool,
+    pub git: String,
+    pub host: HostInfo,
+    pub metrics: BTreeMap<String, MetricSummary>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub startup_phases_ms: BTreeMap<String, f64>,
+    #[serde(default)]
+    pub resources: ResourceReport,
+    #[serde(default)]
+    pub invariants: Vec<InvariantResult>,
+    #[serde(default)]
+    pub score: CompositeScore,
+    #[serde(default)]
+    pub notes: Vec<String>,
+}
+
+impl EvalReport {
+    pub fn record_metric(&mut self, key: impl Into<String>, summary: MetricSummary) {
+        self.metrics.insert(key.into(), summary);
+    }
+
+    pub fn record_invariant(&mut self, name: impl Into<String>, passed: bool, detail: impl Into<String>) {
+        self.invariants.push(InvariantResult { name: name.into(), passed, detail: detail.into() });
+    }
+
+    pub fn set_idle_breakdown(&mut self, b: &MemoryBreakdown) {
+        self.resources.idle_breakdown_mb = Some(b.to_mb_map());
+    }
+
+    pub fn set_busy_breakdown(&mut self, b: &MemoryBreakdown) {
+        self.resources.busy_breakdown_mb = Some(b.to_mb_map());
+    }
+
+    /// Recomputes `CompositeScore` from all recorded metrics and invariants.
+    /// Each budgeted metric contributes `100.0 * (budget / median).clamp(0.1, 3.0)` so
+    /// faster / leaner builds steadily improve the score while budget violations drop below 100.
+    pub fn finalize_score(&mut self) {
+        let mut budget_passed = 0usize;
+        let mut budget_total = 0usize;
+        let mut lat_sum = 0.0;
+        let mut lat_n = 0usize;
+        let mut res_sum = 0.0;
+        let mut res_n = 0usize;
+        let mut noisy = 0usize;
+
+        for m in self.metrics.values() {
+            if m.noisy {
+                noisy += 1;
+            }
+            if let Some(budget) = m.budget {
+                budget_total += 1;
+                if m.median <= budget {
+                    budget_passed += 1;
+                }
+                let ratio = if m.median <= 1e-6 { 2.0 } else { (budget / m.median).clamp(0.1, 3.0) };
+                let pts = 100.0 * ratio;
+                match m.category {
+                    MetricCategory::Latency => {
+                        lat_sum += pts;
+                        lat_n += 1;
+                    }
+                    MetricCategory::Memory | MetricCategory::Cpu | MetricCategory::Size | MetricCategory::Resource => {
+                        res_sum += pts;
+                        res_n += 1;
+                    }
+                }
+            }
+        }
+
+        let latency_score = if lat_n > 0 { lat_sum / lat_n as f64 } else { 100.0 };
+        let resource_score = if res_n > 0 { res_sum / res_n as f64 } else { 100.0 };
+        // Equal 50/50 weight between latency and resource efficiency when both are present.
+        let overall = match (lat_n > 0, res_n > 0) {
+            (true, true) => 0.5 * latency_score + 0.5 * resource_score,
+            (true, false) => latency_score,
+            (false, true) => resource_score,
+            (false, false) => 0.0,
+        };
+        let invariants_total = self.invariants.len();
+        let invariants_passed = self.invariants.iter().filter(|i| i.passed).count();
+        let valid = invariants_passed == invariants_total;
+
+        self.score = CompositeScore {
+            valid,
+            overall,
+            latency_score,
+            resource_score,
+            budget_passed,
+            budget_total,
+            invariants_passed,
+            invariants_total,
+            noisy_metrics: noisy,
+        };
+    }
+
+    /// Flat metric median map (used for generating `bench/README.md` tables).
+    pub fn flat_medians(&self) -> BTreeMap<String, f64> {
+        self.metrics.iter().map(|(k, v)| (k.clone(), v.median)).collect()
+    }
+}
+
+/// Legacy v1 JSON format (`bench/results/2026-12-04-*.json`), still readable by `compare` and `table`.
+#[derive(Debug, Deserialize)]
+struct LegacyV1Results {
+    date: String,
+    os: String,
+    quick: bool,
+    git: String,
+    metrics: BTreeMap<String, f64>,
+    #[serde(default)]
+    notes: Vec<String>,
+}
+
+/// Loads either a v2 `EvalReport` or a legacy v1 results file into `EvalReport`.
+pub fn load_report(path: &std::path::Path) -> Result<EvalReport, String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+    if let Ok(r) = serde_json::from_str::<EvalReport>(&text) {
+        return Ok(r);
+    }
+    let v1: LegacyV1Results = serde_json::from_str(&text).map_err(|e| format!("parse {}: {e}", path.display()))?;
+    let mut metrics = BTreeMap::new();
+    for (k, val) in v1.metrics {
+        let (unit, cat) = infer_unit_cat(&k);
+        metrics.insert(k.clone(), MetricSummary::single(val, unit, cat, spec_budget(&k)));
+    }
+    let mut rep = EvalReport {
+        schema_version: 1,
+        date: v1.date,
+        timestamp_utc: String::new(),
+        os: v1.os.clone(),
+        commit: String::new(),
+        dirty_tree: false,
+        profile: "release".into(),
+        tier: if v1.quick { "quick".into() } else { "full".into() },
+        quick: v1.quick,
+        git: v1.git.clone(),
+        host: HostInfo { os: v1.os, git_version: v1.git, ..Default::default() },
+        metrics,
+        startup_phases_ms: BTreeMap::new(),
+        resources: ResourceReport::default(),
+        invariants: Vec::new(),
+        score: CompositeScore::default(),
+        notes: v1.notes,
+    };
+    rep.finalize_score();
+    Ok(rep)
+}
+
+fn infer_unit_cat(key: &str) -> (MetricUnit, MetricCategory) {
+    if key.ends_with("_mb") || key.contains("_mem_") || key.contains("_pss_") || key.contains("_rss_") {
+        (MetricUnit::Mb, MetricCategory::Memory)
+    } else if key.ends_with("_pct") {
+        (MetricUnit::Pct, MetricCategory::Cpu)
+    } else if key.ends_with("_us") {
+        (MetricUnit::Us, MetricCategory::Latency)
+    } else if key.contains("_lines") {
+        (MetricUnit::Count, MetricCategory::Resource)
+    } else {
+        (MetricUnit::Ms, MetricCategory::Latency)
+    }
+}

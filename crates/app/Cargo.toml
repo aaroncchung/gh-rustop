@@ -11,8 +11,8 @@ name = "gh-rustop"
 path = "src/main.rs"
 
 [features]
-# Prints `GH_RUSTOP_READY <ms>` when the first repo view with data is drawn (§3.2).
-bench = []
+# Enables ready-signal, startup phase telemetry, and the bench control IPC (§3.2).
+bench = ["gh-rustop-ui/bench", "gh-rustop-state/bench", "gh-rustop-platform/bench"]
 
 [dependencies]
 gh-rustop-ui.workspace = true

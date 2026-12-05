@@ -4,7 +4,7 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 publish = false
-description = "Measurements for gh-rustop's performance targets (§3), run with `cargo xtask bench`"
+description = "Cross-OS performance & resource eval for gh-rustop (§3), run with `cargo xtask eval` / `cargo xtask bench`"
 
 [[bin]]
 name = "gh-rustop-bench"
@@ -12,14 +12,29 @@ path = "src/main.rs"
 
 [dependencies]
 gh-rustop-git.workspace = true
+gh-rustop-state = { workspace = true, features = ["bench"] }
+gh-rustop-store.workspace = true
+gh-rustop-platform = { workspace = true, features = ["bench"] }
 serde.workspace = true
 serde_json.workspace = true
 chrono.workspace = true
 tokio.workspace = true
 tempfile.workspace = true
+parking_lot.workspace = true
 
 [target.'cfg(unix)'.dependencies]
 libc.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_System_Diagnostics_ToolHelp",
+    "Win32_System_JobObjects",
+    "Win32_System_Memory",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+] }
 
 [lints]
 workspace = true

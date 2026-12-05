@@ -1,0 +1,337 @@
+//! Statistical baseline-vs-candidate comparison, regression gating, cross-OS
+//! merging (Ubuntu + Windows), and compact agent-loop reporting.
+
+use std::collections::BTreeSet;
+use std::path::Path;
+
+use serde::Serialize;
+
+use crate::report::{EvalReport, load_report};
+use crate::stats::{ChangeVerdict, classify_delta};
+
+#[derive(Debug, Serialize)]
+pub struct MetricDiff {
+    pub key: String,
+    pub unit: String,
+    pub base_median: f64,
+    pub cand_median: f64,
+    pub delta_abs: f64,
+    pub delta_pct: f64,
+    pub p_value: f64,
+    pub verdict: ChangeVerdict,
+    pub budget: Option<f64>,
+    pub budget_regressed: bool,
+}
+
+#[derive(Debug, Serialize)]
+pub struct CompareReport {
+    pub accepted: bool,
+    pub reason: String,
+    pub warnings: Vec<String>,
+    pub base_score: f64,
+    pub cand_score: f64,
+    pub score_delta: f64,
+    pub improved: usize,
+    pub regressed: usize,
+    pub unchanged: usize,
+    pub noisy: usize,
+    pub metrics: Vec<MetricDiff>,
+}
+
+pub fn compare(base: &EvalReport, cand: &EvalReport, min_pct: f64, max_regression_pct: f64) -> CompareReport {
+    let mut warnings = Vec::new();
+    if base.os != cand.os {
+        warnings.push(format!("OS mismatch: baseline={} vs candidate={}", base.os, cand.os));
+    }
+    if base.profile != cand.profile {
+        warnings.push(format!("Build profile mismatch: baseline={} vs candidate={}", base.profile, cand.profile));
+    }
+    if !base.host.gpu_mode.is_empty() && !cand.host.gpu_mode.is_empty() && base.host.gpu_mode != cand.host.gpu_mode {
+        warnings.push(format!("GPU mode mismatch: baseline={} vs candidate={}", base.host.gpu_mode, cand.host.gpu_mode));
+    }
+
+    let mut keys: BTreeSet<String> = BTreeSet::new();
+    keys.extend(base.metrics.keys().cloned());
+    keys.retain(|k| cand.metrics.contains_key(k));
+
+    let mut diffs = Vec::new();
+    let mut improved = 0usize;
+    let mut regressed = 0usize;
+    let mut unchanged = 0usize;
+    let mut noisy = 0usize;
+    let mut hard_veto: Vec<String> = Vec::new();
+
+    if !cand.score.valid {
+        hard_veto.push(format!("candidate failed correctness invariants ({}/{})", cand.score.invariants_passed, cand.score.invariants_total));
+    }
+
+    for k in keys {
+        let b = &base.metrics[&k];
+        let c = &cand.metrics[&k];
+        let (delta_abs, delta_pct, p_value, verdict) = classify_delta(b, c, min_pct);
+        let budget_regressed = b.budget_pass == Some(true) && c.budget_pass == Some(false);
+        match verdict {
+            ChangeVerdict::Improved => improved += 1,
+            ChangeVerdict::Regressed => {
+                regressed += 1;
+                if delta_pct > max_regression_pct {
+                    hard_veto.push(format!("{k} regressed by +{delta_pct:.1}% ({:.1} -> {:.1} {})", b.median, c.median, b.unit.label()));
+                }
+            }
+            ChangeVerdict::Unchanged => unchanged += 1,
+            ChangeVerdict::Noisy => noisy += 1,
+        }
+        if budget_regressed {
+            hard_veto.push(format!("{k} broke SPEC budget ({:.1} > {:.1})", c.median, c.budget.unwrap_or(0.0)));
+        }
+        diffs.push(MetricDiff {
+            key: k,
+            unit: b.unit.label().into(),
+            base_median: b.median,
+            cand_median: c.median,
+            delta_abs,
+            delta_pct,
+            p_value,
+            verdict,
+            budget: c.budget,
+            budget_regressed,
+        });
+    }
+
+    let score_delta = cand.score.overall - base.score.overall;
+    let accepted = hard_veto.is_empty();
+    let reason = if accepted {
+        format!("PASS (score {:+.2}, {improved} improved, {regressed} minor regressions, {noisy} noisy)", score_delta)
+    } else {
+        format!("REJECT: {}", hard_veto.join("; "))
+    };
+
+    CompareReport {
+        accepted,
+        reason,
+        warnings,
+        base_score: base.score.overall,
+        cand_score: cand.score.overall,
+        score_delta,
+        improved,
+        regressed,
+        unchanged,
+        noisy,
+        metrics: diffs,
+    }
+}
+
+pub fn print_agent_report(rep: &EvalReport) {
+    println!("=== gh-rustop eval summary ===");
+    println!(
+        "os={} ({}) | gpu={} ({}) | profile={} | tier={} | commit={}{}",
+        rep.os,
+        rep.host.display_server,
+        rep.host.gpu_mode,
+        rep.host.gpu_hint,
+        rep.profile,
+        rep.tier,
+        rep.commit,
+        if rep.dirty_tree { "+dirty" } else { "" }
+    );
+    println!(
+        "score={:.1} (latency={:.1}, resources={:.1}) | budgets={}/{} | invariants={}/{} | valid={} | noisy={}",
+        rep.score.overall,
+        rep.score.latency_score,
+        rep.score.resource_score,
+        rep.score.budget_passed,
+        rep.score.budget_total,
+        rep.score.invariants_passed,
+        rep.score.invariants_total,
+        rep.score.valid,
+        rep.score.noisy_metrics
+    );
+
+    println!("\nMetrics:");
+    for (k, m) in &rep.metrics {
+        let budget = match (m.budget, m.budget_pass) {
+            (Some(b), Some(true)) => format!("[PASS <= {b:.1}]"),
+            (Some(b), Some(false)) => format!("[FAIL >  {b:.1}]"),
+            _ => String::new(),
+        };
+        let noise = if m.noisy { format!(" NOISY({:.0}%)", m.spread_pct) } else { String::new() };
+        let alloc = match &m.alloc {
+            Some(a) => format!(" | alloc: {}x {:.0}KB peak={:.0}KB", a.alloc_count, a.alloc_kb, a.peak_live_kb),
+            None => String::new(),
+        };
+        println!("  {k:<40} {:>8.2} {:<6} (p95={:>7.2}, n={}) {budget}{noise}{alloc}", m.median, m.unit.label(), m.p95, m.samples.len());
+    }
+
+    if !rep.startup_phases_ms.is_empty() {
+        println!("\nStartup Phase Breakdown (median ms from process start / durations):");
+        for (k, v) in &rep.startup_phases_ms {
+            println!("  {k:<36} {:>8.2} ms", v);
+        }
+    }
+
+    if let Some(ref b) = rep.resources.idle_breakdown_mb {
+        println!("\nIdle Memory Attribution (MB):");
+        for (k, v) in b {
+            println!("  {k:<24} {:>8.2} MB", v);
+        }
+    }
+    if let Some(ref b) = rep.resources.busy_breakdown_mb {
+        println!("\nBusy Memory Attribution (MB):");
+        for (k, v) in b {
+            println!("  {k:<24} {:>8.2} MB", v);
+        }
+    }
+
+    let failed: Vec<_> = rep.invariants.iter().filter(|i| !i.passed).collect();
+    if !failed.is_empty() {
+        println!("\nFAILED INVARIANTS:");
+        for f in failed {
+            println!("  FAIL {}: {}", f.name, f.detail);
+        }
+    }
+}
+
+pub fn print_compare(cmp: &CompareReport, json_out: bool) {
+    if json_out {
+        println!("{}", serde_json::to_string_pretty(cmp).unwrap_or_default());
+        return;
+    }
+    println!("=== gh-rustop eval compare ===");
+    println!("verdict: {}", cmp.reason);
+    println!("score:   {:.1} -> {:.1} ({:+.2})", cmp.base_score, cmp.cand_score, cmp.score_delta);
+    for w in &cmp.warnings {
+        println!("WARN:    {w}");
+    }
+    println!();
+    for m in &cmp.metrics {
+        let tag = match m.verdict {
+            ChangeVerdict::Improved => "IMPROVED ",
+            ChangeVerdict::Regressed => "REGRESSED",
+            ChangeVerdict::Unchanged => "unchanged",
+            ChangeVerdict::Noisy => "NOISY    ",
+        };
+        let bflag = if m.budget_regressed { " [BROKE BUDGET]" } else { "" };
+        println!("  [{tag}] {:<38} {:>8.2} -> {:>8.2} {:<6} ({:+6.1}%, p={:.3}){bflag}", m.key, m.base_median, m.cand_median, m.unit, m.delta_pct, m.p_value);
+    }
+}
+
+/// Prints a unified side-by-side Ubuntu + Windows scorecard from 2+ EvalReports.
+pub fn merge_reports(paths: &[String], json_out: bool, strict: bool) -> Result<i32, String> {
+    let mut reports = Vec::new();
+    for p in paths {
+        reports.push(load_report(Path::new(p))?);
+    }
+    if reports.is_empty() {
+        return Err("pass at least one report JSON path".into());
+    }
+    let mut keys: BTreeSet<String> = BTreeSet::new();
+    for r in &reports {
+        keys.extend(r.metrics.keys().cloned());
+    }
+
+    if json_out {
+        let mut table = serde_json::Map::new();
+        for k in &keys {
+            let mut row = serde_json::Map::new();
+            for r in &reports {
+                if let Some(m) = r.metrics.get(k) {
+                    row.insert(format!("{}:{}", r.os, r.tier), serde_json::json!({ "median": m.median, "budget_pass": m.budget_pass }));
+                }
+            }
+            table.insert(k.clone(), serde_json::Value::Object(row));
+        }
+        println!("{}", serde_json::to_string_pretty(&serde_json::json!({ "reports": reports.len(), "metrics": table })).unwrap_or_default());
+        return Ok(0);
+    }
+
+    print!("| {:<38} | {:>8} |", "Metric", "Budget");
+    for r in &reports {
+        print!(" {:>18} |", format!("{} ({})", r.os, r.tier));
+    }
+    println!();
+    print!("|-{}-|-{}:|", "-".repeat(38), "-".repeat(7));
+    for _ in &reports {
+        print!("-{}:|", "-".repeat(17));
+    }
+    println!();
+
+    let mut all_pass = true;
+    for k in &keys {
+        let budget = reports.iter().find_map(|r| r.metrics.get(k).and_then(|m| m.budget));
+        let bstr = budget.map(|b| format!("<= {b:.1}")).unwrap_or_else(|| "–".into());
+        print!("| {:<38} | {:>8} |", k, bstr);
+        for r in &reports {
+            match r.metrics.get(k) {
+                Some(m) => {
+                    let mark = match m.budget_pass {
+                        Some(true) => "OK",
+                        Some(false) => {
+                            all_pass = false;
+                            "!!"
+                        }
+                        None => "  ",
+                    };
+                    print!(" {:>11.1} {:<3} {} |", m.median, m.unit.label(), mark);
+                }
+                None => print!(" {:>18} |", "–"),
+            }
+        }
+        println!();
+    }
+    println!();
+    for r in &reports {
+        println!(
+            "  {} ({}): score={:.1} (latency={:.1}, resources={:.1}), budgets={}/{}, valid={}",
+            r.os, r.tier, r.score.overall, r.score.latency_score, r.score.resource_score, r.score.budget_passed, r.score.budget_total, r.score.valid
+        );
+    }
+    Ok(if !strict || all_pass { 0 } else { 1 })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::report::EvalReport;
+    use crate::stats::{MetricCategory, MetricSummary, MetricUnit};
+
+    fn dummy_report(os: &str, warm_samples: Vec<f64>, mem: f64) -> EvalReport {
+        let mut r = EvalReport {
+            schema_version: 2,
+            date: "2026-12-04".into(),
+            timestamp_utc: String::new(),
+            os: os.into(),
+            commit: "abc1234".into(),
+            dirty_tree: false,
+            profile: "bench-fast".into(),
+            tier: "gui".into(),
+            quick: true,
+            git: "git 2.50".into(),
+            host: Default::default(),
+            metrics: Default::default(),
+            startup_phases_ms: Default::default(),
+            resources: Default::default(),
+            invariants: Vec::new(),
+            score: Default::default(),
+            notes: Vec::new(),
+        };
+        r.record_metric("P2.warm_start_ms", MetricSummary::from_samples(warm_samples, MetricUnit::Ms, MetricCategory::Latency, Some(250.0), None));
+        r.record_metric("P3.idle_mem_mb", MetricSummary::single(mem, MetricUnit::Mb, MetricCategory::Memory, Some(90.0)));
+        r.record_invariant("ok", true, "passed");
+        r.finalize_score();
+        r
+    }
+
+    #[test]
+    fn compare_accepts_improvement_and_rejects_regression() {
+        let base = dummy_report("linux", vec![200.0, 202.0, 199.0, 201.0, 200.0], 85.0);
+        let better = dummy_report("linux", vec![150.0, 151.0, 149.0, 152.0, 150.0], 75.0);
+        let worse = dummy_report("linux", vec![260.0, 265.0, 258.0, 262.0, 261.0], 85.0);
+
+        let c_good = compare(&base, &better, 3.0, 5.0);
+        assert!(c_good.accepted, "{}", c_good.reason);
+        assert!(c_good.score_delta > 0.0);
+
+        let c_bad = compare(&base, &worse, 3.0, 5.0);
+        assert!(!c_bad.accepted, "{}", c_bad.reason);
+    }
+}

@@ -23,6 +23,7 @@ pub struct SyntaxCache {
     key: Option<(String, usize, bool)>,
     /// Diff line index → highlight runs within that line's text.
     pub lines: Arc<HashMap<usize, LineStyles>>,
+    done: bool,
     task: Option<Task<()>>,
 }
 
@@ -58,6 +59,22 @@ impl SyntaxCache {
         }
     }
 
+    #[cfg(feature = "bench")]
+    pub fn is_done(&self, path: &str, diff: &Arc<FileDiff>) -> bool {
+        match &self.key {
+            Some((p, ptr, _)) if p == path && *ptr == Arc::as_ptr(diff) as usize => self.done,
+            _ => false,
+        }
+    }
+
+    #[cfg(feature = "bench")]
+    pub fn clear(&mut self) {
+        self.key = None;
+        self.lines = Arc::new(HashMap::new());
+        self.done = false;
+        self.task = None;
+    }
+
     pub fn request(&mut self, path: &str, diff: &Arc<FileDiff>, cx: &mut Context<AppView>) {
         let dark = cx.theme().mode.is_dark();
         let key = (path.to_string(), Arc::as_ptr(diff) as usize, dark);
@@ -66,15 +83,19 @@ impl SyntaxCache {
         }
         self.key = Some(key.clone());
         self.lines = Arc::new(HashMap::new());
+        self.done = false;
         let Some(lang) = language_for(path) else {
+            self.done = true;
             self.task = None;
             return;
         };
         let Some(text) = diff.text().cloned() else {
+            self.done = true;
             self.task = None;
             return;
         };
         if text.lines.len() > MAX_LINES {
+            self.done = true;
             self.task = None;
             return;
         }
@@ -134,6 +155,7 @@ impl SyntaxCache {
             let _ = this.update(cx, |v, cx| {
                 if v.syntax.key.as_ref() == Some(&key) {
                     v.syntax.lines = Arc::new(result);
+                    v.syntax.done = true;
                     cx.notify();
                 }
             });

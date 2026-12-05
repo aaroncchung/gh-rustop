@@ -65,6 +65,14 @@ codegen-units = 1
 panic = "abort"
 strip = "debuginfo"
 
+# Fast release-grade profile for iterative agent optimization loops:
+# keeps full -O3 optimization while avoiding slow fat-LTO relinks.
+[profile.bench-fast]
+inherits = "release"
+lto = "thin"
+codegen-units = 16
+strip = "debuginfo"
+
 [profile.dev.package."*"]
 opt-level = 2
 

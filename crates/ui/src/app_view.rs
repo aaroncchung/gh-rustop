@@ -69,7 +69,11 @@ pub struct AppView {
     pub create_readme: bool,
     pub settings_section: usize,
     ready_signal: Option<std::time::Instant>,
-    ready_sent: bool,
+    pub(crate) ready_sent: bool,
+    #[cfg(feature = "bench")]
+    pub(crate) ready_ms: Option<f64>,
+    #[cfg(feature = "bench")]
+    pub(crate) bench_frames: crate::bench::FrameTelemetry,
     _tasks: Vec<Task<()>>,
     _subs: Vec<Subscription>,
 }
@@ -80,6 +84,7 @@ impl AppView {
         mut rx: futures::channel::mpsc::UnboundedReceiver<()>,
         mut forwarded: futures::channel::mpsc::UnboundedReceiver<Forwarded>,
         ready_signal: Option<std::time::Instant>,
+        #[cfg(feature = "bench")] bench_rx: futures::channel::mpsc::UnboundedReceiver<crate::bench::BenchEnvelope>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -167,6 +172,10 @@ impl AppView {
                 }
             }
         }));
+        #[cfg(feature = "bench")]
+        tasks.push(cx.spawn_in(window, async move |this, cx| {
+            crate::bench::run_loop(this, bench_rx, cx).await;
+        }));
 
         let diff_split = ctrl.snapshot().settings.diffs.layout == DiffLayout::Split;
         let focus = cx.focus_handle();
@@ -214,6 +223,10 @@ impl AppView {
             settings_section: 0,
             ready_signal,
             ready_sent: false,
+            #[cfg(feature = "bench")]
+            ready_ms: None,
+            #[cfg(feature = "bench")]
+            bench_frames: crate::bench::FrameTelemetry::default(),
             _tasks: tasks,
             _subs: subs,
         }
@@ -871,11 +884,24 @@ impl Focusable for AppView {
 
 impl Render for AppView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        #[cfg(feature = "bench")]
+        let bench_render_start = std::time::Instant::now();
         if let Some(start) = self.ready_signal.filter(|_| !self.ready_sent) {
             if self.repo().is_some_and(|r| r.status_loaded) {
                 self.ready_sent = true;
-                println!("GH_RUSTOP_READY {}", start.elapsed().as_millis());
-                tracing::info!(ms = start.elapsed().as_millis() as u64, "ready");
+                let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+                #[cfg(feature = "bench")]
+                {
+                    self.ready_ms = Some(elapsed_ms);
+                    gh_rustop_state::platform::bench_ipc::mark_phase("first_ready_paint_ms");
+                    if let Some(trace) = gh_rustop_state::platform::bench_ipc::startup_trace() {
+                        if let Ok(j) = serde_json::to_string(&trace.snapshot()) {
+                            println!("GH_RUSTOP_PHASES {j}");
+                        }
+                    }
+                }
+                println!("GH_RUSTOP_READY {:.2}", elapsed_ms);
+                tracing::info!(ms = elapsed_ms as u64, "ready");
             }
         }
         let has_repo = self.repo().is_some();
@@ -898,7 +924,7 @@ impl Render for AppView {
             }
         };
         let modal = self.render_modal_layer(window, cx);
-        v_flex()
+        let root = v_flex()
             .id("app")
             .key_context(CTX_APP)
             .size_full()
@@ -959,6 +985,9 @@ impl Render for AppView {
             .child(self.render_toasts(cx))
             .children(modal)
             .children(Root::render_dialog_layer(window, cx))
-            .children(Root::render_notification_layer(window, cx))
+            .children(Root::render_notification_layer(window, cx));
+        #[cfg(feature = "bench")]
+        self.bench_frames.record_render(bench_render_start.elapsed());
+        root
     }
 }

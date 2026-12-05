@@ -38,6 +38,8 @@ Options:
 
 fn main() {
     let start = Instant::now();
+    #[cfg(feature = "bench")]
+    gh_rustop_platform::bench_ipc::install_startup_trace(gh_rustop_platform::bench_ipc::StartupTrace::start(start));
     let args: Vec<String> = std::env::args().collect();
 
     // Helper modes never start the UI or use the single-instance socket.
@@ -75,6 +77,8 @@ fn main() {
         Ok(InstanceRole::Primary(p)) => Some(p),
         Err(e) => fatal(1, &format!("couldn't reach the running instance: {e}")),
     };
+    #[cfg(feature = "bench")]
+    gh_rustop_platform::bench_ipc::mark_phase("ipc_acquire_ms");
 
     let _ = dirs.ensure();
     let (settings, settings_error) = Settings::load(&dirs.settings_file());
@@ -85,6 +89,8 @@ fn main() {
         tracing::warn!(error = %e, "settings.toml couldn't be read; using defaults");
     }
     write_keymap_template(&dirs);
+    #[cfg(feature = "bench")]
+    gh_rustop_platform::bench_ipc::mark_phase("dirs_settings_log_ms");
 
     let (ftx, frx) = futures::channel::mpsc::unbounded::<Forwarded>();
     if let Some(p) = primary {

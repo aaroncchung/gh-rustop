@@ -1,6 +1,8 @@
 //! OS integration (§5.1 `platform`): paths, the URL scheme, single
 //! instance and helper IPC, keychain, editors/terminals and the file manager.
 
+#[cfg(feature = "bench")]
+pub mod bench_ipc;
 pub mod dirs;
 pub mod ipc;
 pub mod keychain;

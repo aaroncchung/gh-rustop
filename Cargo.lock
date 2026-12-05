@@ -2376,11 +2376,16 @@ version = "0.1.0"
 dependencies = [
  "chrono",
  "gh-rustop-git",
+ "gh-rustop-platform",
+ "gh-rustop-state",
+ "gh-rustop-store",
  "libc",
+ "parking_lot 0.12.5",
  "serde",
  "serde_json",
  "tempfile",
  "tokio",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2476,6 +2481,7 @@ dependencies = [
  "imagesize 0.15.0",
  "nucleo-matcher",
  "serde",
+ "serde_json",
  "toml 1.2.3+spec-1.1.0",
  "tracing",
 ]

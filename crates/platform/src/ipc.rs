@@ -71,14 +71,14 @@ pub fn read_msg_limited<R: Read, T: DeserializeOwned>(r: &mut R, max: usize) -> 
 /// never trip them; this shrinks the timeout before every call to what's
 /// left of the deadline and fails with `TimedOut` once it has passed.
 #[cfg(unix)]
-struct Deadline<'a> {
+pub(crate) struct Deadline<'a> {
     s: &'a std::os::unix::net::UnixStream,
     at: Instant,
 }
 
 #[cfg(unix)]
 impl<'a> Deadline<'a> {
-    fn new(s: &'a std::os::unix::net::UnixStream, timeout: Duration) -> Self {
+    pub(crate) fn new(s: &'a std::os::unix::net::UnixStream, timeout: Duration) -> Self {
         Self { s, at: Instant::now() + timeout }
     }
 
@@ -110,7 +110,7 @@ impl Write for Deadline<'_> {
 /// Defense in depth on top of the private runtime folder: the peer must run
 /// as this user.
 #[cfg(target_os = "linux")]
-fn check_peer_uid(s: &std::os::unix::net::UnixStream) -> io::Result<()> {
+pub(crate) fn check_peer_uid(s: &std::os::unix::net::UnixStream) -> io::Result<()> {
     use std::os::unix::io::AsRawFd;
     // SAFETY: an all-zero ucred is a valid value.
     let mut cred: libc::ucred = unsafe { std::mem::zeroed() };
@@ -128,13 +128,13 @@ fn check_peer_uid(s: &std::os::unix::net::UnixStream) -> io::Result<()> {
 }
 
 #[cfg(all(unix, not(target_os = "linux")))]
-fn check_peer_uid(_: &std::os::unix::net::UnixStream) -> io::Result<()> {
+pub(crate) fn check_peer_uid(_: &std::os::unix::net::UnixStream) -> io::Result<()> {
     Ok(())
 }
 
 /// The raw handle of an accepted pipe, for [`win_sec::with_deadline`].
 #[cfg(windows)]
-fn stream_handle(s: &interprocess::local_socket::Stream) -> windows_sys::Win32::Foundation::HANDLE {
+pub(crate) fn stream_handle(s: &interprocess::local_socket::Stream) -> windows_sys::Win32::Foundation::HANDLE {
     use std::os::windows::io::{AsHandle, AsRawHandle};
     let interprocess::local_socket::Stream::NamedPipe(inner) = s;
     inner.as_handle().as_raw_handle()
@@ -142,7 +142,7 @@ fn stream_handle(s: &interprocess::local_socket::Stream) -> windows_sys::Win32::
 
 /// The pipe DACL: the current user's SID only (no default DACL).
 #[cfg(windows)]
-fn pipe_security(sid: &win_sec::UserSid) -> io::Result<interprocess::os::windows::security_descriptor::SecurityDescriptor> {
+pub(crate) fn pipe_security(sid: &win_sec::UserSid) -> io::Result<interprocess::os::windows::security_descriptor::SecurityDescriptor> {
     let sddl = widestring::U16CString::from_str(win_sec::pipe_sddl(&sid.string)).map_err(io::Error::other)?;
     interprocess::os::windows::security_descriptor::SecurityDescriptor::deserialize(&sddl)
 }

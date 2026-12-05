@@ -4,6 +4,9 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+bench = ["gh-rustop-platform/bench"]
+
 [dependencies]
 gh-rustop-git.workspace = true
 gh-rustop-github.workspace = true

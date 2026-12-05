@@ -4,6 +4,8 @@
 //! controller; it never touches Git, the network or the database.
 
 mod app_view;
+#[cfg(feature = "bench")]
+mod bench;
 mod changes;
 mod dialogs;
 mod diff;
@@ -49,9 +51,17 @@ pub struct UiOptions {
 pub fn run(opts: UiOptions) {
     gh_rustop_state::git::guard::mark_ui_thread();
     gh_rustop_state::store::guard::mark_ui_thread();
+    #[cfg(feature = "bench")]
+    let (_bench_srv, bench_rx) = bench::start_server();
     let app = Application::new().with_assets(gpui_component_assets::Assets);
+    #[cfg(feature = "bench")]
+    gh_rustop_state::platform::bench_ipc::mark_phase("gpui_app_new_ms");
     app.run(move |cx: &mut App| {
+        #[cfg(feature = "bench")]
+        let _keep_bench_srv = _bench_srv;
         gpui_component::init(cx);
+        #[cfg(feature = "bench")]
+        gh_rustop_state::platform::bench_ipc::mark_phase("gpui_component_init_ms");
         keymap::init(cx, &opts.keymap_file);
         let (tx, rx) = futures::channel::mpsc::unbounded::<()>();
         let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
@@ -59,6 +69,8 @@ pub fn run(opts: UiOptions) {
         });
         let theme = opts.controller.settings.appearance.theme;
         let controller = Controller::start(opts.controller, notify);
+        #[cfg(feature = "bench")]
+        gh_rustop_state::platform::bench_ipc::mark_phase("controller_started_ms");
         controller.send(Action::Startup);
         if !opts.argv.is_empty() {
             controller.send(Action::HandleLaunchArgs { argv: opts.argv.clone(), cwd: opts.cwd.clone() });
@@ -77,10 +89,15 @@ pub fn run(opts: UiOptions) {
         let window = cx
             .open_window(window_opts, |window, cx| {
                 util::apply_theme(theme, window, cx);
+                #[cfg(feature = "bench")]
+                let view = cx.new(|cx| app_view::AppView::new(controller.clone(), rx, forwarded, ready_signal, bench_rx, window, cx));
+                #[cfg(not(feature = "bench"))]
                 let view = cx.new(|cx| app_view::AppView::new(controller.clone(), rx, forwarded, ready_signal, window, cx));
                 cx.new(|cx| Root::new(view, window, cx))
             })
             .expect("couldn't open the window");
+        #[cfg(feature = "bench")]
+        gh_rustop_state::platform::bench_ipc::mark_phase("window_opened_ms");
         let _ = window.update(cx, |_, window, _| window.activate_window());
         cx.on_window_closed(|cx| {
             if cx.windows().is_empty() {

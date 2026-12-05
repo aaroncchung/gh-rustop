@@ -91,11 +91,15 @@ impl Engine {
     // ------------------------------------------------------------ startup
 
     pub fn startup(&mut self) {
+        #[cfg(feature = "bench")]
+        gh_rustop_platform::bench_ipc::mark_phase("controller_startup_begin_ms");
         self.check_git();
         let store = self.store.clone();
         let discarded = self.dirs.discarded();
         self.spawn_blocking(
             move || {
+                #[cfg(feature = "bench")]
+                let t_db = Instant::now();
                 let repos = store.repos().unwrap_or_default();
                 let summaries: HashMap<RepoId, RepoSummary> = store.summaries().unwrap_or_default().into_iter().collect();
                 let last: Option<RepoId> = store.ui("selected_repo").ok().flatten();
@@ -113,11 +117,23 @@ impl Engine {
                     .into_iter()
                     .map(|r| RepoEntry { missing: !r.path.is_dir(), summary: summaries.get(&r.id).cloned().unwrap_or_default(), record: r })
                     .collect();
+                #[cfg(feature = "bench")]
+                gh_rustop_platform::bench_ipc::record_phase_duration("dur_startup_db_ms", t_db.elapsed());
+                #[cfg(feature = "bench")]
+                let t_ed = Instant::now();
                 let editors = launch::detect_editors();
+                #[cfg(feature = "bench")]
+                gh_rustop_platform::bench_ipc::record_phase_duration("dur_detect_editors_ms", t_ed.elapsed());
+                #[cfg(feature = "bench")]
+                let t_term = Instant::now();
                 let terminals = launch::detect_terminals();
+                #[cfg(feature = "bench")]
+                gh_rustop_platform::bench_ipc::record_phase_duration("dur_detect_terminals_ms", t_term.elapsed());
                 (entries, last, tab, editors, terminals)
             },
             |e, (entries, last, tab, editors, terminals)| {
+                #[cfg(feature = "bench")]
+                gh_rustop_platform::bench_ipc::mark_phase("controller_startup_done_ms");
                 // Keep anything added while the list was loading.
                 let mut entries = entries;
                 for r in e.state.repos.iter() {
@@ -153,15 +169,21 @@ impl Engine {
         let env = self.git_env.clone();
         self.spawn(
             async move {
+                #[cfg(feature = "bench")]
+                let t_git = Instant::now();
                 let runner = gh_rustop_git::GitRunner::find(configured.as_deref())?;
                 let mut r = runner;
                 for (k, v) in &env {
                     r = r.with_env(k, v);
                 }
                 let v = r.version().await.ok();
+                #[cfg(feature = "bench")]
+                gh_rustop_platform::bench_ipc::record_phase_duration("dur_check_git_ms", t_git.elapsed());
                 Some((r, v))
             },
             |e, found| {
+                #[cfg(feature = "bench")]
+                gh_rustop_platform::bench_ipc::mark_phase("check_git_done_ms");
                 e.state.git.checked = true;
                 match found {
                     Some((runner, v)) => {
@@ -425,6 +447,8 @@ impl Engine {
                 let paths = repo::open(&path)?;
                 let _ = store.touch_repo(id);
                 let problem = repo::check_format(&paths);
+                #[cfg(feature = "bench")]
+                gh_rustop_platform::bench_ipc::mark_phase("first_repo_open_ms");
                 Ok((paths, problem))
             },
             move |e, r| {
@@ -523,7 +547,11 @@ impl Engine {
         }
         self.status_task = Some(self.spawn(
             async move {
+                #[cfg(feature = "bench")]
+                let t_st = Instant::now();
                 let status = gh_rustop_git::status::status(&runner, &paths.workdir).await?;
+                #[cfg(feature = "bench")]
+                gh_rustop_platform::bench_ipc::record_phase_duration("dur_first_status_git_ms", t_st.elapsed());
                 let saved: Option<OperationKind> = store.operation(repo_id).ok().flatten();
                 let op = conflict::detect_operation(&paths, status.has_conflicts(), saved.as_ref());
                 if saved.is_some() && op.is_none() {
@@ -592,6 +620,8 @@ impl Engine {
         }
         r.status = Arc::new(status);
         r.status_loaded = true;
+        #[cfg(feature = "bench")]
+        gh_rustop_platform::bench_ipc::mark_phase("first_status_applied_ms");
         // Conflicts.
         r.conflicts = op.map(|op| {
             let prev: HashMap<String, bool> =
