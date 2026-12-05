@@ -7,6 +7,7 @@ Behavioral rules for coding agents working in `gh-rustop`. For architecture, fea
 - Critical peices of code must be reviewed before merging
 - When addressing a code review you should push back on points you don't agree with from the reviewer model and you should not patch a point if doing so has a regression risk that outweighs the impact of the bug or if 
 fixing the bug is not worth the additional lines of code.
+- Do not chase minor issues when reviewing or addressing reviews unless they cause real issues
 - When making changes always keep the version number for the project up to date.
 
 ## Verification & Workflow
