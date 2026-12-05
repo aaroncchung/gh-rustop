@@ -15,7 +15,7 @@ For full product requirements and performance targets, see [SPEC.md](../SPEC.md)
    - **Linux:** set `GH_RUSTOP_RUNTIME_DIR=/tmp/ghr-rt-XXXX` (`chmod 700`, short path — Unix sockets have a ~100-byte limit). This isolates the single-instance lock and socket (`gh-rustop.lock`, `gh-rustop.sock`) from any user session **without** overriding `XDG_RUNTIME_DIR` (so `WAYLAND_DISPLAY` keeps working).
    - **Windows:** the single-instance named pipe is `gh-rustop-<USERNAME>` and is not overridable by env var. Before starting a test or eval, confirm no other `gh-rustop.exe` process is running.
 3. **Never touch GitHub.com unless explicitly asked.** Test fetch, pull, push, branch publish, diverged pulls, and force-push-with-lease against a local bare remote (`git init --bare /tmp/.../remote.git`).
-4. **Do not pollute tracked benchmark files.** During exploratory evals, pass `--dir <tempdir>` to `gh-rustop-bench` so you do not overwrite `bench/results/` or `bench/README.md` unless the task explicitly asks to record a new baseline.
+4. **Keep exploratory results local.** Use `cargo xtask eval --out target/eval.json`. Save a tracked baseline only when asked.
 
 ---
 
@@ -328,7 +328,7 @@ For every bug found, record:
 |---|---|---|---|
 | **P1** | Cold start to interactive repo view with data | ≤ 600 ms | `cargo xtask bench` (first run on fresh profile; true cold start requires reboot or dropped OS caches) |
 | **P2** | Warm start | ≤ 250 ms | `cargo xtask bench` (median of subsequent runs via `GH_RUSTOP_READY`) |
-| **P3** | Idle memory (1 repo, Changes tab, visible, 60 s idle) | ≤ 90 MB process tree | `cargo xtask bench` (Linux PSS); external PS script on Windows |
+| **P3** | Idle memory (1 repo, Changes tab, visible, 60 s idle) | ≤ 90 MB process tree | Full eval (Linux PSS or Windows private working set) |
 | **P4** | Busy session peak memory & 30 s recovery | ≤ 160 MB peak; back to ≤ P3 + 20 MB in 30 s | **Computer-use eval** (§5.4) |
 | **P5** | Memory & startup vs GitHub Desktop (`shiftkey/desktop` on Ubuntu) | ≤ 30 % of Desktop memory; faster startup | **Computer-use eval** (§5.4) |
 | **P6** | Switching repos (header + saved summary shown) | ≤ 100 ms | **Computer-use eval** (§5.4) |
@@ -342,34 +342,7 @@ For every bug found, record:
 
 ### 5.3 Step 1: Run the Automated Benchmark Suite
 
-**Quick run (synthetic fixtures only, 3 runs, 10 s idle):**
-```sh
-cargo xtask bench --quick
-```
-
-**Full run (includes real `medium` = `rust-lang/cargo` and `large` = `torvalds/linux`, 5 runs, 60 s idle):**
-```sh
-cargo xtask bench \
-  --repo medium=/path/to/cargo \
-  --repo large=/path/to/linux
-```
-
-**Exploratory run without modifying `bench/results/` or `bench/README.md`:**
-```sh
-EVAL_DIR=$(mktemp -d /tmp/ghr-bench-XXXXXX)
-mkdir -p "$EVAL_DIR/fixtures"
-ln -s "$(pwd)/bench/fixtures/repos" "$EVAL_DIR/fixtures/repos"
-cargo build --release -p gh-rustop --features bench
-cargo run --release -p gh-rustop-bench -- run \
-  --app target/release/gh-rustop \
-  --dir "$EVAL_DIR" \
-  --quick
-```
-
-**Automated-suite caveats to note in your report:**
-- `P1.first_start_ms` measures the first launch on a fresh profile with warm OS page cache unless caches were dropped or the machine rebooted.
-- On **Windows**, `crates/bench` currently skips `P3` memory sampling (`tree_memory_kb` returns `None`). Always measure Windows process-tree Private Working Set + Commit Size manually using the script in §5.4.
-- `gh-rustop-bench` opens and kills the real GUI window several times — do not move focus or interact with the desktop while it runs.
+Follow the [benchmark commands and preflight](../bench/README.md). Leave desktop focus alone during the run. On Windows, the runner measures process-tree private working set and commit. Use §5.4 for an independent cross-check.
 
 ### 5.4 Step 2: Run Computer-Use Interactive Evals (Unautomated Targets)
 
