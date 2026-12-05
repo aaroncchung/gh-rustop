@@ -46,6 +46,9 @@ nucleo-matcher = "0.3"
 tempfile = "3"
 proptest = "1"
 libc = "0.2"
+# Windows-only OS calls (already in the tree via interprocess, mio, etc.).
+windows-sys = "0.61"
+widestring = "1"
 
 [workspace.lints.clippy]
 # GitError carries Git's output for the error banner; boxing it everywhere

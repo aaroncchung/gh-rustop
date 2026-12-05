@@ -101,3 +101,12 @@ pub fn dir_name(path: &str) -> &str {
         None => "",
     }
 }
+
+/// Validates an HTTPS URL before opening it in the system browser (R-101).
+pub fn open_safe_url(cx: &mut App, url: &str) {
+    if gh_rustop_state::platform::launch::valid_https_url(url) {
+        cx.open_url(url);
+    } else {
+        tracing::warn!("refused to open non-HTTPS or malformed URL");
+    }
+}

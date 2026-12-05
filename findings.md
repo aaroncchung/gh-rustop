@@ -26,6 +26,9 @@ high issue was checked against the code; medium and low issues were only dedupli
 - **Refuted (3):** G-1 (CI clippy passes), and C1-2 and C1-7, which nothing in the app
   can trigger today. C1-7 becomes real once End in History walks the whole history (F-10).
 
+A later review of the fix commits found **21 more issues (R-142 to R-162)**. They are listed
+in [Found in the fix review](#found-in-the-fix-review) and aren't counted in the table above.
+
 ## Critical
 
 | # | Issue | Test |
@@ -104,6 +107,110 @@ high issue was checked against the code; medium and low issues were only dedupli
 - R-52 `.git.` / `.git ` link paths and `.git.git` repo names get past the checks on Windows.
 - R-53 URL-scheme ownership detection is unreliable (HKLM ignored, substring match).
 - R-54 The Unix runtime directory is accepted without owner/permission checks.
+
+## Found in the fix review
+
+These came from reviewing the Phase 1 and Phase 2 fix commits (`cdeeb3e`, `9e1a063`) in
+December 2026. Three GPT-6.2 Sol reviewers covered the two commits, and Claude Opus 5.5
+checked their reports. Line numbers are at `9e1a063`.
+
+- **Traced:** Claude Opus 5.5 read the code path and the failure follows.
+- **Reported:** a reviewer traced or reproduced it, but it wasn't checked again.
+- **Plausible:** the code matches the claim, but the trigger is a race that wasn't run.
+
+None has a failing test yet.
+
+### Bugs in code the fixes added (16)
+
+**Undo and restore** (mostly from replacing `reset --soft` with `update-ref` plus an index sync)
+- R-142 · high · traced: Undo resets the index of the commit's paths to the parent. That
+  drops content staged after the commit when it differs from the working tree. Only the
+  commit tip is backed up, so the staged version is left as a dangling blob.
+  `crates/git/src/commit.rs:441`
+- R-143 · high · reported: If a merge starts after Undo's check without moving HEAD, the
+  ref update and index reset still succeed. They clear the conflict stages and leave
+  `MERGE_HEAD` behind. The old `reset --soft` refused this state.
+  `crates/git/src/commit.rs:433`
+- R-144 · medium · traced: Undo isn't all-or-nothing. If `index.lock` is held, the branch
+  moves back, the index reset fails, and the app reports failure with the branch already
+  rewound. `crates/git/src/commit.rs:440`
+- R-145 · medium · traced: The detached-HEAD Undo check compares only the OID. If another
+  tool attaches HEAD to a branch at the same commit, `update-ref --no-deref` detaches it
+  again, and the index is reset anyway. `crates/git/src/commit.rs:444`
+- R-146 · high · reported: Restoring an Amend or Undo backup resets each changed path's
+  index entry. That erases a staged version that is in neither commit nor the working tree,
+  and the safety backup made before the restore doesn't include it.
+  `crates/state/src/changes.rs:987`
+
+**Pinned targets and new guards**
+- R-147 · medium · traced: The force-push source is a bare commit hash, so a local branch
+  named exactly like that hash takes precedence and gets pushed instead. Fix: push
+  `<oid>^{commit}`, which can't match a ref name. `crates/git/src/ops.rs:448`
+- R-148 · medium · reported: Force-push confirmation pins the remote's name, not its URL.
+  If the push URL changes while the dialog is open and the new server has the leased
+  commit, the push goes to that server. `crates/state/src/sync.rs:319`
+- R-149 · high · reported: After `-d` refuses, the `-D` confirmation identifies the branch
+  by name only. If another tool replaces the branch or changes its upstream, `-D` deletes
+  the replacement and the newly configured remote branch.
+  `crates/state/src/branches.rs:208`, `:463`
+- R-150 · medium · reported: Opening PR N creates `pr/N` before checking whether a linked
+  worktree has an unborn `pr/N` checked out. That worktree gains a HEAD without an index
+  update and shows staged deletions. `crates/state/src/links.rs:44`
+- R-151 · medium · reported: The new folder check in Discard blocks a staged rename from
+  `old` to `old/new`. Git shows it as a single rename row, so there's no other way to
+  discard it. `crates/git/src/ops.rs:775`
+- R-152 · medium · plausible: The new path check in `url.rs` is purely textual and returns a
+  path that is opened again later. If a checked parent folder becomes a symlink in between,
+  the delete or copy reaches outside the worktree. `crates/platform/src/url.rs:267`
+
+**Saved operations and the write queue**
+- R-153 · high · reported: Saved rebase messages and backups are matched to a rebase by
+  kind alone. Pause an app rebase, abort it in Git, then start another one: Continue reuses
+  the first rebase's messages and records its backup against the second's result.
+  `crates/state/src/conflicts.rs:21`, `crates/state/src/changes.rs:228`
+- R-154 · medium · reported: A squash merge started outside the app is detected but never
+  saved. Once the last conflict is resolved, the Continue banner disappears while
+  `SQUASH_MSG` and the staged result remain. `crates/state/src/repos.rs:527`
+- R-155 · medium · reported: Removing a repo is queued but not marked as in progress.
+  Re-adding the path before the job runs lets the old "Move to Trash" job trash the reopened
+  repo. A repo-list read taken before the removal can also put the repo back in the list.
+  `crates/state/src/repos.rs:232`, `:347`
+- R-156 · medium · plausible: Temp-index cleanup deletes indexes more than an hour old, which
+  can include a live one from another app instance whose pre-commit hook runs for over an
+  hour. `crates/git/src/commit.rs:91`
+- R-157 · medium · reported: Switching repos mid-operation now drops follow-up steps
+  silently. "Stash and continue" stashes A's changes but never runs the confirmed merge or
+  rebase. Fetching a PR then checking it out has the same gap.
+  `crates/state/src/branches.rs:443`, `crates/state/src/github.rs:542`
+
+### Older bugs the first review missed (5)
+
+- R-158 · high · traced: **Repo IDs are reused.** `repos.id` is `INTEGER PRIMARY KEY`
+  without `AUTOINCREMENT`, so removing the newest repo and adding another gives the new
+  one the same ID. Queued work for the removed repo then passes every `repo_id` check. It
+  can clear the new repo's draft, delete its discard backups, or raise a force-delete prompt
+  for a same-named branch. Fix: `AUTOINCREMENT` or a per-repo generation number.
+  `crates/store/migrations/0001_initial.sql:4`, `crates/state/src/repos.rs:325`,
+  `crates/state/src/changes.rs:575`, `crates/state/src/branches.rs:236`
+- R-159 · high · traced: **Confirmation dialogs the UI handles itself carry no repo ID.**
+  This covers discard, discard lines, drop stash, reset and branch delete. If a deep link
+  switches repos while one is open, confirming acts on the matching path, stash or branch in
+  the new repo. R-16 fixed only the controller's prompts. `crates/ui/src/dialogs.rs:508`
+- R-160 · high · traced: **Amend picks the branch to back up before its job is queued.** If
+  HEAD switches from `main` to `topic` before the job runs, Git amends `topic` while the
+  backup watches `main`. The unchanged `main` backup is then dropped, so the replaced
+  `topic` tip has no backup. `crates/state/src/changes.rs:534`
+- R-161 · medium · traced: The commit result reads HEAD again after `git commit` exits. A
+  post-commit hook or another tool that moves HEAD in between makes the Undo banner point at
+  the later commit. `crates/git/src/commit.rs:257`
+- R-162 · medium · reported: Compare can combine results from two tips of the target branch.
+  If `feature` moves while HEAD stays put, ahead/behind uses the old tip and `merge-tree`
+  the new one. A refs refresh doesn't change the comparison's generation number.
+  `crates/state/src/history.rs:604`, `crates/state/src/repos.rs:743`
+
+Two causes cover most of these. The first is repo identity: IDs get reused, and dialogs
+carry no repo ID (R-158, R-159, R-155). The second is deciding before the job is queued what
+the queued job will act on (R-148, R-149, R-153, R-160, R-162).
 
 ## Recurring causes
 

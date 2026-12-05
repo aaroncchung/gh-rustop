@@ -285,13 +285,32 @@ impl Engine {
         let dismissed = self.state.settings.advanced.link_notice_dismissed;
         self.spawn_blocking(
             move || {
-                let st = scheme::status();
-                if st == SchemeOwner::Nobody {
-                    let _ = scheme::register(&exe);
-                }
-                st
+                let st = scheme::status(&exe);
+                // Only a scheme nobody handles is taken without asking; an
+                // unknown owner (the query failed) is left alone (R-53).
+                let registered = (st == SchemeOwner::Nobody).then(|| scheme::register(&exe));
+                (st, registered)
             },
-            move |e, st| {
+            move |e, (st, registered)| {
+                if let Some(Err(err)) = registered {
+                    tracing::warn!(error = %err, "couldn't register for \"Open in Desktop\" links");
+                    if user {
+                        e.error_text("Couldn't register for links", &err.to_string(), None);
+                    }
+                    return;
+                }
+                if let SchemeOwner::Unknown(why) = &st {
+                    tracing::warn!(reason = %why, "couldn't tell which app handles \"Open in Desktop\" links; leaving them as they are");
+                    // Asked for by the user: say why nothing happened.
+                    if user {
+                        e.error_text(
+                            "Couldn't check which app opens \"Open in Desktop\" links",
+                            &format!("gh-rustop left the link settings as they are. {why}"),
+                            None,
+                        );
+                    }
+                    return;
+                }
                 if let SchemeOwner::Other(owner) = st {
                     if dismissed && !user {
                         return;

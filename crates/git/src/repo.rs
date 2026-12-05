@@ -71,16 +71,53 @@ pub fn dunce_canonicalize(p: &Path) -> PathBuf {
         Ok(c) => {
             #[cfg(windows)]
             {
-                let s = c.to_string_lossy();
-                if let Some(rest) = s.strip_prefix(r"\\?\") {
-                    if !rest.starts_with("UNC\\") && rest.len() < 260 {
-                        return PathBuf::from(rest);
+                // Long paths keep the prefix: without it Win32 calls fail
+                // past MAX_PATH. UNC paths too, as before.
+                if let Some(plain) = strip_verbatim(&c) {
+                    let s = plain.to_string_lossy();
+                    if !s.starts_with(r"\\") && s.len() < 260 {
+                        return plain;
                     }
                 }
             }
             c
         }
         Err(_) => p.to_path_buf(),
+    }
+}
+
+/// The plain form of a Windows verbatim path (§R-72):
+/// `\\?\UNC\srv\share\x` → `\\srv\share\x` and `\\?\C:\x` → `C:\x` at any
+/// length. Other verbatim or device paths (`\\?\GLOBALROOT\…`, `\\?\Volume{…}`,
+/// `\\.\…`) have no plain equivalent and give `None`. Anything without a
+/// prefix is returned unchanged. Pure string logic, so it runs everywhere.
+pub fn strip_verbatim_str(s: &str) -> Option<String> {
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        if let Some(unc) = rest.get(..4).filter(|p| p.eq_ignore_ascii_case(r"UNC\")).map(|_| &rest[4..]) {
+            // `\\?\UNC\server\share…`: needs at least a server name.
+            return (!unc.is_empty() && !unc.starts_with('\\')).then(|| format!(r"\\{unc}"));
+        }
+        let b = rest.as_bytes();
+        if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
+            return Some(rest.to_string());
+        }
+        return None;
+    }
+    if s.starts_with(r"\\.\") || s.starts_with(r"\??\") {
+        return None;
+    }
+    Some(s.to_string())
+}
+
+/// [`strip_verbatim_str`] for paths. A non-UTF-8 path is returned as is
+/// unless it has a verbatim prefix.
+pub fn strip_verbatim(p: &Path) -> Option<PathBuf> {
+    match p.to_str() {
+        Some(s) => strip_verbatim_str(s).map(PathBuf::from),
+        None => {
+            let lossy = p.to_string_lossy();
+            (!lossy.starts_with(r"\\?\") && !lossy.starts_with(r"\\.\")).then(|| p.to_path_buf())
+        }
     }
 }
 
@@ -118,6 +155,34 @@ pub fn check_format(paths: &RepoPaths) -> Option<FormatProblem> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn strips_verbatim_prefixes() {
+        let long = format!(r"\\?\C:\{}\x", "a".repeat(300));
+        let cases: &[(&str, Option<&str>)] = &[
+            (r"\\?\C:\x", Some(r"C:\x")),
+            (r"\\?\c:\Users\me\repo", Some(r"c:\Users\me\repo")),
+            (r"\\?\UNC\srv\share\x", Some(r"\\srv\share\x")),
+            (r"\\?\unc\srv\share", Some(r"\\srv\share")),
+            (r"\\?\GLOBALROOT\Device\HarddiskVolume1\x", None),
+            (r"\\?\Volume{0000}\x", None),
+            (r"\\?\C:", None),
+            (r"\\?\UNC\", None),
+            (r"\\?\UNC\\x", None),
+            (r"\\?\UN€x", None),
+            (r"\\.\pipe\x", None),
+            (r"\\.\C:\x", None),
+            (r"\??\C:\x", None),
+            (r"C:\x", Some(r"C:\x")),
+            (r"\\srv\share", Some(r"\\srv\share")),
+            ("/home/me/repo", Some("/home/me/repo")),
+        ];
+        for (input, want) in cases {
+            assert_eq!(strip_verbatim_str(input).as_deref(), *want, "{input:?}");
+            assert_eq!(strip_verbatim(Path::new(input)), want.map(PathBuf::from), "{input:?}");
+        }
+        assert_eq!(strip_verbatim_str(&long).as_deref(), Some(&long[4..]));
+    }
 
     #[test]
     fn detects_reftable() {

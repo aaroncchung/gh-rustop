@@ -106,7 +106,7 @@ impl Engine {
                 fix: Some(ErrorFix::SignInAgain),
             });
         } else {
-            self.repo_error(repo_id, title, err);
+            self.remote_repo_error(repo_id, title, err);
         }
     }
 

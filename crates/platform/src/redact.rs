@@ -46,13 +46,23 @@ fn redact_userinfo(input: &str) -> String {
     while let Some(i) = rest.find("://") {
         let (head, tail) = rest.split_at(i + 3);
         out.push_str(head);
-        let end = tail.find(|c: char| c.is_whitespace() || c == '/' || c == '\'' || c == '"').unwrap_or(tail.len());
-        let authority = &tail[..end];
-        if let Some(at) = authority.rfind('@') {
-            out.push_str("[REDACTED]@");
-            out.push_str(&authority[at + 1..]);
+        let end = tail.find(|c: char| c.is_whitespace() || c == '/').unwrap_or(tail.len());
+        let segment = &tail[..end];
+        let qf = segment.find(['?', '#']).unwrap_or(segment.len());
+        let before_qf = &segment[..qf];
+        let at = if let Some(at) = before_qf.rfind('@') {
+            Some(at)
+        } else if before_qf.contains(':') {
+            // Password itself may contain raw `?` or `#` before the `@host`.
+            segment.rfind('@')
         } else {
-            out.push_str(authority);
+            None
+        };
+        if let Some(at) = at {
+            out.push_str("[REDACTED]@");
+            out.push_str(&segment[at + 1..]);
+        } else {
+            out.push_str(segment);
         }
         rest = &tail[end..];
     }
@@ -93,9 +103,24 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "review R-19: credentials containing a quote are not redacted"]
     fn redacts_userinfo_with_quote() {
         let out = redact("Cloning into 'r'... https://u:pa'ss@host.example/r.git");
-        assert!(!out.contains("pa'ss") && !out.contains("u:pa"), "password leaked: {out}");
+        assert_eq!(out, "Cloning into 'r'... https://[REDACTED]@host.example/r.git");
+        assert_eq!(redact(r#"https://u:pa"ss@host/r"#), "https://[REDACTED]@host/r");
+        assert_eq!(redact("https://u:p@ss'word@host/r"), "https://[REDACTED]@host/r");
+        assert_eq!(redact("'https://u:pa'ss@host'"), "'https://[REDACTED]@host'");
+    }
+
+    #[test]
+    fn leaves_at_signs_in_the_query_and_fragment() {
+        assert_eq!(redact("https://host?q=me@host"), "https://host?q=me@host");
+        assert_eq!(redact("https://u:p@host#me@host"), "https://[REDACTED]@host#me@host");
+    }
+
+    #[test]
+    fn redacts_passwords_containing_hash_or_question_mark() {
+        assert_eq!(redact("https://u:p#ss@host/r"), "https://[REDACTED]@host/r");
+        assert_eq!(redact("https://u:p?ss@host/r"), "https://[REDACTED]@host/r");
+        assert_eq!(redact("fatal: unable to access 'https://tok:x#y@github.com/o/r/'"), "fatal: unable to access 'https://[REDACTED]@github.com/o/r/'");
     }
 }

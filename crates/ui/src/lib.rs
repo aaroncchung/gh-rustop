@@ -28,6 +28,9 @@ pub use keymap::DEFAULT_KEYMAP;
 pub struct Forwarded {
     pub argv: Vec<String>,
     pub cwd: PathBuf,
+    /// The launcher's XDG activation token (Wayland) or startup ID (X11),
+    /// which lets the running window take focus (R-103).
+    pub activation_token: Option<String>,
 }
 
 pub struct UiOptions {

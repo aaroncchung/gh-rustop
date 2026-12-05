@@ -2367,6 +2367,7 @@ dependencies = [
  "tempfile",
  "tracing",
  "tracing-subscriber",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -2424,6 +2425,8 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror 2.0.21",
+ "widestring",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

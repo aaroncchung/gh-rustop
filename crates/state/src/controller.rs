@@ -547,15 +547,26 @@ impl Engine {
     }
 
     pub fn error(&mut self, title: &str, err: &GitError) {
-        self.git_error(title, err, true);
+        self.git_error(title, err, true, true);
     }
 
     pub fn repo_error(&mut self, repo_id: RepoId, title: &str, err: &GitError) {
-        self.git_error(title, err, self.is_current(repo_id));
+        self.git_error(title, err, self.is_current(repo_id), true);
     }
 
-    fn git_error(&mut self, title: &str, err: &GitError, allow_repo_fix: bool) {
-        let fix = err.fix().map(|f| ErrorFix::Git(f, err.path.as_ref().map(PathBuf::from))).filter(|f| allow_repo_fix || !Self::fix_uses_selected_repo(f));
+    /// Errors from remote network calls never offer `TrustFolder` (M1 / R-17):
+    /// an SSH or HTTP server can emit `fatal: detected dubious ownership...`
+    /// lines naming an attacker-chosen local directory.
+    pub(crate) fn remote_repo_error(&mut self, repo_id: RepoId, title: &str, err: &GitError) {
+        self.git_error(title, err, self.is_current(repo_id), false);
+    }
+
+    fn git_error(&mut self, title: &str, err: &GitError, allow_repo_fix: bool, allow_trust: bool) {
+        let fix = err
+            .fix()
+            .filter(|f| allow_trust || !matches!(f, SuggestedFix::TrustFolder))
+            .map(|f| ErrorFix::Git(f, err.path.as_ref().map(PathBuf::from)))
+            .filter(|f| allow_repo_fix || !Self::fix_uses_selected_repo(f));
         let id = self.id();
         let output = err.git_output().map(|s| gh_rustop_platform::redact::redact(&s));
         self.state.errors.push(ErrorBanner {
@@ -928,7 +939,7 @@ impl Engine {
         let links_changed = s.advanced.handle_links != self.state.settings.advanced.handle_links;
         self.state.settings = Arc::new(s);
         if links_changed && !self.state.settings.advanced.handle_links {
-            let _ = gh_rustop_platform::scheme::unregister();
+            let _ = gh_rustop_platform::scheme::unregister(&self.exe);
         }
         self.schedule_tick();
     }
@@ -1128,6 +1139,77 @@ mod tests {
             },
             Arc::new(|| {}),
         )
+    }
+
+    fn select_test_repo(ctrl: &Controller, dir: &Path, prs: Vec<gh_rustop_github::PullRequest>, base_url: &str) {
+        let paths = gh_rustop_git::RepoPaths { workdir: dir.to_path_buf(), git_dir: dir.join(".git"), common_dir: dir.join(".git") };
+        let mut repo = RepoState::new(1, paths, "repo".into());
+        repo.prs.list = Arc::new(prs);
+        repo.prs.base_remote = Some("origin".into());
+        repo.remotes = Arc::new(vec![gh_rustop_git::refs::Remote { name: "origin".into(), fetch_url: Some(base_url.into()), push_url: None }]);
+        assert!(
+            ctrl.tx
+                .send(Msg::Apply(Box::new(move |e| {
+                    e.runner = GitRunner::new("missing-test-git");
+                    e.state.selected = Some(repo.id);
+                    e.state.repo = Some(Box::new(repo));
+                })))
+                .is_ok()
+        );
+    }
+
+    #[tokio::test]
+    async fn checkout_pr_rejects_invalid_api_head_and_fork_data() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctrl = controller(dir.path());
+        let fork = gh_rustop_github::PullRequest {
+            number: 1,
+            title: "Fork PR".into(),
+            url: "https://github.com/o/r/pull/1".into(),
+            is_draft: false,
+            author: None,
+            author_avatar: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+            review_decision: None,
+            head_ref: "feature/one".into(),
+            base_ref: "main".into(),
+            head_repo: Some("fork/r".into()),
+            head_repo_clone_url: Some("https://github.com/fork/r.git".into()),
+            head_repo_ssh_url: Some("git@github.com:fork/r.git".into()),
+            head_owner: Some("fork".into()),
+            is_cross_repository: true,
+            maintainer_can_modify: false,
+            head_oid: None,
+            checks_state: None,
+            checks: Vec::new(),
+        };
+        let prs = vec![
+            gh_rustop_github::PullRequest { is_cross_repository: false, head_ref: "feature:main".into(), ..fork.clone() },
+            gh_rustop_github::PullRequest { number: 2, head_owner: Some("fork/owner".into()), ..fork.clone() },
+            gh_rustop_github::PullRequest { number: 3, head_repo_ssh_url: Some("git@other.example:fork/r.git".into()), ..fork },
+        ];
+        select_test_repo(&ctrl, dir.path(), prs, "git@github.com:o/r.git");
+        for number in 1..=3 {
+            ctrl.send(Action::CheckoutPullRequest(number));
+        }
+        assert!(ctrl.wait_for(Duration::from_secs(2), |s| s.errors.len() == 3).await);
+        let s = ctrl.snapshot();
+        let messages: Vec<_> = s.errors.iter().map(|banner| banner.message.as_str()).collect();
+        for expected in ["invalid branch name", "invalid repository owner", "invalid clone URL"] {
+            assert!(messages.iter().any(|m| m.contains(expected)), "{messages:?}");
+        }
+        assert!(s.repo.as_ref().unwrap().busy.is_none());
+    }
+
+    #[tokio::test]
+    async fn add_upstream_remote_rejects_invalid_api_clone_url() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctrl = controller(dir.path());
+        select_test_repo(&ctrl, dir.path(), Vec::new(), "https://github.com/fork/r.git");
+        ctrl.send(Action::AddUpstreamRemote { repo_id: 1, url: "https://github.com/o/r?unexpected=1".into() });
+        assert!(ctrl.wait_for(Duration::from_secs(2), |s| s.errors.iter().any(|banner| banner.message.contains("invalid upstream clone URL"))).await);
+        assert!(ctrl.snapshot().repo.as_ref().unwrap().busy.is_none());
     }
 
     #[tokio::test]

@@ -322,7 +322,10 @@ impl Engine {
                 if signed_in {
                     if let Some((o, n)) = url::owner_repo_of(&cu) {
                         if let Ok(repo) = gh.repository(&o, &n).await {
-                            parent = repo.parent.map(|p| if cu.starts_with("git@") || cu.starts_with("ssh://") { p.ssh_url } else { p.clone_url });
+                            parent = repo
+                                .parent
+                                .map(|p| if cu.starts_with("git@") || cu.starts_with("ssh://") { p.ssh_url } else { p.clone_url })
+                                .filter(|u| url::valid_github_clone_url(u));
                         }
                     }
                 }
@@ -356,6 +359,10 @@ impl Engine {
             return;
         }
         self.clear_prompt_if(|p| matches!(p, Prompt::AddUpstream { repo_id: id, .. } if *id == repo_id));
+        if !url::valid_github_clone_url(&u) {
+            self.error_text("Couldn't add the upstream remote", "GitHub returned an invalid upstream clone URL.", None);
+            return;
+        }
         let net = self.network_config();
         self.run_op(
             "Adding upstream",
@@ -402,6 +409,9 @@ impl Engine {
                     Ok(r) => r,
                     Err(e) => return Err(GitError::new(GitErrorKind::Other, e.to_string())),
                 };
+                if !url::valid_github_clone_url(&repo.clone_url) {
+                    return Err(GitError::new(GitErrorKind::InvalidArgument, "GitHub returned an invalid clone URL for the new repository."));
+                }
                 ops::add_remote(&ctx.runner, ctx.wd(), "origin", &repo.clone_url).await?;
                 // If the push fails the repo and remote stay; Push retries (F1).
                 if let Some(b) = head.branch().filter(|_| !head.is_unborn()) {
@@ -472,18 +482,42 @@ impl Engine {
     /// fork PRs get a `gh-rustop-fork-<owner>` remote and `pr/<n>`;
     /// deleted forks fetch `refs/pull/<n>/head`.
     pub fn checkout_pr(&mut self, number: u64, name_override: Option<String>) {
+        let title = "Couldn't check out the pull request";
         let Some(r) = self.repo() else { return };
         let Some(pr) = r.prs.list.iter().find(|p| p.number == number).cloned() else {
-            self.error_text("Couldn't check out the pull request", &format!("Pull request #{number} wasn't found. Refresh the list and try again."), None);
+            self.error_text(title, &format!("Pull request #{number} wasn't found. Refresh the list and try again."), None);
             return;
         };
+        if !url::valid_branch_name(&pr.head_ref) {
+            self.error_text(title, "GitHub returned an invalid branch name for the pull request.", None);
+            return;
+        }
         let Some(base_remote) = r.prs.base_remote.clone() else { return };
         let base_url = r.remotes.iter().find(|x| x.name == base_remote).and_then(|x| x.fetch_url.clone()).unwrap_or_default();
         let ssh = base_url.starts_with("git@") || base_url.starts_with("ssh://");
+        let fork = if pr.is_cross_repository && pr.head_repo.is_some() {
+            let Some(owner) = pr.head_owner.as_deref().filter(|o| url::valid_name_component(o)) else {
+                self.error_text(title, "GitHub returned an invalid repository owner for the fork.", None);
+                return;
+            };
+            let fork_url = if ssh { &pr.head_repo_ssh_url } else { &pr.head_repo_clone_url };
+            let Some(fork_url) = fork_url else {
+                self.error_text(title, "The fork's URL is unknown.", None);
+                return;
+            };
+            if !url::valid_github_clone_url(fork_url) {
+                self.error_text(title, "GitHub returned an invalid clone URL for the fork.", None);
+                return;
+            }
+            let fork_url = if !ssh && !fork_url.ends_with(".git") { format!("{fork_url}.git") } else { fork_url.clone() };
+            Some((format!("gh-rustop-fork-{owner}"), fork_url))
+        } else {
+            None
+        };
         let local = name_override.clone().unwrap_or_else(|| if pr.is_cross_repository { format!("pr/{number}") } else { pr.head_ref.clone() });
         // Name clash: exists and tracks something else → ask (F7).
         let expected_upstream = if pr.is_cross_repository {
-            pr.head_owner.as_ref().map(|o| format!("refs/remotes/gh-rustop-fork-{o}/{}", pr.head_ref))
+            fork.as_ref().map(|(remote, _)| format!("refs/remotes/{remote}/{}", pr.head_ref))
         } else {
             Some(format!("refs/remotes/{base_remote}/{}", pr.head_ref))
         };
@@ -508,21 +542,13 @@ impl Engine {
             HelperPermissions { credential: true, askpass: true, editor: false },
             move |ctx| async move {
                 let wd = ctx.wd().to_path_buf();
-                match (&pr.head_repo, pr.is_cross_repository) {
-                    (_, false) => {
+                match (pr.is_cross_repository, fork) {
+                    (false, _) => {
                         ops::fetch_refspec(&ctx.runner, &wd, &base_remote, &format!("+refs/heads/{0}:refs/remotes/{base_remote}/{0}", pr.head_ref), &net)
                             .await?;
                         Ok(SwitchTarget::Track(local2, format!("refs/remotes/{base_remote}/{}", pr.head_ref)))
                     }
-                    (Some(_), true) => {
-                        let owner = pr.head_owner.clone().unwrap_or_default();
-                        let remote = format!("gh-rustop-fork-{owner}");
-                        let fork_url = if ssh {
-                            pr.head_repo_ssh_url.clone()
-                        } else {
-                            pr.head_repo_clone_url.clone().map(|u| if u.ends_with(".git") { u } else { format!("{u}.git") })
-                        };
-                        let Some(fork_url) = fork_url else { return Err(GitError::other("The fork's URL is unknown.")) };
+                    (true, Some((remote, fork_url))) => {
                         let remotes = refs::remotes(&ctx.paths).unwrap_or_default();
                         if !remotes.iter().any(|r| r.name == remote) {
                             ops::add_remote(&ctx.runner, &wd, &remote, &fork_url).await?;
@@ -531,7 +557,7 @@ impl Engine {
                         ops::fetch_refspec(&ctx.runner, &wd, &remote, &format!("+refs/heads/{0}:refs/remotes/{remote}/{0}", pr.head_ref), &net).await?;
                         Ok(SwitchTarget::Track(local2, format!("refs/remotes/{remote}/{}", pr.head_ref)))
                     }
-                    (None, true) => {
+                    (true, None) => {
                         // Deleted fork: read-only from refs/pull/<n>/head, no upstream.
                         // Never force over an existing local branch (R-13).
                         crate::links::fetch_pull_head_into(&ctx, &base_remote, number, &local2, &net).await?;
@@ -539,13 +565,13 @@ impl Engine {
                     }
                 }
             },
-            |e, repo_id, r| match r {
+            move |e, repo_id, r| match r {
                 Ok(target) => {
                     if e.is_current(repo_id) {
                         e.switch_to(target, None);
                     }
                 }
-                Err(err) => e.network_error(repo_id, "Couldn't check out the pull request", &err),
+                Err(err) => e.network_error(repo_id, title, &err),
             },
         );
     }

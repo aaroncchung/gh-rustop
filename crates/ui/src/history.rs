@@ -314,7 +314,7 @@ impl AppView {
             if is_github {
                 menu = menu.item(PopupMenuItem::new("View on GitHub").on_click(on_menu(&view, move |v, _, cx| {
                     if let Some(u) = v.commit_web_url(&o) {
-                        cx.open_url(&u)
+                        crate::util::open_safe_url(cx, &u)
                     }
                 })));
             }

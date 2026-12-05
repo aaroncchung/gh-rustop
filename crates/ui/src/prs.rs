@@ -166,7 +166,7 @@ impl AppView {
                         .on_click(cx.listener(move |this, _, w, cx| this.open_modal(Modal::Checks { number: n }, w, cx))),
                 )
             })
-            .child(Button::new(("pr-web", n as usize)).ghost().xsmall().label("Open").on_click(move |_, _, cx| cx.open_url(&url)))
+            .child(Button::new(("pr-web", n as usize)).ghost().xsmall().label("Open").on_click(move |_, _, cx| crate::util::open_safe_url(cx, &url)))
             .child(
                 Button::new(("pr-checkout", n as usize))
                     .xsmall()

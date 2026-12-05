@@ -152,6 +152,12 @@ impl AppView {
         }));
         tasks.push(cx.spawn_in(window, async move |this, cx| {
             while let Some(f) = forwarded.next().await {
+                if f.activation_token.is_some() {
+                    // TODO(gpui): pass the token to the activation request once
+                    // gpui accepts one; without it Wayland compositors may only
+                    // flag the window as wanting attention.
+                    tracing::debug!("forwarded launch has an activation token");
+                }
                 let ok = this.update_in(cx, |v, window, _| {
                     v.ctrl.send(Action::HandleLaunchArgs { argv: f.argv, cwd: f.cwd });
                     window.activate_window();
@@ -510,7 +516,7 @@ impl AppView {
                 )
             })
             .when_some(self.state.update_available.clone(), |el, (v, url)| {
-                el.child(Button::new("update").ghost().xsmall().label(format!("Update available: {v}")).on_click(move |_, _, cx| cx.open_url(&url)))
+                el.child(Button::new("update").ghost().xsmall().label(format!("Update available: {v}")).on_click(move |_, _, cx| util::open_safe_url(cx, &url)))
             })
             .child(
                 Button::new("account")
@@ -704,15 +710,18 @@ impl AppView {
     }
 
     fn fix_button(&self, id: u64, fix: ErrorFix, cx: &mut Context<Self>) -> Option<AnyElement> {
+        let dismiss_on_click = !matches!(fix, ErrorFix::Git(SuggestedFix::TrustFolder, _));
         let (label, action): (&str, Box<dyn Fn(&mut Self, &mut Window, &mut Context<Self>)>) = match fix {
-            ErrorFix::Git(SuggestedFix::TrustFolder, Some(p)) => ("Trust this folder", Box::new(move |v, _, _| v.send(Action::TrustFolder(p.clone())))),
+            ErrorFix::Git(SuggestedFix::TrustFolder, Some(path)) => {
+                ("Trust this folder", Box::new(move |v, w, cx| v.open_modal(Modal::ConfirmTrustFolder { path: path.clone(), banner_id: id }, w, cx)))
+            }
             ErrorFix::Git(SuggestedFix::RemoveIndexLock, _) => ("Remove index.lock", Box::new(|v, _, _| v.send(Action::RemoveIndexLock))),
             ErrorFix::Git(SuggestedFix::PullThenPush, _) => ("Pull", Box::new(|v, _, _| v.send(Action::Pull))),
             ErrorFix::Git(SuggestedFix::PublishBranch, _) => ("Publish branch", Box::new(|v, _, _| v.send(Action::PublishBranch))),
             ErrorFix::Git(SuggestedFix::StashChanges, _) => ("Stash changes", Box::new(|v, _, _| v.send(Action::StashAll))),
             ErrorFix::Git(SuggestedFix::SignInAgain, _) | ErrorFix::SignInAgain => ("Sign in", Box::new(|v, w, cx| v.open_modal(Modal::SignIn, w, cx))),
-            ErrorFix::Git(SuggestedFix::InstallGitLfs, _) => ("Get Git LFS", Box::new(|_, _, cx| cx.open_url("https://git-lfs.com"))),
-            ErrorFix::OpenUrl(u) => ("Open", Box::new(move |_, _, cx| cx.open_url(&u))),
+            ErrorFix::Git(SuggestedFix::InstallGitLfs, _) => ("Get Git LFS", Box::new(|_, _, cx| util::open_safe_url(cx, "https://git-lfs.com"))),
+            ErrorFix::OpenUrl(u) => ("Open", Box::new(move |_, _, cx| util::open_safe_url(cx, &u))),
             ErrorFix::RetrySync => ("Retry", Box::new(|v, _, _| v.send(Action::RetryPendingSync))),
             _ => return None,
         };
@@ -723,7 +732,9 @@ impl AppView {
                 .label(label)
                 .on_click(cx.listener(move |this, _, window, cx| {
                     action(this, window, cx);
-                    this.send(Action::DismissError(id));
+                    if dismiss_on_click {
+                        this.send(Action::DismissError(id));
+                    }
                 }))
                 .into_any_element(),
         )

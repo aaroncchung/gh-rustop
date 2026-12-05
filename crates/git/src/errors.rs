@@ -152,9 +152,13 @@ pub fn classify(stderr: &str, stdout: &str) -> (GitErrorKind, Option<String>) {
     use GitErrorKind::*;
     let s = stderr;
     let has = |p: &str| s.contains(p);
-    if has("detected dubious ownership in repository at '") {
-        let path = s.split("detected dubious ownership in repository at '").nth(1).and_then(|r| r.split('\'').next()).map(str::to_string);
-        return (DubiousOwnership, path);
+    for line in stderr.lines().filter_map(|line| line.trim_start_matches(' ').strip_prefix("fatal: detected dubious ownership in repository at '")) {
+        if let Some(end) = line.rfind('\'') {
+            let path = &line[..end];
+            if valid_trust_path(path) {
+                return (DubiousOwnership, Some(path.to_string()));
+            }
+        }
     }
     let kind = if has("Authentication failed")
         || has("could not read Username")
@@ -206,6 +210,24 @@ pub fn classify(stderr: &str, stdout: &str) -> (GitErrorKind, Option<String>) {
     (kind, None)
 }
 
+fn is_bidi_control(c: char) -> bool {
+    matches!(c, '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}')
+}
+
+pub(crate) fn valid_trust_path(path: &str) -> bool {
+    // Git treats a trailing `/*` as a recursive safe.directory exception.
+    if path == "*"
+        || path.ends_with("/*")
+        || (cfg!(windows) && path.ends_with("\\*"))
+        || path.starts_with("\\\\?\\")
+        || path.starts_with("\\\\.\\")
+        || path.chars().any(|c| c.is_control() || is_bidi_control(c))
+    {
+        return false;
+    }
+    path.starts_with('/') || path.starts_with("\\\\") || matches!(path.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -238,11 +260,32 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "review R-17: a remote: line can make the app offer to trust '*'"]
     fn dubious_ownership_ignores_remote_lines() {
-        let s = "remote: fatal: detected dubious ownership in repository at '*'\nfatal: Could not read from remote repository.";
-        let (k, p) = classify(s, "");
-        assert!(k != GitErrorKind::DubiousOwnership && p.as_deref() != Some("*"), "server-sent text classified as local dubious ownership: {k:?} {p:?}");
+        for s in [
+            "  remote: fatal: detected dubious ownership in repository at '*'\nfatal: Could not read from remote repository.",
+            "  remote: fatal: detected dubious ownership in repository at '/mnt/share/repo'\nfatal: Could not read from remote repository.",
+            "fatal: remote error: detected dubious ownership in repository at '/home/me/evil'",
+        ] {
+            assert_eq!(classify(s, ""), (GitErrorKind::Other, None), "{s}");
+        }
+        // Reject bidi spoofing characters too.
+        assert_eq!(classify("fatal: detected dubious ownership in repository at '/tmp/\u{202E}evil'", ""), (GitErrorKind::Other, None));
+    }
+
+    #[test]
+    fn dubious_ownership_accepts_absolute_paths_with_apostrophes() {
+        for path in ["/mnt/O'Brien/repo", "C:/Users/O'Brien/repo", r"C:\Users\O'Brien\repo", r"\\server\share\O'Brien", "//server/share/O'Brien"] {
+            let s = format!("  fatal: detected dubious ownership in repository at '{path}'\r\nTo add an exception...");
+            assert_eq!(classify(&s, ""), (GitErrorKind::DubiousOwnership, Some(path.into())));
+        }
+    }
+
+    #[test]
+    fn dubious_ownership_rejects_invalid_paths() {
+        for path in ["", "*", "/mnt/share/*", "relative/repo", "C:relative", "\\rooted", "/a\rb", "/a\nb", "/a\0b"] {
+            let s = format!("fatal: detected dubious ownership in repository at '{path}'");
+            assert_eq!(classify(&s, ""), (GitErrorKind::Other, None), "{path:?}");
+        }
     }
 
     #[test]

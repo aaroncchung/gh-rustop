@@ -110,7 +110,9 @@ pub fn detect_terminals() -> Vec<Tool> {
 pub fn detect_terminals() -> Vec<Tool> {
     let mut v = Vec::new();
     if let Some(p) = which("wt") {
-        v.push(Tool { id: "wt".into(), name: "Windows Terminal".into(), program: p, args: vec!["-d".into(), "%PATH%".into()] });
+        // `wt` splits its command line at `;`, so the folder goes in as the
+        // working directory, never as an argument (R-51).
+        v.push(Tool { id: "wt".into(), name: "Windows Terminal".into(), program: p, args: vec!["-d".into(), ".".into()] });
     }
     if let Some(p) = which("pwsh") {
         v.push(Tool { id: "pwsh".into(), name: "PowerShell 7".into(), program: p, args: vec!["-NoExit".into()] });
@@ -261,19 +263,102 @@ pub fn open_in_editor(tool: &Tool, path: &Path) -> Result<(), LaunchError> {
 }
 
 pub fn open_terminal(tool: &Tool, dir: &Path) -> Result<(), LaunchError> {
-    let args = build_args(tool, dir);
-    // Terminals that don't take a directory argument get it as cwd.
-    let args = if tool.args.iter().any(|a| a.contains("%PATH%")) { args } else { tool.args.clone() };
-    spawn_detached_with(&tool.program, &args, Some(dir), true)
+    spawn_detached_with(&tool.program, &terminal_args(tool, dir), Some(dir), true)
+}
+
+/// A terminal's arguments for `dir`, which is always the working directory
+/// too. Terminals without a `%PATH%` argument get only the cwd. Windows
+/// Terminal treats `;` anywhere in its arguments as a command separator, so
+/// for `wt`, `wtd` and `WindowsTerminal` the folder is always `.` (the cwd),
+/// even in saved or custom commands (R-51).
+pub fn terminal_args(tool: &Tool, dir: &Path) -> Vec<String> {
+    if !tool.args.iter().any(|a| a.contains("%PATH%")) {
+        return tool.args.clone();
+    }
+    if is_windows_terminal(&tool.program) {
+        return tool.args.iter().map(|a| a.replace("%PATH%", ".")).collect();
+    }
+    build_args(tool, dir)
+}
+
+fn is_windows_terminal(program: &Path) -> bool {
+    // Both separators, so a Windows path is understood on any host.
+    let name = program.to_string_lossy();
+    let file = name.rsplit(['/', '\\']).next().unwrap_or_default();
+    let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
+    ["wt", "wtd", "windowsterminal"].iter().any(|n| stem.eq_ignore_ascii_case(n))
+}
+
+/// The plain form of a Windows verbatim path: `\\?\C:\x` → `C:\x`,
+/// `\\?\UNC\srv\share` → `\\srv\share`; `None` for other verbatim or device
+/// paths (`\\?\GLOBALROOT\…`, `\\.\…`). Paths without a prefix come back
+/// unchanged. (`gh_rustop_git::repo::strip_verbatim_str` is the same; the
+/// two crates don't depend on each other.)
+pub fn strip_verbatim_str(s: &str) -> Option<String> {
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        if let Some(unc) = rest.get(..4).filter(|p| p.eq_ignore_ascii_case(r"UNC\")).map(|_| &rest[4..]) {
+            return (!unc.is_empty() && !unc.starts_with('\\')).then(|| format!(r"\\{unc}"));
+        }
+        let b = rest.as_bytes();
+        if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && b[2] == b'\\' {
+            return Some(rest.to_string());
+        }
+        return None;
+    }
+    if s.starts_with(r"\\.\") || s.starts_with(r"\??\") {
+        return None;
+    }
+    Some(s.to_string())
+}
+
+/// [`strip_verbatim_str`] for paths (`None` for non-UTF-8 verbatim paths).
+pub fn strip_verbatim(p: &Path) -> Option<PathBuf> {
+    match p.to_str() {
+        Some(s) => strip_verbatim_str(s).map(PathBuf::from),
+        None => {
+            let lossy = p.to_string_lossy();
+            (!lossy.starts_with(r"\\?\") && !lossy.starts_with(r"\\.\")).then(|| p.to_path_buf())
+        }
+    }
+}
+
+/// What `SHFileOperationW` may be given for a Recycle Bin move (R-6): an
+/// absolute drive (`C:\…`) or UNC (`\\srv\share\…`) path, verbatim prefix
+/// stripped, shorter than `MAX_PATH`, without wildcards or NULs, and with no
+/// component ending in `.` or a space (a verbatim `\\?\C:\a.` names `a.`,
+/// but once the prefix is gone Win32 trims it to `a`, a different folder).
+/// Anything else is refused; it is never deleted another way.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn recycle_bin_source(s: &str) -> Result<String, &'static str> {
+    let plain = strip_verbatim_str(s).ok_or("this kind of path can't go to the Recycle Bin")?;
+    let b = plain.as_bytes();
+    let drive_abs = b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && (b[2] == b'\\' || b[2] == b'/');
+    let unc = plain.len() > 2 && (plain.starts_with(r"\\") || plain.starts_with("//")) && !plain[2..].starts_with(['\\', '/', '?', '.']);
+    if !drive_abs && !unc {
+        return Err("the path must be absolute");
+    }
+    if plain.contains(['*', '?', '\0']) {
+        return Err("the path contains wildcard characters");
+    }
+    // `.` and `..` end in a dot too, so they're refused here as well.
+    if plain.split(['\\', '/']).any(|c| c.ends_with(['.', ' '])) {
+        return Err("a folder or file name ends in a dot or a space");
+    }
+    if plain.encode_utf16().count() >= 260 {
+        return Err("the path is too long for the Recycle Bin");
+    }
+    Ok(plain)
 }
 
 /// Shows a file selected in the file manager (F8).
 pub fn show_in_file_manager(path: &Path) -> Result<(), LaunchError> {
     #[cfg(windows)]
     {
-        // SHOpenFolderAndSelectItems via explorer's /select is avoided because
-        // it mis-parses commas; open the folder instead when the API isn't
-        // reachable from here.
+        // Select the item with SHOpenFolderAndSelectItems (explorer's
+        // `/select,` mis-parses commas); open the folder if that fails.
+        if select_in_explorer(path).is_ok() {
+            return Ok(());
+        }
         let dir = if path.is_dir() { path } else { path.parent().unwrap_or(path) };
         spawn_detached(Path::new("explorer.exe"), &[dir.to_string_lossy().into_owned()], None)
     }
@@ -322,8 +407,8 @@ pub fn file_uri(path: &Path) -> String {
 
 /// Opens a web URL in the browser. Only https URLs are allowed.
 pub fn open_url(url: &str) -> Result<(), LaunchError> {
-    if !url.starts_with("https://") {
-        return Err(LaunchError::Spawn(url.into(), std::io::Error::other("only https URLs are opened")));
+    if !valid_https_url(url) {
+        return Err(LaunchError::Spawn("the browser".into(), std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid HTTPS URL")));
     }
     #[cfg(windows)]
     {
@@ -333,6 +418,21 @@ pub fn open_url(url: &str) -> Result<(), LaunchError> {
     {
         spawn_detached(Path::new("xdg-open"), &[url.to_string()], None)
     }
+}
+
+pub fn valid_https_url(url: &str) -> bool {
+    let Some(rest) = url.strip_prefix("https://") else { return false };
+    if rest.chars().any(|c| c.is_whitespace() || c.is_control() || c == '\\') {
+        return false;
+    }
+    let authority = rest.split(['/', '?', '#']).next().unwrap_or_default();
+    let (host, port) = authority.split_once(':').map_or((authority, None), |(host, port)| (host, Some(port)));
+    if port.is_some_and(|p| !p.bytes().all(|b| b.is_ascii_digit()) || p.parse::<u16>().is_err()) {
+        return false;
+    }
+    let host = host.strip_suffix('.').unwrap_or(host);
+    host.split('.')
+        .all(|label| !label.is_empty() && !label.starts_with('-') && !label.ends_with('-') && label.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-'))
 }
 
 #[cfg(windows)]
@@ -397,29 +497,129 @@ pub fn move_to_trash(path: &Path) -> Result<(), LaunchError> {
     }
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-
-        let script = format!(
-            "Add-Type -AssemblyName Microsoft.VisualBasic; [Microsoft.VisualBasic.FileIO.FileSystem]::DeleteDirectory('{}','OnlyErrorDialogs','SendToRecycleBin')",
-            path.to_string_lossy().replace('\'', "''")
-        );
-        let ok = Command::new("powershell")
-            .args(["-NoProfile", "-Command", &script])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .status()
-            .map(|s| s.success())
-            .unwrap_or(false);
-        if ok { Ok(()) } else { Err(LaunchError::Spawn("Recycle Bin".into(), std::io::Error::other("failed"))) }
+        let fail = |e: std::io::Error| LaunchError::Spawn("Recycle Bin".into(), e);
+        if !path.is_absolute() {
+            return Err(fail(std::io::Error::new(std::io::ErrorKind::InvalidInput, "the path must be absolute")));
+        }
+        let source = path.to_str().ok_or("the path isn't valid Unicode").and_then(recycle_bin_source);
+        let source = source.map_err(|why| fail(std::io::Error::new(std::io::ErrorKind::InvalidInput, why)))?;
+        on_sta_thread("recycle-bin", move || shell_recycle(&source)).map_err(fail)
     }
+}
+
+/// Runs `f` on a fresh COM single-threaded-apartment thread (shell APIs
+/// expect one) and waits for it.
+#[cfg(windows)]
+fn on_sta_thread<T: Send + 'static>(name: &str, f: impl FnOnce() -> std::io::Result<T> + Send + 'static) -> std::io::Result<T> {
+    use windows_sys::Win32::System::Com::{COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoInitializeEx, CoUninitialize};
+    std::thread::Builder::new()
+        .name(name.into())
+        .spawn(move || {
+            // SAFETY: initializes COM for this new thread only; balanced below.
+            let hr = unsafe { CoInitializeEx(std::ptr::null(), (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32) };
+            // S_OK or S_FALSE; never call the shell on a thread without COM.
+            if hr < 0 {
+                return Err(std::io::Error::other(format!("couldn't initialize COM ({hr:#x})")));
+            }
+            let out = f();
+            // SAFETY: pairs with the successful CoInitializeEx above.
+            unsafe { CoUninitialize() };
+            out
+        })?
+        .join()
+        .map_err(|_| std::io::Error::other("the shell thread panicked"))?
+}
+
+/// Moves `source` (checked by [`recycle_bin_source`]) to the Recycle Bin
+/// with no UI except the "can't recycle, delete permanently?" warning,
+/// which aborts the operation unless the user agrees.
+#[cfg(windows)]
+fn shell_recycle(source: &str) -> std::io::Result<()> {
+    use windows_sys::Win32::UI::Shell::{
+        FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FOF_WANTNUKEWARNING, SHFILEOPSTRUCTW, SHFileOperationW,
+    };
+    // pFrom is a list of NUL-terminated paths ending with an extra NUL.
+    let from: Vec<u16> = source.encode_utf16().chain([0, 0]).collect();
+    let mut op = SHFILEOPSTRUCTW {
+        hwnd: std::ptr::null_mut(),
+        wFunc: FO_DELETE,
+        pFrom: from.as_ptr(),
+        pTo: std::ptr::null(),
+        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT | FOF_WANTNUKEWARNING) as u16,
+        fAnyOperationsAborted: 0,
+        hNameMappings: std::ptr::null_mut(),
+        lpszProgressTitle: std::ptr::null(),
+    };
+    // SAFETY: `op` is fully initialized and `from` outlives the call.
+    let rc = unsafe { SHFileOperationW(&mut op) };
+    let aborted = op.fAnyOperationsAborted;
+    if rc != 0 {
+        return Err(std::io::Error::other(format!("SHFileOperation failed ({rc:#x})")));
+    }
+    if aborted != 0 {
+        return Err(std::io::Error::new(std::io::ErrorKind::Interrupted, "moving to the Recycle Bin was cancelled"));
+    }
+    Ok(())
+}
+
+/// Opens the item's folder in Explorer with the item selected.
+#[cfg(windows)]
+fn select_in_explorer(path: &Path) -> std::io::Result<()> {
+    let plain = strip_verbatim(path).unwrap_or_else(|| path.to_path_buf());
+    let wide: Vec<u16> = {
+        use std::os::windows::ffi::OsStrExt;
+        plain.as_os_str().encode_wide().chain(std::iter::once(0)).collect()
+    };
+    on_sta_thread("show-in-explorer", move || {
+        use windows_sys::Win32::UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems};
+        // SAFETY: `wide` is NUL-terminated.
+        let pidl = unsafe { ILCreateFromPathW(wide.as_ptr()) };
+        if pidl.is_null() {
+            return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "the shell couldn't find the item"));
+        }
+        // SAFETY: `pidl` is a valid absolute ID list; with no child items it
+        // is the item to select.
+        let hr = unsafe { SHOpenFolderAndSelectItems(pidl, 0, std::ptr::null(), 0) };
+        // SAFETY: `pidl` came from ILCreateFromPathW and is freed once.
+        unsafe { ILFree(pidl) };
+        if hr < 0 { Err(std::io::Error::other(format!("SHOpenFolderAndSelectItems failed ({hr:#x})"))) } else { Ok(()) }
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn open_url_validates_https_authority() {
+        for url in ["https://github.com", "https://EXAMPLE.com:8443/path%20name?q=me@example.com#anchor", "https://localhost?q=1", "https://127.0.0.1:443/"] {
+            assert!(valid_https_url(url), "{url:?}");
+        }
+        for url in [
+            "http://example.com",
+            "https://",
+            "https:///example.com",
+            "https://?example.com",
+            "https://#example.com",
+            "https://user@example.com",
+            "https://example.com:",
+            "https://example.com:99999",
+            "https://example.com:+443",
+            "https://example.com:abc",
+            "https://:443",
+            "https://exa_mple.com",
+            "https://.example.com",
+            "https://example..com",
+            "https://-example.com",
+            "https://example.com\\path",
+            "https://example.com/a b",
+            "https://example.com/a\n",
+            "https://example.com/a\0",
+        ] {
+            assert!(!valid_https_url(url), "{url:?}");
+            assert!(matches!(open_url(url), Err(LaunchError::Spawn(_, err)) if err.kind() == std::io::ErrorKind::InvalidInput), "{url:?}");
+        }
+    }
 
     #[test]
     fn splits_commands() {
@@ -435,6 +635,109 @@ mod tests {
         assert_eq!(args, vec!["--goto", "/r/a b; rm -rf x & %y% ^z.txt"]);
         let t = custom_tool("ed").unwrap();
         assert_eq!(build_args(&t, Path::new("/x")), vec!["/x"]);
+    }
+
+    fn tool(program: &str, args: &[&str]) -> Tool {
+        Tool { id: "t".into(), name: "T".into(), program: program.into(), args: args.iter().map(|s| s.to_string()).collect() }
+    }
+
+    #[test]
+    fn windows_terminal_never_gets_the_path() {
+        let dir = Path::new(r"C:\repos\a;new-tab cmd");
+        for program in [r"C:\Users\me\AppData\Local\Microsoft\WindowsApps\wt.exe", "/x/WT.EXE", "wt"] {
+            for args in [&["-d", "%PATH%"][..], &["-d", "."], &["new-tab", "--startingDirectory=%PATH%"]] {
+                let got = terminal_args(&tool(program, args), dir);
+                assert!(got.iter().all(|a| !a.contains(';') && !a.contains("repos")), "{program} {args:?} -> {got:?}");
+            }
+        }
+        assert_eq!(terminal_args(&tool("wt.exe", &["-d", "%PATH%"]), dir), vec!["-d", "."]);
+        // The other names Windows Terminal runs under.
+        for program in [r"C:\Program Files\WindowsApps\Microsoft.WindowsTerminal_1.21\WindowsTerminal.exe", "windowsterminal", r"C:\x\wtd.exe", "WTD"] {
+            assert!(is_windows_terminal(Path::new(program)), "{program}");
+            assert_eq!(terminal_args(&tool(program, &["-d", "%PATH%"]), dir), vec!["-d", "."], "{program}");
+        }
+        // Other terminals still get the folder as one argument.
+        assert_eq!(terminal_args(&tool("/usr/bin/konsole", &["--workdir", "%PATH%"]), dir), vec!["--workdir", r"C:\repos\a;new-tab cmd"]);
+        assert_eq!(terminal_args(&tool("/usr/bin/xterm", &["-hold"]), dir), vec!["-hold"]);
+        // `wtx` or `newt` aren't Windows Terminal.
+        assert!(!is_windows_terminal(Path::new("/bin/wtx")));
+        assert!(!is_windows_terminal(Path::new(r"C:\bin\newt.exe")));
+    }
+
+    #[test]
+    fn strips_verbatim_prefixes() {
+        let cases: &[(&str, Option<&str>)] = &[
+            (r"\\?\C:\x", Some(r"C:\x")),
+            (r"\\?\UNC\srv\share\x", Some(r"\\srv\share\x")),
+            (r"\\?\unc\srv\share", Some(r"\\srv\share")),
+            (r"\\?\GLOBALROOT\Device\HarddiskVolume1\x", None),
+            (r"\\?\C:", None),
+            (r"\\?\UNC\", None),
+            (r"\\?\UN€x", None),
+            (r"\\.\C:\x", None),
+            (r"C:\x", Some(r"C:\x")),
+            ("/home/me", Some("/home/me")),
+        ];
+        for (input, want) in cases {
+            assert_eq!(strip_verbatim_str(input).as_deref(), *want, "{input:?}");
+            assert_eq!(strip_verbatim(Path::new(input)), want.map(PathBuf::from), "{input:?}");
+        }
+        let long = format!(r"\\?\C:\{}", "a".repeat(400));
+        assert_eq!(strip_verbatim_str(&long).as_deref(), Some(&long[4..]));
+    }
+
+    #[test]
+    fn recycle_bin_sources_are_checked() {
+        assert_eq!(recycle_bin_source(r"C:\repos\it’s; $(x)").unwrap(), r"C:\repos\it’s; $(x)");
+        assert_eq!(recycle_bin_source(r"\\?\C:\repos\x").unwrap(), r"C:\repos\x");
+        assert_eq!(recycle_bin_source(r"\\?\UNC\srv\share\x").unwrap(), r"\\srv\share\x");
+        assert_eq!(recycle_bin_source(r"\\srv\share\x").unwrap(), r"\\srv\share\x");
+        // Dots inside or at the start of a name are fine.
+        assert_eq!(recycle_bin_source(r"C:\repos\.config\a.b").unwrap(), r"C:\repos\.config\a.b");
+        for bad in [
+            r"\\?\GLOBALROOT\Device\HarddiskVolume1\x",
+            r"\\.\C:\x",
+            r"\\.\PhysicalDrive0",
+            r"\\?\Volume{0000}\x",
+            r"relative\x",
+            r"\x",
+            r"C:x",
+            r"C:\repos\*",
+            r"C:\repos\a?",
+            "C:\\a\0b",
+            "",
+            // Trailing dots and spaces: Win32 would trim these to `foo`.
+            r"\\?\C:\repos\foo.",
+            r"\\?\C:\repos\foo ",
+            r"\\?\C:\repos\foo.\bar",
+            r"\\?\C:\repos\foo .. \bar",
+            r"\\?\UNC\srv\share\foo.",
+            r"C:\repos\foo.",
+            r"C:\repos\foo \bar",
+            r"C:\repos\.",
+            r"C:\repos\..\x",
+            r"\\srv\share.\x",
+        ] {
+            assert!(recycle_bin_source(bad).is_err(), "{bad:?}");
+        }
+        // MAX_PATH (260) includes the terminating NUL.
+        assert!(recycle_bin_source(&format!(r"C:\{}", "a".repeat(257))).is_err());
+        assert!(recycle_bin_source(&format!(r"\\?\C:\{}", "a".repeat(300))).is_err());
+        assert!(recycle_bin_source(&format!(r"C:\{}", "a".repeat(256))).is_ok());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn moves_a_folder_to_the_recycle_bin() {
+        let d = tempfile::tempdir().unwrap();
+        let victim = d.path().join("gh-rustop recycle test ’;$(x)");
+        std::fs::create_dir(&victim).unwrap();
+        std::fs::write(victim.join("f.txt"), "x").unwrap();
+        move_to_trash(&victim).unwrap();
+        assert!(!victim.exists());
+        // Never falls back to deleting: an unsupported path is refused.
+        assert!(move_to_trash(Path::new(r"\\?\GLOBALROOT\Device\Nope")).is_err());
+        assert!(move_to_trash(Path::new("relative")).is_err());
     }
 
     #[test]

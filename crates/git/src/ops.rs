@@ -3,7 +3,7 @@
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
-use crate::errors::{GitError, GitErrorKind};
+use crate::errors::{GitError, GitErrorKind, valid_trust_path};
 use crate::repo::RepoPaths;
 use crate::runner::{GitOutput, GitRunner, ProgressFn, literal_pathspec, reject_option_like};
 use crate::status::{ChangeKind, FileChange};
@@ -946,7 +946,13 @@ pub async fn config_set(runner: &GitRunner, wd: &Path, scope: ConfigScope, key: 
 
 /// "Trust this folder" for dubious-ownership errors (§9.1), after confirming.
 pub async fn trust_folder(runner: &GitRunner, path: &Path) -> Result<(), GitError> {
-    runner.cmd(std::env::temp_dir()).args(["config", "--global", "--add", "safe.directory"]).arg(path.to_string_lossy().replace('\\', "/")).run().await?;
+    let path = path
+        .to_str()
+        .filter(|path| valid_trust_path(path))
+        .ok_or_else(|| GitError::new(GitErrorKind::InvalidArgument, "Only a specific absolute folder can be added to Git's safe.directory."))?;
+    #[cfg(windows)]
+    let path = path.replace('\\', "/");
+    runner.cmd(std::env::temp_dir()).args(["config", "--global", "--add", "safe.directory"]).arg(path).run().await?;
     Ok(())
 }
 
@@ -972,6 +978,15 @@ pub fn not_supported(msg: &str) -> GitError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn trust_folder_rejects_invalid_paths_before_running_git() {
+        let runner = GitRunner::new("missing-test-git");
+        for path in ["", "*", "/mnt/share/*", "relative/repo", "/a\rb", "/a\nb", "/a\0b"] {
+            let err = trust_folder(&runner, Path::new(path)).await.unwrap_err();
+            assert_eq!(err.kind, GitErrorKind::InvalidArgument, "{path:?}");
+        }
+    }
 
     #[test]
     fn stash_markers() {

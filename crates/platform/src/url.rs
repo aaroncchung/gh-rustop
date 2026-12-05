@@ -125,24 +125,27 @@ pub fn parse_github_remote(url: &str) -> Result<(String, String), UrlError> {
     let bad = || UrlError::InvalidRemote(url.to_string());
     let rest = url.strip_prefix("https://").ok_or_else(bad)?;
     let (authority, path) = rest.split_once('/').ok_or_else(bad)?;
-    if authority.contains('@') || authority.contains(':') {
-        return Err(bad()); // credentials or a port
-    }
     if !authority.eq_ignore_ascii_case("github.com") {
-        return Err(bad()); // includes Enterprise hosts
-    }
-    let path = path.trim_end_matches('/');
-    let mut parts = path.split('/');
-    let owner = parts.next().ok_or_else(bad)?;
-    let repo = parts.next().ok_or_else(bad)?;
-    if parts.next().is_some() {
         return Err(bad());
     }
-    let repo = repo.strip_suffix(".git").unwrap_or(repo);
-    if !valid_name_component(owner) || !valid_name_component(repo) {
-        return Err(bad());
-    }
+    let (owner, repo) = github_repo_parts(path.trim_end_matches('/')).ok_or_else(bad)?;
     Ok((owner.to_string(), repo.to_string()))
+}
+
+fn github_repo_parts(path: &str) -> Option<(&str, &str)> {
+    let (owner, repo) = path.split_once('/')?;
+    let repo = repo.strip_suffix(".git").unwrap_or(repo);
+    (valid_name_component(owner) && valid_name_component(repo)).then_some((owner, repo))
+}
+
+/// Accepts GitHub.com clone URLs over HTTPS or SSH with exactly an owner and repo.
+pub fn valid_github_clone_url(url: &str) -> bool {
+    let parts = if let Some(rest) = url.strip_prefix("https://").or_else(|| url.strip_prefix("ssh://git@")) {
+        rest.split_once('/')
+    } else {
+        url.strip_prefix("git@").and_then(|rest| rest.split_once(':'))
+    };
+    parts.is_some_and(|(host, path)| host.eq_ignore_ascii_case("github.com") && github_repo_parts(path).is_some())
 }
 
 const WINDOWS_RESERVED: &[&str] = &[
@@ -150,8 +153,8 @@ const WINDOWS_RESERVED: &[&str] = &[
     "LPT5", "LPT6", "LPT7", "LPT8", "LPT9", "LPT¹", "LPT²", "LPT³",
 ];
 
-fn valid_name_component(s: &str) -> bool {
-    if s.is_empty() || s == "." || s == ".." || s.ends_with('.') {
+pub fn valid_name_component(s: &str) -> bool {
+    if s.is_empty() || s.ends_with('.') || s.trim_end_matches(['.', ' ']).eq_ignore_ascii_case(".git") {
         return false;
     }
     if !s.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_' || b == b'-') {
@@ -198,7 +201,7 @@ pub fn validate_filepath(p: &str) -> Option<String> {
         if comp.is_empty() || comp == "." || comp == ".." || comp.contains(':') {
             return None;
         }
-        if comp.eq_ignore_ascii_case(".git") {
+        if comp.trim_end_matches(['.', ' ']).eq_ignore_ascii_case(".git") {
             return None;
         }
         out.push(comp);
@@ -206,22 +209,46 @@ pub fn validate_filepath(p: &str) -> Option<String> {
     Some(out.join("/"))
 }
 
+fn resolved_contains_git_dir(root_c: &Path, resolved: &Path) -> bool {
+    let Ok(rel) = resolved.strip_prefix(root_c) else { return true };
+    rel.components().any(|c| matches!(c, Component::Normal(s) if s.to_string_lossy().trim_end_matches(['.', ' ']).eq_ignore_ascii_case(".git")))
+}
+
 /// Resolves a validated relative path inside `root`, following symlinks,
-/// and checks that it stays inside (§7.2). Missing files resolve lexically.
+/// and checks that it stays inside (§7.2). Missing files use their nearest
+/// existing directory as the base.
 pub fn resolve_inside(root: &Path, rel: &str) -> Option<PathBuf> {
     let rel = validate_filepath(rel)?;
-    let root_c = std::fs::canonicalize(root).ok()?;
+    let root_c = fs::canonicalize(root).ok()?;
     let joined = root_c.join(&rel);
-    let resolved = match std::fs::canonicalize(&joined) {
-        Ok(c) => c,
-        Err(_) => {
-            if joined.components().any(|c| matches!(c, Component::ParentDir)) {
-                return None;
+    if let Ok(resolved) = fs::canonicalize(&joined) {
+        return (resolved.starts_with(&root_c) && !resolved_contains_git_dir(&root_c, &resolved)).then_some(resolved);
+    }
+
+    // Check every missing component without following its final link. A
+    // dangling link has metadata, so its failed canonicalization rejects it.
+    for ancestor in joined.ancestors().take_while(|p| p.starts_with(&root_c)) {
+        match fs::symlink_metadata(ancestor) {
+            Ok(_) => {
+                let resolved = fs::canonicalize(ancestor).ok()?;
+                if !resolved.starts_with(&root_c) || resolved_contains_git_dir(&root_c, &resolved) {
+                    return None;
+                }
+                let tail = joined.strip_prefix(ancestor).ok()?;
+                if tail.as_os_str().is_empty() {
+                    return Some(resolved);
+                }
+                if !resolved.is_dir() || tail.components().any(|c| !matches!(c, Component::Normal(_))) {
+                    return None;
+                }
+                let out = resolved.join(tail);
+                return (!resolved_contains_git_dir(&root_c, &out)).then_some(out);
             }
-            joined
+            Err(err) if err.kind() == ErrorKind::NotFound => {}
+            Err(_) => return None,
         }
-    };
-    resolved.starts_with(&root_c).then_some(resolved)
+    }
+    None
 }
 
 /// Validates a repo-relative path for local filesystem operations (discard,
@@ -367,39 +394,37 @@ pub fn parse_github_web_url(input: &str) -> Result<OpenRepoRequest, UrlError> {
 /// Normalises any GitHub remote URL (HTTPS, SSH, scp-like) to
 /// `github.com/<owner>/<repo>` lowercased, for matching (§7.1).
 pub fn normalize_remote(url: &str) -> Option<String> {
+    let (host, owner, repo) = remote_parts(url)?;
+    Some(format!("{host}/{owner}/{repo}").to_lowercase())
+}
+
+fn remote_parts(url: &str) -> Option<(&str, &str, &str)> {
     let u = url.trim();
-    let rest = if let Some(r) = u.strip_prefix("git@") {
+    let (host, path) = if let Some(r) = u.strip_prefix("git@") {
         // scp-like: git@github.com:owner/repo.git
-        let (host, path) = r.split_once(':')?;
-        format!("{host}/{path}")
+        r.split_once(':')?
     } else {
         let r = u.strip_prefix("https://").or_else(|| u.strip_prefix("http://")).or_else(|| u.strip_prefix("ssh://")).or_else(|| u.strip_prefix("git://"))?;
         let (auth, path) = r.split_once('/')?;
         let host = auth.rsplit('@').next()?;
         let host = host.split(':').next()?;
-        format!("{host}/{path}")
+        (host, path)
     };
-    let rest = rest.trim_end_matches('/');
-    let rest = rest.strip_suffix(".git").unwrap_or(rest);
-    let mut parts = rest.split('/');
-    let host = parts.next()?.to_ascii_lowercase();
-    let owner = parts.next()?;
-    let repo = parts.next()?;
-    if parts.next().is_some() || owner.is_empty() || repo.is_empty() {
+    let (owner, repo) = path.trim_end_matches('/').split_once('/')?;
+    let repo = repo.strip_suffix(".git").unwrap_or(repo);
+    if repo.contains('/') || owner.is_empty() || repo.is_empty() {
         return None;
     }
-    Some(format!("{host}/{owner}/{repo}").to_lowercase())
+    Some((host, owner, repo))
 }
 
-/// Splits a normalised `github.com/<owner>/<repo>` key.
+/// Returns the validated owner and repository of a GitHub.com remote in lowercase.
 pub fn owner_repo_of(url: &str) -> Option<(String, String)> {
-    let n = normalize_remote(url)?;
-    let mut p = n.split('/');
-    let host = p.next()?;
-    if host != "github.com" {
+    let (host, owner, repo) = remote_parts(url)?;
+    if !host.eq_ignore_ascii_case("github.com") || url.contains(['?', '#']) || !valid_name_component(owner) || !valid_name_component(repo) {
         return None;
     }
-    Some((p.next()?.to_string(), p.next()?.to_string()))
+    Some((owner.to_ascii_lowercase(), repo.to_ascii_lowercase()))
 }
 
 pub fn percent_decode(s: &str) -> Option<String> {
@@ -451,7 +476,6 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    #[ignore = "review R-18: a missing file under a symlinked directory resolves outside the repo"]
     fn resolve_inside_rejects_missing_file_under_symlink() {
         let root = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
@@ -462,6 +486,45 @@ mod tests {
         // Missing file through the same link: must be rejected too.
         let r = resolve_inside(root.path(), "link/new.desktop");
         assert_eq!(r, None, "resolved outside the repo: {r:?}");
+    }
+
+    /// L2: a link to `.git` inside the repo reaches Git's own files without
+    /// spelling `.git`, so the resolved path is checked too.
+    #[cfg(unix)]
+    #[test]
+    fn resolve_inside_rejects_links_into_dot_git() {
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join(".git/hooks")).unwrap();
+        std::fs::write(root.path().join(".git/config"), "[core]\n").unwrap();
+        std::os::unix::fs::symlink(".git", root.path().join("lnk")).unwrap();
+        // Existing file through the link.
+        assert_eq!(resolve_inside(root.path(), "lnk/config"), None);
+        // Missing file through the link (resolved from its nearest ancestor).
+        assert_eq!(resolve_inside(root.path(), "lnk/hooks/new"), None);
+        assert_eq!(resolve_inside(root.path(), "lnk"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn resolve_inside_rejects_dangling_links() {
+        let root = tempfile::tempdir().unwrap();
+        let outside = tempfile::tempdir().unwrap();
+        std::os::unix::fs::symlink(outside.path().join("missing"), root.path().join("link")).unwrap();
+        assert_eq!(resolve_inside(root.path(), "link"), None);
+        assert_eq!(resolve_inside(root.path(), "link/subdir/file"), None);
+    }
+
+    #[test]
+    fn resolve_inside_accepts_missing_files_within_root() {
+        let root = tempfile::tempdir().unwrap();
+        let canonical_root = fs::canonicalize(root.path()).unwrap();
+        fs::create_dir(root.path().join("existing")).unwrap();
+        assert_eq!(resolve_inside(root.path(), "existing/missing/file"), Some(canonical_root.join("existing").join("missing").join("file")));
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink("existing", root.path().join("link")).unwrap();
+            assert_eq!(resolve_inside(root.path(), "link/file"), Some(canonical_root.join("existing/file")));
+        }
     }
 
     #[test]
@@ -540,7 +603,58 @@ mod tests {
         assert_eq!(normalize_remote("git@github.com:owner/repo.git"), want);
         assert_eq!(normalize_remote("ssh://git@github.com/owner/repo"), want);
         assert_eq!(normalize_remote("https://user@github.com/owner/repo/"), want);
-        assert_eq!(owner_repo_of("git@github.com:a/b.git"), Some(("a".into(), "b".into())));
+    }
+
+    #[test]
+    fn owner_repo_of_validates_names_before_normalizing() {
+        assert_eq!(owner_repo_of("git@github.com:An-Owner/A.Repo.git"), Some(("an-owner".into(), "a.repo".into())));
+        for u in [
+            "https://github.com/o/r?foo=bar",
+            "https://github.com/o/r#anchor",
+            "https://github.com/../r",
+            "https://github.com/o/%2F",
+            "https://github.com/o/.git.git",
+            "https://github.com/.GIT/r",
+            "https://github.com/o/K",
+            "https://other.example/o/r",
+        ] {
+            assert_eq!(owner_repo_of(u), None, "{u}");
+        }
+    }
+
+    #[test]
+    fn validates_github_clone_urls() {
+        for u in ["https://github.com/o/r.git", "https://github.com/o/r", "git@github.com:o/r.git", "ssh://git@GitHub.com/o/r", "ssh://git@github.com/o/r.git"]
+        {
+            assert!(valid_github_clone_url(u), "{u:?}");
+        }
+        for u in [
+            "http://github.com/o/r",
+            "https://github.com:443/o/r",
+            "https://github.com.evil.example/o/r",
+            "https://user@github.com/o/r",
+            "ssh://other@github.com/o/r",
+            "git@github.com:/o/r",
+            "https://github.com/o/r/",
+            "https://github.com/o/r/extra",
+            "https://github.com/o/..",
+            "https://github.com/o/.git.git",
+            "https://github.com/o/r?x=1",
+            "https://github.com/o/r#fragment",
+            " https://github.com/o/r",
+            "https://github.com/o/r\n",
+        ] {
+            assert!(!valid_github_clone_url(u), "{u:?}");
+        }
+    }
+
+    #[test]
+    fn rejects_git_directory_aliases() {
+        for alias in [".git", ".git.", ".git ", ".GIT.."] {
+            assert_eq!(validate_filepath(&format!("path/{alias}/config")), None);
+            assert!(!valid_name_component(alias));
+        }
+        assert!(parse_github_remote("https://github.com/o/.git.git").is_err());
     }
 
     #[test]

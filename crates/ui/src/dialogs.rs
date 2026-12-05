@@ -52,6 +52,7 @@ pub enum Modal {
     ConfirmDiscard { paths: Vec<String> },
     ConfirmDiscardLines { path: String, lines: Vec<usize> },
     ConfirmDropStash { oid: String, label: String },
+    ConfirmTrustFolder { path: PathBuf, banner_id: u64 },
     ConfirmRemoveRepo { id: i64, name: String },
     ConfirmAbort,
     ConfirmReset { oid: String },
@@ -508,6 +509,10 @@ impl AppView {
             Modal::ConfirmDiscard { paths } => self.send(Action::DiscardFiles(paths)),
             Modal::ConfirmDiscardLines { path, lines } => self.send(Action::DiscardSelectedLines { path, lines }),
             Modal::ConfirmDropStash { oid, .. } => self.send(Action::StashDrop(oid)),
+            Modal::ConfirmTrustFolder { path, banner_id } => {
+                self.send(Action::TrustFolder(path));
+                self.send(Action::DismissError(banner_id));
+            }
             Modal::ConfirmRemoveRepo { id, .. } => self.send(Action::RemoveRepo { id, move_to_trash: self.flag }),
             Modal::ConfirmAbort => self.send(Action::AbortOperation),
             Modal::ConfirmReset { oid } => self.send(Action::ResetToCommit(oid)),
@@ -929,6 +934,12 @@ impl AppView {
                 self.footer(Some(self.ok_button("ok", "Drop", cx).danger()), cx),
                 false,
             ),
+            Modal::ConfirmTrustFolder { path, .. } => (
+                "Trust this folder?".into(),
+                v_flex().gap_2().child("Add to Git's safe.directory?").child(path.display().to_string()).into_any_element(),
+                self.footer(Some(self.ok_button("ok", "Trust folder", cx)), cx),
+                false,
+            ),
             Modal::ConfirmRemoveRepo { name, .. } => {
                 let body = v_flex()
                     .gap_3()
@@ -1071,7 +1082,7 @@ impl AppView {
                             }))
                             .child(Button::new("dc-open").small().label("Open page again").on_click({
                                 let u = dc.verification_uri.clone();
-                                move |_, _, cx| cx.open_url(&u)
+                                move |_, _, cx| crate::util::open_safe_url(cx, &u)
                             }))
                             .child(Button::new("dc-cancel").small().label("Cancel").on_click(cx.listener(|this, _, _, _| this.send(Action::CancelDeviceFlow)))),
                     )
@@ -1237,7 +1248,7 @@ impl AppView {
                     .child(div().flex_1().text_sm().child(c.name.clone()))
                     .when_some(c.app.clone(), |el, a| el.child(div().text_xs().text_color(t.muted_foreground).child(a)))
                     .when_some(url, |el, u| {
-                        el.child(Button::new(("check-open", i)).xsmall().ghost().label("Details").on_click(move |_, _, cx| cx.open_url(&u)))
+                        el.child(Button::new(("check-open", i)).xsmall().ghost().label("Details").on_click(move |_, _, cx| crate::util::open_safe_url(cx, &u)))
                     })
             }))
             .into_any_element()
@@ -1250,7 +1261,7 @@ impl AppView {
         let url = pr.map(|p| p.url.clone());
         h_flex()
             .gap_2()
-            .when_some(url, |el, u| el.child(Button::new("pr-open").label("Open on GitHub").on_click(move |_, _, cx| cx.open_url(&u))))
+            .when_some(url, |el, u| el.child(Button::new("pr-open").label("Open on GitHub").on_click(move |_, _, cx| crate::util::open_safe_url(cx, &u))))
             .when(failed, |el| {
                 el.child(
                     Button::new("rerun")

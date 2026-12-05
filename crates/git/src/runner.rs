@@ -330,10 +330,24 @@ pub fn reject_option_like(value: &str) -> Result<&str, GitError> {
 /// Quotes a path for POSIX `sh` (§8.3): wrap in `'…'`, write `'` as `'\''`,
 /// and use forward slashes on Windows.
 pub fn sh_quote_path(p: &Path) -> String {
-    let s = p.to_string_lossy();
     #[cfg(windows)]
-    let s = s.replace('\\', "/");
-    sh_quote(&s)
+    {
+        // `\\?\C:\x` would become `//?/C:/x`, which Git's sh can't run (R-72).
+        let plain = crate::repo::strip_verbatim(p).unwrap_or_else(|| p.to_path_buf());
+        sh_quote_windows(&plain.to_string_lossy())
+    }
+    #[cfg(not(windows))]
+    {
+        sh_quote(&p.to_string_lossy())
+    }
+}
+
+/// The Windows half of [`sh_quote_path`] on a string, so it's testable
+/// everywhere: strip a verbatim prefix, then use forward slashes.
+#[cfg_attr(not(any(windows, test)), allow(dead_code))]
+fn sh_quote_windows(s: &str) -> String {
+    let plain = crate::repo::strip_verbatim_str(s).unwrap_or_else(|| s.to_string());
+    sh_quote(&plain.replace('\\', "/"))
 }
 
 pub fn sh_quote(s: &str) -> String {
@@ -421,6 +435,15 @@ fn expand_env(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sh_quotes_windows_verbatim_paths() {
+        assert_eq!(sh_quote_windows(r"\\?\C:\Program Files\gh-rustop.exe"), "'C:/Program Files/gh-rustop.exe'");
+        assert_eq!(sh_quote_windows(r"\\?\UNC\srv\share\it's\gh-rustop.exe"), "'//srv/share/it'\\''s/gh-rustop.exe'");
+        assert_eq!(sh_quote_windows(r"C:\x\gh-rustop.exe"), "'C:/x/gh-rustop.exe'");
+        // No plain form: left as is rather than mangled further.
+        assert_eq!(sh_quote_windows(r"\\?\GLOBALROOT\x"), "'//?/GLOBALROOT/x'");
+    }
 
     #[test]
     fn parses_versions() {

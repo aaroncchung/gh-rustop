@@ -109,6 +109,9 @@ fn spawn_app(app: &Path, home: &Path, runtime: &Path, repo: &Path) -> Result<Chi
         }
         cmd.env("XDG_RUNTIME_DIR", runtime);
     }
+    // On Windows the single-instance pipe is keyed by the data folder under
+    // GH_RUSTOP_HOME (an absolute temp path), so the bench's profile never
+    // forwards fixture paths into a gh-rustop the user has open (R-7).
     let _ = runtime;
     cmd.spawn().map_err(|e| format!("couldn't start {}: {e}", app.display()))
 }
