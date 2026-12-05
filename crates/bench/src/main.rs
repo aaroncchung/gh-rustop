@@ -9,7 +9,7 @@
 //!                     [--profile bench-fast|release] [--app <path>]
 //!                     [--repo <name>=<path>]... [--dir bench]
 //!                     [--out <report.json>] [--save-baseline] [--json] [--strict]
-//! gh-rustop-bench compare <base.json> <cand.json> [--min-pct 3.0] [--max-regression-pct 5.0] [--json]
+//! gh-rustop-bench compare <base.json> <cand.json> [--min-pct 3.0] [--max-regression-pct 5.0] [--memory-only] [--json]
 //! gh-rustop-bench merge <a.json> <b.json>... [--json]
 //! gh-rustop-bench gate <report.json>
 //! gh-rustop-bench table [--dir bench]
@@ -90,6 +90,29 @@ fn git_commit_and_dirty() -> (String, bool) {
     (commit, dirty)
 }
 
+/// Resolves Cargo's active target directory via `cargo metadata` (honoring
+/// `CARGO_TARGET_DIR` and `.cargo/config.toml`), falling back to the env var
+/// and finally `target` (R-129).
+fn target_dir() -> PathBuf {
+    let cargo = std::env::var("CARGO").unwrap_or_else(|_| "cargo".into());
+    if let Ok(out) = Command::new(cargo).args(["metadata", "--no-deps", "--format-version", "1"]).output() {
+        if out.status.success() {
+            if let Ok(v) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
+                if let Some(dir) = v.get("target_directory").and_then(|d| d.as_str()) {
+                    return PathBuf::from(dir);
+                }
+            }
+        }
+    }
+    std::env::var_os("CARGO_TARGET_DIR").filter(|v| !v.is_empty()).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("target"))
+}
+
+/// Baseline filename including UTC timestamp and tier so same-day quick runs
+/// never overwrite a full run (R-138).
+fn baseline_filename(now: &chrono::DateTime<chrono::Utc>, os: &str, tier: &str) -> String {
+    format!("{}-{os}-{tier}.json", now.format("%Y-%m-%d-%H%M%S"))
+}
+
 fn cmd_run(args: &[String], dir: &Path) -> i32 {
     let quick = has_flag(args, "--quick");
     let tier = arg_value(args, "--tier").unwrap_or_else(|| if quick { "gui".into() } else { "full".into() });
@@ -164,11 +187,15 @@ fn cmd_run(args: &[String], dir: &Path) -> i32 {
     if tier != "micro" {
         let app = arg_value(args, "--app").map(PathBuf::from).or_else(|| {
             let exe = format!("gh-rustop{}", std::env::consts::EXE_SUFFIX);
-            let p1 = PathBuf::from("target").join(&profile).join(&exe);
+            let mut td = target_dir();
+            if let Some(triple) = std::env::var_os("CARGO_BUILD_TARGET").filter(|v| !v.is_empty()) {
+                td = td.join(triple);
+            }
+            let p1 = td.join(&profile).join(&exe);
             if p1.exists() {
                 return Some(p1);
             }
-            let p2 = PathBuf::from("target/release").join(&exe);
+            let p2 = td.join("release").join(&exe);
             p2.exists().then_some(p2)
         });
         match app {
@@ -204,7 +231,7 @@ fn cmd_run(args: &[String], dir: &Path) -> i32 {
     if save_baseline {
         let out_dir = dir.join("results");
         let _ = std::fs::create_dir_all(&out_dir);
-        let out = out_dir.join(format!("{}-{}.json", report.date, report.os));
+        let out = out_dir.join(baseline_filename(&now, &report.os, &report.tier));
         match serde_json::to_string_pretty(&report).map_err(|e| e.to_string()).and_then(|s| std::fs::write(&out, s).map_err(|e| e.to_string())) {
             Ok(()) => eprintln!("saved baseline {}", out.display()),
             Err(e) => {
@@ -244,11 +271,12 @@ fn cmd_compare(args: &[String]) -> i32 {
         .map(|(_, a)| a)
         .collect();
     if positionals.len() < 2 {
-        eprintln!("usage: gh-rustop-bench compare <baseline.json> <candidate.json> [--min-pct 3.0] [--max-regression-pct 5.0] [--json]");
+        eprintln!("usage: gh-rustop-bench compare <baseline.json> <candidate.json> [--min-pct 3.0] [--max-regression-pct 5.0] [--memory-only] [--json]");
         return 2;
     }
     let min_pct = arg_value(args, "--min-pct").and_then(|v| v.parse::<f64>().ok()).unwrap_or(3.0);
     let max_reg = arg_value(args, "--max-regression-pct").and_then(|v| v.parse::<f64>().ok()).unwrap_or(5.0);
+    let memory_only = has_flag(args, "--memory-only");
     let json_out = has_flag(args, "--json");
 
     let base = match load_report(Path::new(positionals[0])) {
@@ -265,7 +293,7 @@ fn cmd_compare(args: &[String]) -> i32 {
             return 1;
         }
     };
-    let cmp = compare::compare(&base, &cand, min_pct, max_reg);
+    let cmp = compare::compare(&base, &cand, min_pct, max_reg, memory_only);
     compare::print_compare(&cmp, json_out);
     if cmp.accepted { 0 } else { 1 }
 }
@@ -323,7 +351,7 @@ fn write_table(dir: &Path) -> Result<(), String> {
             }
         }
     }
-    all.sort_by(|a, b| (&b.date, &b.os).cmp(&(&a.date, &a.os)));
+    all.sort_by(|a, b| (&b.date, &b.timestamp_utc, &b.os).cmp(&(&a.date, &a.timestamp_utc, &a.os)));
     let flats: Vec<BTreeMap<String, f64>> = all.iter().take(6).map(EvalReport::flat_medians).collect();
     let mut keys: Vec<String> = flats.iter().flat_map(|m| m.keys().cloned()).collect();
     keys.sort();
@@ -354,4 +382,21 @@ fn write_table(dir: &Path) -> Result<(), String> {
         _ => format!("{text}\n## Results\n\n{t}\n"),
     };
     std::fs::write(readme, new).map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::baseline_filename;
+    use chrono::TimeZone;
+
+    #[test]
+    fn baseline_filename_separates_same_day_and_tier_runs() {
+        let t1 = chrono::Utc.with_ymd_and_hms(2026, 12, 5, 9, 30, 0).unwrap();
+        let t2 = chrono::Utc.with_ymd_and_hms(2026, 12, 5, 14, 15, 22).unwrap();
+        let full = baseline_filename(&t1, "linux", "full");
+        let quick = baseline_filename(&t2, "linux", "gui");
+        assert_eq!(full, "2026-12-05-093000-linux-full.json");
+        assert_eq!(quick, "2026-12-05-141522-linux-gui.json");
+        assert_ne!(full, quick);
+    }
 }

@@ -1,5 +1,10 @@
 name: CI
 
+# Least-privilege default token scope (R-61); only the tag-gated `release` job
+# elevates to `contents: write`.
+permissions:
+  contents: read
+
 on:
   push:
     branches: [main]
@@ -13,7 +18,7 @@ on:
       - "bench/results/**"
   workflow_dispatch:
   schedule:
-    # Nightly cut-down bench (§12): records timings, never gates on them.
+    # Nightly cut-down bench (§12): records timings and gates memory/alloc regressions.
     - cron: "17 3 * * *"
 
 concurrency:
@@ -29,8 +34,10 @@ jobs:
     if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@v5
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: rustfmt
       - run: cargo fmt --all -- --check
@@ -44,17 +51,19 @@ jobs:
         os: [ubuntu-24.04, windows-2025]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
       - name: Stabilize vendored crate mtimes
         shell: bash
         run: |
           tree_hash=$(git rev-parse HEAD:vendor/xattr)
           ts=$((1600000000 + 0x${tree_hash:0:7} % 100000000))
           find vendor/xattr -type f -exec touch -d "@$ts" {} +
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: clippy
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: check-v1
           cache-all-crates: true
@@ -92,6 +101,7 @@ jobs:
           git config --global user.name "CI"
           git config --global user.email "ci@example.invalid"
       - run: cargo clippy --workspace --all-targets -- -D warnings
+      - run: cargo clippy -p gh-rustop --all-targets --features bench -- -D warnings
       - run: cargo test --workspace
 
   package:
@@ -103,15 +113,17 @@ jobs:
         os: [ubuntu-24.04, windows-2025]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
       - name: Stabilize vendored crate mtimes
         shell: bash
         run: |
           tree_hash=$(git rev-parse HEAD:vendor/xattr)
           ts=$((1600000000 + 0x${tree_hash:0:7} % 100000000))
           find vendor/xattr -type f -exec touch -d "@$ts" {} +
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           cache-all-crates: true
           cache-on-failure: true
@@ -130,25 +142,78 @@ jobs:
         run: |
           cargo install cargo-deb --locked
           cargo deb -p gh-rustop
-          cd target/debian && sha256sum *.deb > SHA256SUMS
-      - name: Build release binary
+          mkdir -p dist
+          cp target/debian/*.deb dist/
+          (cd dist && sha256sum *.deb > SHA256SUMS-linux.txt)
+      - name: Build Windows binary, PDB, and per-user installer
         if: runner.os == 'Windows'
+        shell: pwsh
         env:
           GH_RUSTOP_OAUTH_CLIENT_ID: ${{ vars.GH_RUSTOP_OAUTH_CLIENT_ID }}
         run: |
           cargo build --release -p gh-rustop
-          cd target/release
-          (Get-FileHash gh-rustop.exe -Algorithm SHA256).Hash > gh-rustop.exe.sha256
-      - uses: actions/upload-artifact@v4
+          # Cargo names the MSVC PDB with underscores (`gh_rustop.pdb`) for binary `gh-rustop`.
+          if (-not (Test-Path target\release\gh_rustop.pdb)) {
+            throw "Expected target\release\gh_rustop.pdb to be emitted (R-127)"
+          }
+          $ver = $env:GITHUB_REF_NAME -replace '^v', ''
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+          $isccPath = if ($iscc) { $iscc.Source } else { "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" }
+          if (-not (Test-Path $isccPath)) {
+            choco install innosetup --no-progress -y
+            if ($LASTEXITCODE -ne 0) { throw "choco install innosetup failed with exit code $LASTEXITCODE" }
+          }
+          if (-not (Test-Path $isccPath)) {
+            $iscc = Get-Command iscc -ErrorAction SilentlyContinue
+            if ($iscc) { $isccPath = $iscc.Source } else { throw "Inno Setup (ISCC.exe) not found after install" }
+          }
+          & $isccPath "/DMyAppVersion=$ver" packaging\windows\gh-rustop.iss
+          if ($LASTEXITCODE -ne 0) { throw "ISCC.exe failed with exit code $LASTEXITCODE" }
+          New-Item -ItemType Directory -Force -Path dist | Out-Null
+          Copy-Item target\release\gh-rustop.exe dist\
+          Copy-Item "target\release\gh-rustop-$ver-setup.exe" dist\
+          Copy-Item target\release\gh_rustop.pdb dist\
+          Push-Location dist
+          $files = @("gh-rustop.exe", "gh-rustop-$ver-setup.exe", "gh_rustop.pdb")
+          $lines = foreach ($f in $files) {
+            $h = (Get-FileHash $f -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$h  $f"
+          }
+          $lines | Set-Content -Encoding ascii SHA256SUMS-windows.txt
+          Pop-Location
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: gh-rustop-${{ matrix.os }}
-          path: |
-            target/debian/*.deb
-            target/debian/SHA256SUMS
-            target/release/gh-rustop.exe
-            target/release/gh-rustop.exe.sha256
-            target/release/gh-rustop.pdb
-          if-no-files-found: ignore
+          path: dist/*
+          if-no-files-found: error
+
+  release:
+    name: publish GitHub Release
+    needs: [package]
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: write
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          path: release-artifacts
+          merge-multiple: true
+      - name: Attach release packages and checksums
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          mapfile -t files < <(find release-artifacts -type f | sort)
+          if [ ${#files[@]} -eq 0 ]; then
+            echo "No release artifacts found" >&2
+            exit 1
+          fi
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" "${files[@]}" --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" "${files[@]}" --verify-tag --title "$TAG" --generate-notes --repo "$GITHUB_REPOSITORY"
+          fi
 
   bench:
     name: nightly eval (${{ matrix.os }})
@@ -159,15 +224,17 @@ jobs:
         os: [ubuntu-24.04, windows-2025]
     runs-on: ${{ matrix.os }}
     steps:
-      - uses: actions/checkout@v5
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
       - name: Stabilize vendored crate mtimes
         shell: bash
         run: |
           tree_hash=$(git rev-parse HEAD:vendor/xattr)
           ts=$((1600000000 + 0x${tree_hash:0:7} % 100000000))
           find vendor/xattr -type f -exec touch -d "@$ts" {} +
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           shared-key: bench-v1
           cache-all-crates: true
@@ -182,7 +249,29 @@ jobs:
             libdbus-1-dev pkg-config
       # Hosted runners have no hardware GPU: run Tier 1 headless micro + allocation eval on both OSes.
       - run: cargo run --profile bench-fast -p gh-rustop-bench -- run --tier micro --out bench/results/nightly-${{ matrix.os }}.json
-      - uses: actions/upload-artifact@v4
+      - name: Gate memory and allocation regressions against saved baseline
+        shell: bash
+        run: |
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            os_tag="windows"
+          else
+            os_tag="linux"
+          fi
+          # Only compare against schema v2 baselines that include allocation summaries;
+          # older v1 baselines lack `alloc` data for the headless `micro` tier.
+          baseline=""
+          for f in $(ls -1 bench/results/*-"${os_tag}"*.json 2>/dev/null | grep -v '/nightly-' | sort); do
+            if grep -q '"schema_version"[[:space:]]*:[[:space:]]*2' "$f"; then
+              baseline="$f"
+            fi
+          done
+          if [ -n "$baseline" ]; then
+            echo "Comparing against v2 baseline: $baseline"
+            cargo run --profile bench-fast -p gh-rustop-bench -- compare "$baseline" "bench/results/nightly-${{ matrix.os }}.json" --memory-only --max-regression-pct 20.0
+          else
+            echo "::warning::No schema v2 baseline with allocation metrics found for ${os_tag}; record one with 'cargo xtask eval --tier micro --save-baseline' to activate CI regression gating."
+          fi
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         with:
           name: bench-results-${{ matrix.os }}
           path: bench/results/nightly-${{ matrix.os }}.json

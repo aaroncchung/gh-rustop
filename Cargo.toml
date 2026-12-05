@@ -4,7 +4,7 @@ members = ["crates/*", "xtask"]
 default-members = ["crates/app"]
 
 [workspace.package]
-version = "0.1.4"
+version = "0.1.5"
 edition = "2024"
 license = "MIT"
 
@@ -63,6 +63,10 @@ type_complexity = "allow"
 lto = "fat"
 codegen-units = 1
 panic = "abort"
+# Emit line tables so Windows MSVC produces a `.pdb` for crash symbolication
+# (§11.4), while Linux keeps `strip = "debuginfo"` (stripping DWARF but keeping
+# `.symtab` function names).
+debug = "line-tables-only"
 strip = "debuginfo"
 
 # Fast release-grade profile for iterative agent optimization loops:
@@ -71,6 +75,7 @@ strip = "debuginfo"
 inherits = "release"
 lto = "thin"
 codegen-units = 16
+debug = false
 strip = "debuginfo"
 
 [profile.dev.package."*"]

@@ -4,8 +4,6 @@ fn main() {
         let resource = "resources/windows/app.rc";
         println!("cargo:rerun-if-changed={resource}");
         println!("cargo:rerun-if-changed=resources/windows/gh-rustop.ico");
-        embed_resource::compile(resource, embed_resource::NONE)
-            .manifest_required()
-            .expect("couldn't embed the gh-rustop icon");
+        embed_resource::compile(resource, embed_resource::NONE).manifest_required().expect("couldn't embed the gh-rustop icon");
     }
 }

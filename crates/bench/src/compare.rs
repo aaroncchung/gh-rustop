@@ -7,7 +7,7 @@ use std::path::Path;
 use serde::Serialize;
 
 use crate::report::{EvalReport, load_report};
-use crate::stats::{ChangeVerdict, classify_delta};
+use crate::stats::{ChangeVerdict, MetricCategory, classify_delta};
 
 #[derive(Debug, Serialize)]
 pub struct MetricDiff {
@@ -38,7 +38,11 @@ pub struct CompareReport {
     pub metrics: Vec<MetricDiff>,
 }
 
-pub fn compare(base: &EvalReport, cand: &EvalReport, min_pct: f64, max_regression_pct: f64) -> CompareReport {
+/// Compares `cand` against `base`. When `memory_only` is true (SPEC §12
+/// nightly CI gate on hosted runners), timing regressions are reported without
+/// failing the verdict; only correctness invariants, memory metrics, and
+/// allocation counts/bytes can veto (R-126).
+pub fn compare(base: &EvalReport, cand: &EvalReport, min_pct: f64, max_regression_pct: f64, memory_only: bool) -> CompareReport {
     let mut warnings = Vec::new();
     if base.os != cand.os {
         warnings.push(format!("OS mismatch: baseline={} vs candidate={}", base.os, cand.os));
@@ -59,6 +63,7 @@ pub fn compare(base: &EvalReport, cand: &EvalReport, min_pct: f64, max_regressio
     let mut regressed = 0usize;
     let mut unchanged = 0usize;
     let mut noisy = 0usize;
+    let mut gated_metrics = 0usize;
     let mut hard_veto: Vec<String> = Vec::new();
 
     if !cand.score.valid {
@@ -70,22 +75,26 @@ pub fn compare(base: &EvalReport, cand: &EvalReport, min_pct: f64, max_regressio
         let c = &cand.metrics[&k];
         let (delta_abs, delta_pct, p_value, verdict) = classify_delta(b, c, min_pct);
         let budget_regressed = b.budget_pass == Some(true) && c.budget_pass == Some(false);
+        let gate_metric = !memory_only || b.category == MetricCategory::Memory;
+        if gate_metric {
+            gated_metrics += 1;
+        }
         match verdict {
             ChangeVerdict::Improved => improved += 1,
             ChangeVerdict::Regressed => {
                 regressed += 1;
-                if delta_pct > max_regression_pct {
+                if gate_metric && delta_pct > max_regression_pct {
                     hard_veto.push(format!("{k} regressed by +{delta_pct:.1}% ({:.1} -> {:.1} {})", b.median, c.median, b.unit.label()));
                 }
             }
             ChangeVerdict::Unchanged => unchanged += 1,
             ChangeVerdict::Noisy => noisy += 1,
         }
-        if budget_regressed {
+        if gate_metric && budget_regressed {
             hard_veto.push(format!("{k} broke SPEC budget ({:.1} > {:.1})", c.median, c.budget.unwrap_or(0.0)));
         }
         diffs.push(MetricDiff {
-            key: k,
+            key: k.clone(),
             unit: b.unit.label().into(),
             base_median: b.median,
             cand_median: c.median,
@@ -96,6 +105,54 @@ pub fn compare(base: &EvalReport, cand: &EvalReport, min_pct: f64, max_regressio
             budget: c.budget,
             budget_regressed,
         });
+
+        // R-126: also compare deterministic allocation counters whenever both
+        // baseline and candidate recorded them (always gated, including under
+        // `--memory-only` on hosted CI runners).
+        if let (Some(ba), Some(ca)) = (&b.alloc, &c.alloc) {
+            let alloc_checks = [
+                ("alloc_count", "allocs", ba.alloc_count as f64, ca.alloc_count as f64),
+                ("alloc_kb", "KB", ba.alloc_kb, ca.alloc_kb),
+                ("peak_live_kb", "KB", ba.peak_live_kb, ca.peak_live_kb),
+            ];
+            for (suffix, unit, bv, cv) in alloc_checks {
+                if bv <= 0.0 {
+                    continue;
+                }
+                gated_metrics += 1;
+                let abs = cv - bv;
+                let pct = (abs / bv) * 100.0;
+                let av = if pct > min_pct {
+                    regressed += 1;
+                    if pct > max_regression_pct {
+                        hard_veto.push(format!("{k} [{suffix}] regressed by +{pct:.1}% ({bv:.1} -> {cv:.1} {unit})"));
+                    }
+                    ChangeVerdict::Regressed
+                } else if pct < -min_pct {
+                    improved += 1;
+                    ChangeVerdict::Improved
+                } else {
+                    unchanged += 1;
+                    ChangeVerdict::Unchanged
+                };
+                diffs.push(MetricDiff {
+                    key: format!("{k} [{suffix}]"),
+                    unit: unit.into(),
+                    base_median: bv,
+                    cand_median: cv,
+                    delta_abs: abs,
+                    delta_pct: pct,
+                    p_value: 0.0,
+                    verdict: av,
+                    budget: None,
+                    budget_regressed: false,
+                });
+            }
+        }
+    }
+
+    if memory_only && gated_metrics == 0 {
+        hard_veto.push("no eligible memory or allocation metrics were shared with baseline".into());
     }
 
     let score_delta = cand.score.overall - base.score.overall;
@@ -327,11 +384,78 @@ mod tests {
         let better = dummy_report("linux", vec![150.0, 151.0, 149.0, 152.0, 150.0], 75.0);
         let worse = dummy_report("linux", vec![260.0, 265.0, 258.0, 262.0, 261.0], 85.0);
 
-        let c_good = compare(&base, &better, 3.0, 5.0);
+        let c_good = compare(&base, &better, 3.0, 5.0, false);
         assert!(c_good.accepted, "{}", c_good.reason);
         assert!(c_good.score_delta > 0.0);
 
-        let c_bad = compare(&base, &worse, 3.0, 5.0);
+        let c_bad = compare(&base, &worse, 3.0, 5.0, false);
         assert!(!c_bad.accepted, "{}", c_bad.reason);
+    }
+
+    // R-126: `--memory-only` skips noisy hosted-runner timing regressions while
+    // gating memory metrics and allocation counts/bytes at `max_regression_pct`.
+    #[test]
+    fn memory_only_ignores_latency_but_vetoes_memory_and_alloc_regressions() {
+        use crate::alloc::AllocStats;
+
+        let mut base = dummy_report("linux", vec![100.0, 101.0, 99.0, 100.0, 100.0], 80.0);
+        base.record_metric(
+            "P7.status_ms.dirty",
+            MetricSummary::from_samples(
+                vec![20.0, 20.0, 20.0, 20.0, 20.0],
+                MetricUnit::Ms,
+                MetricCategory::Latency,
+                None,
+                Some(AllocStats { alloc_count: 1000, alloc_kb: 500.0, peak_live_kb: 200.0, net_retained_kb: 0.0 }),
+            ),
+        );
+        base.finalize_score();
+
+        // Slower latency on a noisy runner, same memory/allocs -> accepted.
+        let mut slow_only = dummy_report("linux", vec![160.0, 162.0, 159.0, 161.0, 160.0], 80.0);
+        slow_only.record_metric(
+            "P7.status_ms.dirty",
+            MetricSummary::from_samples(
+                vec![40.0, 41.0, 39.0, 40.0, 40.0],
+                MetricUnit::Ms,
+                MetricCategory::Latency,
+                None,
+                Some(AllocStats { alloc_count: 1100, alloc_kb: 550.0, peak_live_kb: 210.0, net_retained_kb: 0.0 }),
+            ),
+        );
+        slow_only.finalize_score();
+        let c_ok = compare(&base, &slow_only, 3.0, 20.0, true);
+        assert!(c_ok.accepted, "{}", c_ok.reason);
+
+        // Allocation count up +30% (>20%) -> rejected.
+        let mut alloc_bad = slow_only.clone();
+        alloc_bad.record_metric(
+            "P7.status_ms.dirty",
+            MetricSummary::from_samples(
+                vec![20.0, 20.0, 20.0, 20.0, 20.0],
+                MetricUnit::Ms,
+                MetricCategory::Latency,
+                None,
+                Some(AllocStats { alloc_count: 1300, alloc_kb: 500.0, peak_live_kb: 200.0, net_retained_kb: 0.0 }),
+            ),
+        );
+        alloc_bad.finalize_score();
+        let c_alloc = compare(&base, &alloc_bad, 3.0, 20.0, true);
+        assert!(!c_alloc.accepted, "expected alloc regression veto: {}", c_alloc.reason);
+        assert!(c_alloc.reason.contains("alloc_count"), "{}", c_alloc.reason);
+
+        // Memory metric up +25% (>20%) -> rejected.
+        let mem_bad = dummy_report("linux", vec![100.0, 100.0, 100.0, 100.0, 100.0], 100.0);
+        let c_mem = compare(&base, &mem_bad, 3.0, 20.0, true);
+        assert!(!c_mem.accepted, "expected memory regression veto: {}", c_mem.reason);
+
+        // Zero shared memory/alloc metrics under `--memory-only` -> rejected rather than silently passing.
+        let mut lat_only_base = dummy_report("linux", vec![100.0, 100.0, 100.0], 80.0);
+        lat_only_base.metrics.remove("P3.idle_mem_mb");
+        let mut lat_only_cand = dummy_report("linux", vec![100.0, 100.0, 100.0], 80.0);
+        lat_only_cand.metrics.remove("P3.idle_mem_mb");
+        let c_empty = compare(&lat_only_base, &lat_only_cand, 3.0, 20.0, true);
+        assert!(!c_empty.accepted, "expected zero-gated-metrics veto: {}", c_empty.reason);
+        assert!(c_empty.reason.contains("no eligible memory or allocation metrics"), "{}", c_empty.reason);
     }
 }

@@ -230,11 +230,10 @@ pub fn make_endpoint(runtime_dir: &std::path::Path, nonce: u64) -> String {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 
-    #[cfg(unix)]
     #[test]
     fn bench_ipc_roundtrip() {
         use std::os::unix::fs::PermissionsExt;
