@@ -5,7 +5,9 @@ Behavioral rules for coding agents working in `gh-rustop`. For architecture, fea
 ## Behavior
 - Asking me a question is better than making an incorrect assumption
 - Critical peices of code must be reviewed before merging
-- When addressing a code review you should push back on points you don't agree with from the reviewer model and you should not patch a point if doing so has a regression risk that outweighs the impact of the bug or if fixing the bug is not worth the additional lines of code.
+- When addressing a code review you should push back on points you don't agree with from the reviewer model and you should not patch a point if doing so has a regression risk that outweighs the impact of the bug or if 
+fixing the bug is not worth the additional lines of code.
+- When making changes always keep the version number for the project up to date.
 
 ## Verification & Workflow
 - Run `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace` before finishing. While iterating, prefer fast targeted crate tests (e.g. `cargo test -p gh-rustop-git`).
