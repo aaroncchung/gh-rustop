@@ -1361,18 +1361,13 @@ impl AppView {
                     .child("Browser sign-in requires a GitHub OAuth App client ID (GH_RUSTOP_OAUTH_CLIENT_ID). Until one is configured, sign in with a personal access token below.")
                     .into_any_element(),
             })
+            .child(div().text_sm().text_color(t.muted_foreground).child("Or paste a classic token with the repo, read:org and workflow scopes:"))
             .child(
-                h_flex()
-                    .gap_2()
-                    .child(div().text_sm().text_color(t.muted_foreground).child("Or paste a personal access token (classic, with the repo, read:org and workflow scopes):"))
-                    .child(
-                        Button::new("pat-create")
-                            .small()
-                            .label("Create token on GitHub")
-                            .on_click(|_, _, cx| crate::util::open_safe_url(cx, NEW_PAT_URL)),
-                    ),
+                h_flex().child(
+                    Button::new("pat-create").small().label("Create token on GitHub").on_click(|_, _, cx| crate::util::open_safe_url(cx, NEW_PAT_URL)),
+                ),
             )
-            .child(Input::new(&self.field_a).mask_toggle().disabled(acc.sign_in_busy))
+            .child(Input::new(&self.field_a).mask_toggle().disabled(acc.sign_in_busy).w_full())
             .when_some(acc.sign_in_error.clone(), |el, e| el.child(div().text_sm().text_color(t.danger).child(e)))
             .into_any_element()
     }
