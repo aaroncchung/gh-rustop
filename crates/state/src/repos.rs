@@ -27,11 +27,12 @@ impl RepoState {
             status: Arc::new(WorkingStatus::default()),
             status_loaded: false,
             head: None,
+            default_branch: None,
             branches: Arc::new(Vec::new()),
             tags: Arc::new(Vec::new()),
             remotes: Arc::new(Vec::new()),
             stashes: Arc::new(Vec::new()),
-            selection: HashMap::new(),
+            selection: Arc::new(HashMap::new()),
             selected_file: None,
             diff: None,
             history: None,
@@ -466,6 +467,8 @@ impl Engine {
         }
         self.state.repo = None;
         self.state.selected = None;
+        // R-120: cached identity holds the previous repo's local name/email.
+        self.state.identity = None;
         self.opening_repo = None;
         self.pending_open_callbacks.clear();
         self.open_gen += 1;
@@ -712,7 +715,9 @@ impl Engine {
         }
         // Forget selections for files that are gone.
         let present: HashSet<&str> = status.files.iter().map(|f| f.path.as_str()).collect();
-        r.selection.retain(|p, _| present.contains(p.as_str()));
+        if r.selection.keys().any(|p| !present.contains(p.as_str())) {
+            Arc::make_mut(&mut r.selection).retain(|p, _| present.contains(p.as_str()));
+        }
         if let Some(sel) = &r.selected_file {
             if !present.contains(sel.as_str()) {
                 r.selected_file = None;
@@ -901,6 +906,10 @@ impl Engine {
         }
         let id = r.id;
         let unpushed_dirty = labels_changed || head_changed;
+        let def_branch = self.default_branch();
+        if let Some(r) = self.state.repo.as_deref_mut() {
+            r.default_branch = def_branch;
+        }
         if remotes_changed {
             let _ = store.update_repo_remotes(id, group.as_deref(), &keys);
             let mut v = (*self.state.repos).clone();
@@ -1271,6 +1280,20 @@ impl Engine {
         };
         if let Err(e) = launch::show_in_file_manager(&target) {
             self.error_text("Couldn't open the file manager", &e.to_string(), None);
+        }
+    }
+
+    /// R-119: the folder of the listed repo `id`, not of whichever repo is
+    /// selected by the time this runs.
+    pub fn show_repo_in_file_manager(&mut self, id: RepoId) {
+        let Some(e) = self.state.repo_entry(id) else { return };
+        let (path, name) = (e.record.path.clone(), e.record.name.clone());
+        if e.missing || !path.is_dir() {
+            self.error_text("Couldn't open the file manager", &format!("The folder of \"{name}\" is missing: {}", path.display()), None);
+            return;
+        }
+        if let Err(err) = launch::show_in_file_manager(&path) {
+            self.error_text("Couldn't open the file manager", &err.to_string(), None);
         }
     }
 

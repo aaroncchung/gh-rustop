@@ -851,6 +851,7 @@ impl Engine {
             OpenInEditor(p) => self.open_in_editor(p),
             OpenInTerminal => self.open_in_terminal(),
             ShowInFileManager(p) => self.show_in_file_manager(p),
+            ShowRepoInFileManager(id) => self.show_repo_in_file_manager(id),
             ViewOnGitHub => self.view_on_github(),
             WriteCommitGraph => self.write_commit_graph(),
 
@@ -858,11 +859,11 @@ impl Engine {
             SelectFile(p) => self.select_file(p),
             SetFileChecked { path, checked } => self.set_file_checked(&path, checked),
             SetAllChecked(c) => self.set_all_checked(c),
-            SetLinesSelected { path, lines, on } => self.set_lines_selected(&path, &lines, on),
+            SetLinesSelected { path, lines, on, fingerprint } => self.set_lines_selected(&path, &lines, on, fingerprint),
             LoadLargeDiff => self.load_large_diff(),
             DiscardFiles(p) => self.discard_files(p, true),
             DiscardFilesNoBackup(p) => self.discard_files(p, false),
-            DiscardSelectedLines { path, lines } => self.discard_lines(path, lines),
+            DiscardSelectedLines { path, lines, fingerprint } => self.discard_lines(path, lines, fingerprint),
             IgnorePath(p) => self.ignore(gh_rustop_git::ops::gitignore_pattern_for_path(&p)),
             IgnoreExtension(ext) => self.ignore(format!("*.{}", ext.trim_start_matches('.'))),
             Commit { summary, description, amend, co_authors } => self.commit(summary, description, amend, co_authors),
@@ -1158,6 +1159,10 @@ impl Engine {
         }
         let links_changed = s.advanced.handle_links != self.state.settings.advanced.handle_links;
         self.state.settings = Arc::new(s);
+        let def_branch = self.default_branch();
+        if let Some(r) = self.state.repo.as_deref_mut() {
+            r.default_branch = def_branch;
+        }
         if links_changed && !self.state.settings.advanced.handle_links {
             let _ = gh_rustop_platform::scheme::unregister(&self.exe);
         }

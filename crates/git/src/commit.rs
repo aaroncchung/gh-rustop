@@ -755,14 +755,29 @@ pub async fn retry_pending_sync(runner: &GitRunner, paths: &RepoPaths, pending: 
 /// True while the working-tree diff of `f` still makes exactly the changes
 /// of `diff`/`text`, the diff its lines were picked from (R-12).
 async fn lines_still_current(runner: &GitRunner, wd: &Path, head: Option<&str>, f: &FileSelection, diff: &FileDiff, text: &DiffText) -> Result<bool, GitError> {
+    diff_still_current(runner, wd, head, &f.path, f.old_path.as_deref(), diff, text).await
+}
+
+/// True while the working-tree diff of `path` (against `head`) still makes
+/// exactly the changes of `diff`/`text`, whatever its context size. Used
+/// before acting on lines picked from a diff read earlier (R-12, R-44).
+pub async fn diff_still_current(
+    runner: &GitRunner,
+    wd: &Path,
+    head: Option<&str>,
+    path: &str,
+    old_path: Option<&str>,
+    diff: &FileDiff,
+    text: &DiffText,
+) -> Result<bool, GitError> {
     // Same as the Changes tab, without hidden whitespace (lines can't be
     // picked then) and without the large-diff cut-off.
     let opts = DiffOptions { ignore_whitespace: false, context: 3, force_large: true };
-    let old_path = (diff.status == RawStatus::Renamed).then_some(diff.old_path.as_str()).or(f.old_path.as_deref());
-    let mut live = working_tree_diff(runner, wd, head, &f.path, old_path, false, opts).await?;
+    let old_path = (diff.status == RawStatus::Renamed).then_some(diff.old_path.as_str()).or(old_path);
+    let mut live = working_tree_diff(runner, wd, head, path, old_path, false, opts).await?;
     if diff.status == RawStatus::Added && live.text().is_none() {
         // An untracked file isn't in `git diff HEAD`.
-        live = working_tree_diff(runner, wd, head, &f.path, None, true, opts).await?;
+        live = working_tree_diff(runner, wd, head, path, None, true, opts).await?;
     }
     Ok(live.status == diff.status
         && live.old_path == diff.old_path

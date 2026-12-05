@@ -467,14 +467,15 @@ impl Engine {
         // Keep a line selection only while the file's changes are the same.
         if let Some(FileSel::Lines { text, selected, fingerprint, .. }) = r.selection.get(&fc.path).cloned() {
             if fingerprint != fp {
-                r.selection.insert(fc.path.clone(), FileSel::All);
+                Arc::make_mut(&mut r.selection).insert(fc.path.clone(), FileSel::All);
             } else if let Some(nt) = diff.text() {
                 let remapped = remap_selection(&text, &selected, nt);
-                r.selection.insert(fc.path.clone(), FileSel::Lines { diff: diff.clone(), text: nt.clone(), selected: Arc::new(remapped), fingerprint: fp });
+                Arc::make_mut(&mut r.selection)
+                    .insert(fc.path.clone(), FileSel::Lines { diff: diff.clone(), text: nt.clone(), selected: Arc::new(remapped), fingerprint: fp });
             }
         }
         if index_only {
-            r.selection.insert(fc.path.clone(), FileSel::None);
+            Arc::make_mut(&mut r.selection).insert(fc.path.clone(), FileSel::None);
         }
         r.diff = Some(LoadedDiff {
             path: fc.path.clone(),
@@ -511,7 +512,7 @@ impl Engine {
         if r.diff.as_ref().map(|d| d.path == path && d.index_only).unwrap_or(false) {
             return;
         }
-        r.selection.insert(path.to_string(), if checked { FileSel::All } else { FileSel::None });
+        Arc::make_mut(&mut r.selection).insert(path.to_string(), if checked { FileSel::All } else { FileSel::None });
     }
 
     pub fn set_all_checked(&mut self, checked: bool) {
@@ -525,11 +526,11 @@ impl Engine {
             .map(|f| f.path.clone())
             .collect();
         for p in paths {
-            r.selection.insert(p, if checked { FileSel::All } else { FileSel::None });
+            Arc::make_mut(&mut r.selection).insert(p, if checked { FileSel::All } else { FileSel::None });
         }
     }
 
-    pub fn set_lines_selected(&mut self, path: &str, lines: &[usize], on: bool) {
+    pub fn set_lines_selected(&mut self, path: &str, lines: &[usize], on: bool, fingerprint: u64) {
         if self.state.settings.diffs.hide_whitespace {
             self.toast("Turn off \"Hide whitespace changes\" to pick lines");
             return;
@@ -542,6 +543,11 @@ impl Engine {
         // R-71: the loaded diff may still be the -w one while it reloads.
         let Some(ld) = r.diff.as_ref().filter(|d| d.path == path && !d.ignore_whitespace) else { return };
         let Some(text) = ld.diff.text().cloned() else { return };
+        // R-123: indices belong to the diff on screen; drop if a refresh
+        // already replaced it so we never toggle the wrong lines.
+        if diff_lines_fingerprint(&text) != fingerprint {
+            return;
+        }
         let n = text.lines.len();
         let mut sel: Vec<bool> = match r.selection.get(path) {
             Some(FileSel::None) => vec![false; n],
@@ -563,7 +569,7 @@ impl Engine {
         } else {
             FileSel::Lines { diff: ld.diff.clone(), text, selected: Arc::new(sel), fingerprint: ld.fingerprint }
         };
-        r.selection.insert(path.to_string(), fs);
+        Arc::make_mut(&mut r.selection).insert(path.to_string(), fs);
     }
 
     // ------------------------------------------------------------ discard
@@ -600,7 +606,7 @@ impl Engine {
                 Ok(()) => {
                     if let Some(rs) = e.repo_mut_if(repo_id) {
                         for p in &paths {
-                            rs.selection.remove(p);
+                            Arc::make_mut(&mut rs.selection).remove(p);
                         }
                     }
                 }
@@ -609,7 +615,7 @@ impl Engine {
         );
     }
 
-    pub fn discard_lines(&mut self, path: String, lines: Vec<usize>) {
+    pub fn discard_lines(&mut self, path: String, lines: Vec<usize>, fingerprint: u64) {
         // R-71: a diff with hidden whitespace isn't the working tree's real
         // diff, so a patch built from it may not apply or may undo the wrong
         // bytes. Same rule as picking lines.
@@ -625,6 +631,14 @@ impl Engine {
             return;
         }
         let Some(text) = ld.diff.text().cloned() else { return };
+        // R-44: the indices were picked from the diff on screen when the
+        // user asked; a refresh since (an external edit) may have put other
+        // lines at those indices.
+        if diff_lines_fingerprint(&text) != fingerprint {
+            self.toast("The file changed since those lines were picked, so nothing was discarded. Check the lines and try again.");
+            return;
+        }
+        let head = r.head.as_ref().and_then(|h| h.oid()).map(String::from);
         let set: HashSet<usize> = lines.into_iter().collect();
         let Some(patch) = patch::build_reverse_patch(&ld.diff, &text, &|i| set.contains(&i)) else { return };
         let dest = self.dirs.discarded();
@@ -632,6 +646,19 @@ impl Engine {
             "Discarding lines",
             HelperPermissions::default(),
             move |ctx| async move {
+                // R-44: HEAD or the file may have changed after the diff was
+                // read (e.g. an external commit or queued commit ahead of this
+                // write); verify live HEAD and re-diff against it so we never
+                // reverse lines that are now committed.
+                let live_head = commit::rev_parse_opt(&ctx.runner, ctx.wd(), "HEAD").await?;
+                if live_head != head
+                    || !commit::diff_still_current(&ctx.runner, ctx.wd(), live_head.as_deref(), &path, ld.old_path.as_deref(), &ld.diff, &text).await?
+                {
+                    return Err(GitError::new(
+                        GitErrorKind::SelectionMismatch,
+                        format!("'{path}' changed after its lines were picked, so nothing was discarded. Check the lines and try again."),
+                    ));
+                }
                 backup_files(&ctx, &dest, std::slice::from_ref(&path), &[]).await?;
                 ops::apply_reverse(&ctx.runner, ctx.wd(), patch).await
             },
@@ -790,7 +817,7 @@ impl Engine {
                     let nonce = e.id();
                     if let Some(rs) = e.repo_mut_if(repo_id) {
                         for p in &out.committed_paths {
-                            rs.selection.remove(p);
+                            Arc::make_mut(&mut rs.selection).remove(p);
                         }
                         rs.draft = (String::new(), String::new());
                         rs.message_restore = Some((String::new(), String::new(), nonce));
@@ -1042,7 +1069,7 @@ impl Engine {
                 if r.head.as_ref().and_then(|h| h.oid()) != expected_head.as_deref() {
                     return;
                 }
-                reset_stale_line_selections(&mut r.selection, stale);
+                reset_stale_line_selections(Arc::make_mut(&mut r.selection), stale);
             },
         );
     }

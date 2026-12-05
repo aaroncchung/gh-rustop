@@ -39,6 +39,12 @@ actions!(
         UndoLastCommit,
         ToggleSidebar,
         Quit,
+        FocusDiff,
+        FocusFileList,
+        DiffNextLine,
+        DiffPrevLine,
+        DiffToggleLine,
+        DiffToggleHunk,
     ]
 );
 
@@ -47,6 +53,8 @@ pub const CTX_APP: &str = "GhRustop";
 pub const CTX_LIST: &str = "GhList";
 pub const CTX_COMMIT: &str = "CommitBox";
 pub const CTX_MODAL: &str = "GhModal";
+/// The Changes diff, focused for picking lines from the keyboard (R-123).
+pub const CTX_DIFF: &str = "GhDiff";
 
 /// The default keymap, also written as a template for `keymap.toml`.
 pub const DEFAULT_KEYMAP: &[(&str, &str, Option<&str>)] = &[
@@ -83,6 +91,15 @@ pub const DEFAULT_KEYMAP: &[(&str, &str, Option<&str>)] = &[
     ("enter", "Confirm", Some(CTX_MODAL)),
     ("down", "SelectNext", Some(CTX_MODAL)),
     ("up", "SelectPrev", Some(CTX_MODAL)),
+    // R-123: picking lines from the keyboard (F2, F10). `Right` from the
+    // file list moves into the diff; `Left`/`Esc` go back.
+    ("right", "FocusDiff", Some(CTX_LIST)),
+    ("left", "FocusFileList", Some(CTX_DIFF)),
+    ("escape", "FocusFileList", Some(CTX_DIFF)),
+    ("down", "DiffNextLine", Some(CTX_DIFF)),
+    ("up", "DiffPrevLine", Some(CTX_DIFF)),
+    ("space", "DiffToggleLine", Some(CTX_DIFF)),
+    ("enter", "DiffToggleHunk", Some(CTX_DIFF)),
 ];
 
 pub fn action_by_name(name: &str) -> Option<Box<dyn Action>> {
@@ -118,6 +135,12 @@ pub fn action_by_name(name: &str) -> Option<Box<dyn Action>> {
         "UndoLastCommit" => Box::new(UndoLastCommit),
         "ToggleSidebar" => Box::new(ToggleSidebar),
         "Quit" => Box::new(Quit),
+        "FocusDiff" => Box::new(FocusDiff),
+        "FocusFileList" => Box::new(FocusFileList),
+        "DiffNextLine" => Box::new(DiffNextLine),
+        "DiffPrevLine" => Box::new(DiffPrevLine),
+        "DiffToggleLine" => Box::new(DiffToggleLine),
+        "DiffToggleHunk" => Box::new(DiffToggleHunk),
         _ => return None,
     })
 }
@@ -147,9 +170,42 @@ fn pred(ctx: Option<&str>) -> Option<std::rc::Rc<gpui::KeyBindingContextPredicat
 }
 
 pub fn init(cx: &mut App, path: &Path) {
-    let mut bindings: Vec<KeyBinding> = Vec::new();
     let user: KeymapFile = std::fs::read_to_string(path).ok().and_then(|s| toml::from_str(&s).ok()).unwrap_or_default();
-    let overridden: Vec<&str> = user.binding.iter().map(|b| b.action.as_str()).collect();
+    cx.bind_keys(build_bindings(&user));
+}
+
+/// The defaults plus the user's bindings. A user binding replaces an
+/// action's defaults only once it has loaded: a typo keeps the default
+/// shortcut working (R-121).
+fn build_bindings(user: &KeymapFile) -> Vec<KeyBinding> {
+    let mut overridden: Vec<&str> = Vec::new();
+    let mut custom: Vec<KeyBinding> = Vec::new();
+    for b in &user.binding {
+        let Some(a) = action_by_name(&b.action) else {
+            tracing::warn!(action = %b.action, "unknown action in keymap.toml");
+            continue;
+        };
+        let ctx = match b.context.as_deref() {
+            // A context that doesn't parse would make the binding global.
+            Some(c) => match gpui::KeyBindingContextPredicate::parse(c) {
+                Ok(p) => Some(std::rc::Rc::new(p)),
+                Err(e) => {
+                    tracing::warn!(context = %c, error = %e, "invalid context in keymap.toml; keeping the default shortcut");
+                    continue;
+                }
+            },
+            None => pred(DEFAULT_KEYMAP.iter().find(|d| d.1 == b.action).and_then(|d| d.2)),
+        };
+        match KeyBinding::load(&b.keys, a, ctx, false, None, &gpui::DummyKeyboardMapper) {
+            Ok(kb) if !kb.keystrokes().is_empty() => {
+                overridden.push(b.action.as_str());
+                custom.push(kb);
+            }
+            Ok(_) => tracing::warn!(action = %b.action, "empty key binding in keymap.toml; keeping the default shortcut"),
+            Err(e) => tracing::warn!(keys = %b.keys, error = %e, "invalid key binding in keymap.toml; keeping the default shortcut"),
+        }
+    }
+    let mut bindings: Vec<KeyBinding> = Vec::new();
     for (keys, name, ctx) in DEFAULT_KEYMAP {
         if overridden.contains(name) {
             continue;
@@ -158,20 +214,52 @@ pub fn init(cx: &mut App, path: &Path) {
             bindings.push(KeyBinding::load(keys, a, pred(*ctx), false, None, &gpui::DummyKeyboardMapper).expect("default keymap"));
         }
     }
-    for b in &user.binding {
-        let ctx = b.context.as_deref().or_else(|| DEFAULT_KEYMAP.iter().find(|d| d.1 == b.action).and_then(|d| d.2));
-        match action_by_name(&b.action) {
-            Some(a) => match KeyBinding::load(&b.keys, a, pred(ctx), false, None, &gpui::DummyKeyboardMapper) {
-                Ok(kb) => bindings.push(kb),
-                Err(e) => tracing::warn!(keys = %b.keys, error = %e, "invalid key binding in keymap.toml"),
-            },
-            None => tracing::warn!(action = %b.action, "unknown action in keymap.toml"),
-        }
-    }
-    cx.bind_keys(bindings);
+    bindings.extend(custom);
+    bindings
 }
 
 /// The keystroke text shown next to an action (palette, tooltips).
 pub fn shortcut_for(name: &str) -> Option<&'static str> {
     DEFAULT_KEYMAP.iter().find(|d| d.1 == name).map(|d| d.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DEFAULT_KEYMAP, KeymapFile, action_by_name, build_bindings};
+
+    fn bound(bindings: &[gpui::KeyBinding], action: &str) -> Vec<String> {
+        let a = action_by_name(action).unwrap();
+        bindings
+            .iter()
+            .filter(|b| b.action().partial_eq(&*a))
+            .map(|b| b.keystrokes().iter().map(|k| k.inner().unparse()).collect::<Vec<_>>().join(" "))
+            .collect()
+    }
+
+    fn parse(toml_src: &str) -> KeymapFile {
+        toml::from_str(toml_src).unwrap()
+    }
+
+    #[::core::prelude::v1::test]
+    fn every_default_action_has_a_name() {
+        for (_, name, _) in DEFAULT_KEYMAP {
+            assert!(action_by_name(name).is_some(), "{name}");
+        }
+        assert_eq!(build_bindings(&KeymapFile::default()).len(), DEFAULT_KEYMAP.len());
+    }
+
+    // R-121: a typo keeps the default; a valid override replaces it.
+    #[::core::prelude::v1::test]
+    fn invalid_override_keeps_the_default_binding() {
+        let b = build_bindings(&parse("[[binding]]\nkeys = \"\"\naction = \"Push\"\n"));
+        assert_eq!(bound(&b, "Push"), vec!["ctrl-p"]);
+        let b = build_bindings(&parse("[[binding]]\nkeys = \"ctrl-foo-bar\"\naction = \"Push\"\n"));
+        assert_eq!(bound(&b, "Push"), vec!["ctrl-p"]);
+        let b = build_bindings(&parse("[[binding]]\nkeys = \"ctrl-alt-p\"\naction = \"Push\"\n"));
+        assert_eq!(bound(&b, "Push"), vec!["ctrl-alt-p"]);
+        let b = build_bindings(&parse("[[binding]]\nkeys = \"ctrl-alt-p\"\naction = \"Push\"\ncontext = \"(((\"\n"));
+        assert_eq!(bound(&b, "Push"), vec!["ctrl-p"]);
+        let b = build_bindings(&parse("[[binding]]\nkeys = \"ctrl-alt-p\"\naction = \"NoSuchAction\"\n"));
+        assert_eq!(b.len(), DEFAULT_KEYMAP.len());
+    }
 }

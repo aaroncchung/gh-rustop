@@ -150,7 +150,7 @@ fn partial_commit_and_undo() {
     // Unselect the change to line 3 (both its - and + lines).
     let lines: Vec<usize> = (0..text.lines.len()).filter(|&i| text.is_change(i) && (text.line_str(i) == "three" || text.line_str(i) == "THREE")).collect();
     assert_eq!(lines.len(), 2);
-    e.ctrl.send(Action::SetLinesSelected { path: "a.txt".into(), lines, on: false });
+    e.ctrl.send(Action::SetLinesSelected { path: "a.txt".into(), lines, on: false, fingerprint: diff_lines_fingerprint(text) });
     e.ctrl.send(Action::Commit { summary: "Partial".into(), description: "".into(), amend: false, co_authors: vec![] });
     e.wait("committed", |s| s.repo.as_ref().map(|r| matches!(r.undo, Some(UndoBanner::Commit { .. }))).unwrap_or(false));
     e.idle();
@@ -2355,7 +2355,7 @@ fn stale_line_selection_on_closed_file_is_not_committed() {
     // Keep only the `two` → `2_buggy` change.
     let lines: Vec<usize> = (0..text.lines.len()).filter(|&i| text.is_change(i) && matches!(&*text.line_str(i), "one" | "ONE")).collect();
     assert_eq!(lines.len(), 2);
-    e.ctrl.send(Action::SetLinesSelected { path: "a.txt".into(), lines, on: false });
+    e.ctrl.send(Action::SetLinesSelected { path: "a.txt".into(), lines, on: false, fingerprint: diff_lines_fingerprint(&text) });
     e.wait("lines picked", |s| s.repo.as_ref().is_some_and(|r| matches!(r.selection.get("a.txt"), Some(FileSel::Lines { .. }))));
     open_diff(&e, "b.txt");
     // The file is fixed on disk while another file's diff is open.
@@ -2416,7 +2416,7 @@ fn discard_lines_refused_with_hidden_whitespace() {
     let s = e.ctrl.snapshot();
     let text = s.repo.as_ref().unwrap().diff.as_ref().unwrap().diff.text().unwrap().clone();
     let lines: Vec<usize> = (0..text.lines.len()).filter(|&i| text.is_change(i)).collect();
-    e.ctrl.send(Action::DiscardSelectedLines { path: "a.txt".into(), lines });
+    e.ctrl.send(Action::DiscardSelectedLines { path: "a.txt".into(), lines, fingerprint: diff_lines_fingerprint(&text) });
     e.wait("refused", |s| s.toasts.iter().any(|(_, t)| t.contains("Hide whitespace")));
     e.idle();
     assert_eq!(e.read("a.txt"), "one\nTWO\nthree\n");
@@ -2515,8 +2515,8 @@ fn stale_whitespace_hidden_diff_refuses_line_actions() {
     let mut settings = (*s.settings).clone();
     settings.diffs.hide_whitespace = false;
     e.ctrl.send(Action::UpdateSettings(Box::new(settings)));
-    e.ctrl.send(Action::DiscardSelectedLines { path: "a.txt".into(), lines: lines.clone() });
-    e.ctrl.send(Action::SetLinesSelected { path: "a.txt".into(), lines: lines[..1].to_vec(), on: false });
+    e.ctrl.send(Action::DiscardSelectedLines { path: "a.txt".into(), lines: lines.clone(), fingerprint: diff_lines_fingerprint(&text) });
+    e.ctrl.send(Action::SetLinesSelected { path: "a.txt".into(), lines: lines[..1].to_vec(), on: false, fingerprint: diff_lines_fingerprint(&text) });
     e.idle();
     assert_eq!(e.read("a.txt"), "one  \nTWO\nthree\n");
     assert!(!matches!(e.ctrl.snapshot().repo.as_ref().unwrap().selection.get("a.txt"), Some(FileSel::Lines { .. })));
@@ -2858,4 +2858,187 @@ fn link_file_after_leaving_changes_opens_in_the_editor() {
     assert!(std::fs::read_to_string(&opened).unwrap().trim_end().ends_with("a.txt"));
     let s = e.ctrl.snapshot();
     assert_ne!(s.repo.as_ref().unwrap().selected_file.as_deref(), Some("a.txt"), "opened a stale Changes entry");
+}
+
+// ------------------------------------------------------------------
+// Phase 6: UI correctness.
+
+fn loaded_text(e: &Env) -> Arc<gh_rustop_state::git::diff::DiffText> {
+    e.ctrl.snapshot().repo.as_ref().unwrap().diff.as_ref().unwrap().diff.text().unwrap().clone()
+}
+
+// R-44: discarding lines from the diff on screen undoes exactly them.
+#[test]
+fn discard_lines_with_current_fingerprint_discards() {
+    let e = setup(Settings::default());
+    e.open();
+    e.write("a.txt", "one\nTWO\nthree\n");
+    e.refresh();
+    open_diff(&e, "a.txt");
+    let text = loaded_text(&e);
+    let lines: Vec<usize> = (0..text.lines.len()).filter(|&i| text.is_change(i)).collect();
+    e.ctrl.send(Action::DiscardSelectedLines { path: "a.txt".into(), lines, fingerprint: diff_lines_fingerprint(&text) });
+    e.idle();
+    assert_eq!(e.read("a.txt"), "one\ntwo\nthree\n");
+}
+
+// R-44: the confirmation's indices were picked from an older diff; after an
+// external edit and refresh they'd point at other lines, so nothing runs.
+#[test]
+fn discard_lines_refuses_indices_from_an_older_diff() {
+    let e = setup(Settings::default());
+    e.open();
+    e.write("a.txt", "one\nTWO\nthree\n");
+    e.refresh();
+    open_diff(&e, "a.txt");
+    let old = loaded_text(&e);
+    let old_fp = diff_lines_fingerprint(&old);
+    // Only the added `TWO` line: discarding it alone would delete that line.
+    let lines: Vec<usize> = (0..old.lines.len()).filter(|&i| old.is_change(i) && old.line_str(i) == "TWO").collect();
+    assert_eq!(lines.len(), 1);
+    // Edited outside the app; the refresh reloads the open diff.
+    e.write("a.txt", "one\ntwo\nTHREE\nfour\n");
+    e.refresh();
+    e.wait("diff reloaded", |s| s.repo.as_ref().and_then(|r| r.diff.as_ref()).and_then(|d| d.diff.text()).is_some_and(|t| diff_lines_fingerprint(t) != old_fp));
+    e.ctrl.send(Action::DiscardSelectedLines { path: "a.txt".into(), lines, fingerprint: old_fp });
+    e.wait("refused", |s| s.toasts.iter().any(|(_, t)| t.contains("changed since those lines were picked")));
+    e.idle();
+    assert_eq!(e.read("a.txt"), "one\ntwo\nTHREE\nfour\n");
+}
+
+// R-44: the file changes after its diff was read but before the refresh
+// notices; the queued discard re-checks the working tree and refuses.
+#[test]
+fn discard_lines_refuses_when_the_working_tree_changed_since_the_diff() {
+    let e = setup(Settings::default());
+    e.open();
+    e.write("a.txt", "one\nTWO\nthree\n");
+    e.refresh();
+    open_diff(&e, "a.txt");
+    let text = loaded_text(&e);
+    let lines: Vec<usize> = (0..text.lines.len()).filter(|&i| text.is_change(i)).collect();
+    e.write("a.txt", "one\nTWO\nthree\nextra\n");
+    e.ctrl.send(Action::DiscardSelectedLines { path: "a.txt".into(), lines, fingerprint: diff_lines_fingerprint(&text) });
+    e.wait("refused", |s| {
+        s.errors.iter().any(|b| b.message.contains("changed after its lines were picked"))
+            || s.toasts.iter().any(|(_, t)| t.contains("changed since those lines were picked"))
+    });
+    e.idle();
+    assert_eq!(e.read("a.txt"), "one\nTWO\nthree\nextra\n");
+}
+
+// R-47: "Start from the default branch" creates the branch at the default
+// branch's tip, not the current branch's.
+#[test]
+fn create_branch_from_default_starts_at_the_default_branch() {
+    let e = setup(Settings::default());
+    e.open();
+    let main_tip = e.git(&["rev-parse", "main"]).trim().to_string();
+    e.git(&["checkout", "-q", "-b", "feature"]);
+    e.write("f.txt", "f\n");
+    e.git(&["add", "-A"]);
+    e.git(&["commit", "-q", "-m", "feature work"]);
+    let feature_tip = e.git(&["rev-parse", "HEAD"]).trim().to_string();
+    e.refresh();
+    e.wait("on feature", |s| s.repo.as_ref().is_some_and(|r| r.current_branch() == Some("feature")));
+    e.ctrl.send(Action::CreateBranch { name: "topic".into(), from_current: false });
+    e.wait("on topic", |s| s.repo.as_ref().is_some_and(|r| r.current_branch() == Some("topic")));
+    e.idle();
+    assert_eq!(e.git(&["rev-parse", "topic"]).trim(), main_tip);
+    e.ctrl.send(Action::CreateBranch { name: "topic2".into(), from_current: true });
+    e.wait("on topic2", |s| s.repo.as_ref().is_some_and(|r| r.current_branch() == Some("topic2")));
+    e.idle();
+    assert_eq!(e.git(&["rev-parse", "topic2"]).trim(), main_tip);
+    assert_ne!(main_tip, feature_tip);
+}
+
+// R-119: "Show in file manager" on a sidebar repo acts on that repo, not on
+// whichever one is selected.
+#[test]
+fn show_repo_in_file_manager_targets_the_given_repo() {
+    let e = setup(Settings::default());
+    e.open();
+    let first = e.ctrl.snapshot().selected.unwrap();
+    let other = e.other_repo(&[("o.txt", "o\n")]);
+    e.add_and_select(&other);
+    assert_ne!(e.ctrl.snapshot().selected, Some(first));
+    // Unknown ids do nothing.
+    e.ctrl.send(Action::ShowRepoInFileManager(first + 1000));
+    // Without its folder the first repo can't be shown, and the error names
+    // it (never the selected repo, whose folder exists).
+    std::fs::rename(&e.repo, e._home.path().join("moved")).unwrap();
+    e.ctrl.send(Action::ShowRepoInFileManager(first));
+    e.wait("error for the first repo", |s| s.errors.iter().any(|b| b.message.contains("\"repo\" is missing")));
+    assert!(!e.ctrl.snapshot().errors.iter().any(|b| b.message.contains("\"other\"")));
+}
+
+// R-44: if HEAD advances (an external commit) while the working-tree bytes
+// stay identical to the displayed diff, the queued discard must refuse
+// instead of reverting committed lines.
+#[test]
+fn discard_lines_refuses_when_head_committed_the_change() {
+    let e = setup(Settings::default());
+    e.open();
+    e.write("a.txt", "one\nTWO\nthree\n");
+    e.refresh();
+    open_diff(&e, "a.txt");
+    let text = loaded_text(&e);
+    let lines: Vec<usize> = (0..text.lines.len()).filter(|&i| text.is_change(i)).collect();
+    // Commit externally without refreshing the controller: working-tree bytes
+    // are unchanged, so diffing against the old HEAD would still match!
+    e.git(&["add", "a.txt"]);
+    e.git(&["commit", "-q", "-m", "external commit"]);
+    e.ctrl.send(Action::DiscardSelectedLines { path: "a.txt".into(), lines, fingerprint: diff_lines_fingerprint(&text) });
+    e.wait("refused", |s| {
+        s.errors.iter().any(|b| b.message.contains("changed after its lines were picked"))
+            || s.toasts.iter().any(|(_, t)| t.contains("changed since those lines were picked"))
+    });
+    e.idle();
+    assert_eq!(e.read("a.txt"), "one\nTWO\nthree\n");
+}
+
+// R-47: repos with a custom default branch (e.g. `trunk`) expose it on
+// RepoState.default_branch so the New Branch dialog offers the checkbox.
+#[test]
+fn custom_default_branch_is_resolved_on_repo_state() {
+    let mut settings = Settings::default();
+    settings.git.default_branch = "trunk".into();
+    let e = setup(settings);
+    e.git(&["branch", "-m", "main", "trunk"]);
+    e.git(&["checkout", "-q", "-b", "feature"]);
+    e.open();
+    e.wait("default_branch populated", |s| s.repo.as_ref().and_then(|r| r.default_branch.as_deref()) == Some("trunk"));
+    assert_eq!(e.ctrl.snapshot().repo.as_ref().unwrap().default_branch.as_deref(), Some("trunk"));
+}
+
+// R-120: switching repos clears the cached GitIdentity so Settings never
+// prefills the previous repo's local name/email into the new repo.
+#[test]
+fn switching_repo_clears_cached_identity() {
+    let e = setup(Settings::default());
+    e.open();
+    e.git(&["config", "--local", "user.name", "Repo A User"]);
+    e.git(&["config", "--local", "user.email", "a@example.invalid"]);
+    e.ctrl.send(Action::LoadGitIdentity);
+    e.wait("identity loaded", |s| s.identity.as_ref().and_then(|i| i.repo_name.as_deref()) == Some("Repo A User"));
+    let other = e.other_repo(&[("o.txt", "o\n")]);
+    e.add_and_select(&other);
+    assert!(e.ctrl.snapshot().identity.is_none());
+}
+
+// R-123: SetLinesSelected with a stale diff fingerprint is ignored so a
+// refresh race can't toggle the wrong lines.
+#[test]
+fn set_lines_selected_ignores_stale_fingerprint() {
+    let e = setup(Settings::default());
+    e.open();
+    e.write("a.txt", "one\nTWO\nthree\n");
+    e.refresh();
+    open_diff(&e, "a.txt");
+    let text = loaded_text(&e);
+    let lines: Vec<usize> = (0..text.lines.len()).filter(|&i| text.is_change(i)).collect();
+    let stale_fp = diff_lines_fingerprint(&text).wrapping_add(1);
+    e.ctrl.send(Action::SetLinesSelected { path: "a.txt".into(), lines, on: false, fingerprint: stale_fp });
+    e.idle();
+    assert!(matches!(e.ctrl.snapshot().repo.as_ref().unwrap().file_sel("a.txt"), FileSel::All));
 }

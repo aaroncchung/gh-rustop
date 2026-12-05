@@ -298,7 +298,7 @@ impl AppView {
             let mut menu = menu
                 .item(
                     PopupMenuItem::new("Create branch from this commit…")
-                        .on_click(on_menu(&view, move |v, w, cx| v.open_modal(Modal::CreateBranch { from_current: false, start: Some(a.clone()) }, w, cx))),
+                        .on_click(on_menu(&view, move |v, w, cx| v.open_modal(Modal::CreateBranch { start: Some(a.clone()) }, w, cx))),
                 )
                 .item(PopupMenuItem::new("Create tag…").on_click(on_menu(&view, move |v, w, cx| v.open_modal(Modal::CreateTag { oid: b.clone() }, w, cx))))
                 .item(PopupMenuItem::new("Check out this commit").on_click(on_menu(&view, move |v, _, _| v.send(Action::CheckoutCommit(c.clone())))))

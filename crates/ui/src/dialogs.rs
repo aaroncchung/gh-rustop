@@ -36,30 +36,69 @@ pub enum Modal {
     Palette,
     RepoSwitcher,
     Branches(BranchMode),
-    CherryPickTo { oids: Vec<String> },
-    CreateBranch { from_current: bool, start: Option<String> },
-    RenameBranch { old: String },
-    DeleteBranch { name: String, has_remote: bool },
-    CreateTag { oid: String },
-    Reword { oid: String },
-    Squash { target: String, sources: Vec<String> },
+    CherryPickTo {
+        oids: Vec<String>,
+    },
+    /// New branch; `start` is a commit to start at, None for the current
+    /// branch (or the default branch, when the user ticks it, R-47).
+    CreateBranch {
+        start: Option<String>,
+    },
+    RenameBranch {
+        old: String,
+    },
+    DeleteBranch {
+        name: String,
+        has_remote: bool,
+    },
+    CreateTag {
+        oid: String,
+    },
+    Reword {
+        oid: String,
+    },
+    Squash {
+        target: String,
+        sources: Vec<String>,
+    },
     Clone,
     CreateRepo,
     Publish,
     SignIn,
     Settings,
     OpenUrl,
-    ConfirmDiscard { paths: Vec<String> },
-    ConfirmDiscardLines { path: String, lines: Vec<usize> },
-    ConfirmDropStash { oid: String, label: String },
-    ConfirmTrustFolder { path: PathBuf, banner_id: u64 },
-    ConfirmRemoveRepo { id: i64, name: String },
+    ConfirmDiscard {
+        paths: Vec<String>,
+    },
+    /// `fingerprint` is [`diff_lines_fingerprint`] of the diff `lines`
+    /// index, the one on screen when the user asked (R-44).
+    ConfirmDiscardLines {
+        path: String,
+        lines: Vec<usize>,
+        fingerprint: u64,
+    },
+    ConfirmDropStash {
+        oid: String,
+        label: String,
+    },
+    ConfirmTrustFolder {
+        path: PathBuf,
+        banner_id: u64,
+    },
+    ConfirmRemoveRepo {
+        id: i64,
+        name: String,
+    },
     ConfirmAbort,
-    ConfirmReset { oid: String },
+    ConfirmReset {
+        oid: String,
+    },
     Recover,
     Backups,
     Stashes,
-    Checks { number: u64 },
+    Checks {
+        number: u64,
+    },
     CoAuthors,
 }
 
@@ -102,6 +141,49 @@ impl Modal {
             | Modal::Recover => false,
         }
     }
+}
+
+/// What the modal layer shows on top (R-43). Enter and Esc always act on
+/// this, the overlay the user sees, never on one hidden beneath it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Overlay {
+    None,
+    /// A controller prompt: shown over everything.
+    Prompt,
+    /// A local modal (`AppView::modal`).
+    Modal,
+    /// The clone dialog, when no local modal is open.
+    Clone,
+}
+
+pub fn top_overlay(has_prompt: bool, modal_open: bool, has_clone: bool) -> Overlay {
+    if has_prompt {
+        Overlay::Prompt
+    } else if modal_open {
+        Overlay::Modal
+    } else if has_clone {
+        Overlay::Clone
+    } else {
+        Overlay::None
+    }
+}
+
+/// The New Branch dialog's action: at `start` when given, else from the
+/// current branch, or from the default branch when that checkbox is shown
+/// and ticked (R-47).
+pub fn create_branch_action(name: String, start: Option<String>, offers_default: bool, from_default: bool) -> Action {
+    match start {
+        Some(oid) => Action::CreateBranchFrom { name, oid, checkout: true },
+        None => Action::CreateBranch { name, from_current: !(offers_default && from_default) },
+    }
+}
+
+/// Name and email shown in Settings: the repo's own values over the global
+/// ones (R-120).
+pub fn identity_fields(id: &GitIdentity) -> (String, String) {
+    let n = id.repo_name.clone().or_else(|| id.global_name.clone()).unwrap_or_default();
+    let e = id.repo_email.clone().or_else(|| id.global_email.clone()).unwrap_or_default();
+    (n, e)
 }
 
 type Cmd = Box<dyn Fn(&mut AppView, &mut Window, &mut Context<AppView>)>;
@@ -186,6 +268,11 @@ impl AppView {
                 self.send(Action::LoadGitIdentity);
                 let s = self.state.settings.clone();
                 clear(&self.field_b.clone(), &s.git.default_branch, window, cx);
+                // R-120: show what's known for this repo now, or empty while
+                // the reload runs after a repo switch; `on_state` refreshes it.
+                let (n, e) = self.state.identity.as_ref().map(identity_fields).unwrap_or_default();
+                clear(&self.field_a.clone(), &n, window, cx);
+                clear(&self.field_c.clone(), &e, window, cx);
             }
             Modal::Recover => self.send(Action::LoadDiscards),
             Modal::SignIn => {
@@ -210,17 +297,48 @@ impl AppView {
         cx.notify();
     }
 
+    /// The overlay on screen (R-43).
+    pub fn overlay(&self) -> Overlay {
+        top_overlay(self.state.prompt.is_some(), !matches!(self.modal, Modal::None), self.state.clone.is_some())
+    }
+
+    /// Esc, the backdrop and Cancel: closes whatever is shown on top (R-43).
     pub fn close_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        match self.overlay() {
+            Overlay::Prompt => {
+                if matches!(self.state.prompt, Some(Prompt::Askpass { .. })) {
+                    self.field_a.update(cx, |s, cx| {
+                        s.set_value("", window, cx);
+                        s.set_masked(false, window, cx);
+                    });
+                }
+                self.send_prompt(Action::DismissPrompt);
+                if !matches!(self.modal, Modal::None) || self.state.clone.is_some() {
+                    self.modal_focus.focus(window);
+                    cx.notify();
+                    return;
+                }
+            }
+            Overlay::Modal => return self.close_local_modal(window, cx),
+            Overlay::Clone => {
+                if self.state.clone.as_ref().is_some_and(|c| !c.running) {
+                    self.send(Action::CloseCloneDialog);
+                }
+            }
+            Overlay::None => {}
+        }
+        self.focus.focus(window);
+        cx.notify();
+    }
+
+    /// Closes the local modal (even under a prompt), leaving prompts alone.
+    pub fn close_local_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(a) = sign_in_close_action(&self.modal, &self.state.account) {
             self.send(a);
         }
         if !matches!(self.modal, Modal::None) {
             self.modal = Modal::None;
             self.modal_repo = None;
-        } else if self.state.prompt.is_some() {
-            self.send_prompt(Action::DismissPrompt);
-        } else if self.state.clone.as_ref().is_some_and(|c| !c.running) {
-            self.send(Action::CloseCloneDialog);
         }
         self.focus.focus(window);
         cx.notify();
@@ -257,10 +375,11 @@ impl AppView {
         if lines.is_empty() {
             return;
         }
+        let fingerprint = diff_lines_fingerprint(text);
         if self.state.settings.behaviour.confirm_discard {
-            self.open_modal(Modal::ConfirmDiscardLines { path, lines }, window, cx);
+            self.open_modal(Modal::ConfirmDiscardLines { path, lines, fingerprint }, window, cx);
         } else {
-            self.send(Action::DiscardSelectedLines { path, lines });
+            self.send(Action::DiscardSelectedLines { path, lines, fingerprint });
         }
     }
 
@@ -328,7 +447,7 @@ impl AppView {
             cmd!("Show history", sc("ShowHistory"), |v: &mut AppView, _w, _cx| v.send(Action::SelectTab(Tab::History)));
             cmd!("Show pull requests", sc("ShowPullRequests"), |v: &mut AppView, _w, _cx| v.send(Action::SelectTab(Tab::PullRequests)));
             cmd!("Switch branch…", sc("BranchPicker"), |v: &mut AppView, w, cx| v.open_modal(Modal::Branches(BranchMode::Switch), w, cx));
-            cmd!("New branch…", sc("NewBranch"), |v: &mut AppView, w, cx| v.open_modal(Modal::CreateBranch { from_current: true, start: None }, w, cx));
+            cmd!("New branch…", sc("NewBranch"), |v: &mut AppView, w, cx| v.open_modal(Modal::CreateBranch { start: None }, w, cx));
             if let Some(b) = self.repo().and_then(|r| r.current_branch()).map(String::from) {
                 let b2 = b.clone();
                 let has_remote = self.repo().and_then(|r| r.current_branch_info()).map(|i| i.upstream.is_some()).unwrap_or(false);
@@ -431,9 +550,15 @@ impl AppView {
             return;
         }
         self.last_confirm = Some(Instant::now());
-        if matches!(self.modal, Modal::None) {
-            self.prompt_confirm(window, cx);
-            return;
+        // R-43: Enter answers the overlay on screen; a prompt shown over a
+        // local modal is answered, not the modal hidden beneath it.
+        match self.overlay() {
+            Overlay::None => return,
+            Overlay::Prompt | Overlay::Clone => {
+                self.prompt_confirm(window, cx);
+                return;
+            }
+            Overlay::Modal => {}
         }
         let items = self.modal_items(cx);
         let picked = items.get(self.modal_index).map(|x| x.0);
@@ -494,14 +619,12 @@ impl AppView {
                     }
                 }
             }
-            Modal::CreateBranch { from_current, start } => {
+            Modal::CreateBranch { start } => {
                 if a.is_empty() {
                     close = false;
                 } else {
-                    match start {
-                        Some(oid) => self.send_modal_repo_action(Action::CreateBranchFrom { name: a, oid, checkout: true }),
-                        None => self.send_modal_repo_action(Action::CreateBranch { name: a, from_current: from_current || !self.flag }),
-                    }
+                    let offers_default = self.offers_default_start(&start);
+                    self.send_modal_repo_action(create_branch_action(a, start, offers_default, self.flag));
                 }
             }
             Modal::RenameBranch { old } => {
@@ -584,7 +707,7 @@ impl AppView {
                 }
             }
             Modal::ConfirmDiscard { paths } => self.send_modal_repo_action(Action::DiscardFiles(paths)),
-            Modal::ConfirmDiscardLines { path, lines } => self.send_modal_repo_action(Action::DiscardSelectedLines { path, lines }),
+            Modal::ConfirmDiscardLines { path, lines, fingerprint } => self.send_modal_repo_action(Action::DiscardSelectedLines { path, lines, fingerprint }),
             Modal::ConfirmDropStash { oid, .. } => self.send_modal_repo_action(Action::StashDrop(oid)),
             Modal::ConfirmTrustFolder { path, banner_id } => {
                 self.send(Action::TrustFolder(path));
@@ -596,9 +719,19 @@ impl AppView {
             Modal::Settings | Modal::Recover | Modal::Backups | Modal::Stashes | Modal::Checks { .. } | Modal::Clone | Modal::None => {}
         }
         if close {
-            self.close_modal(window, cx);
+            self.close_local_modal(window, cx);
         }
         cx.notify();
+    }
+
+    /// Whether New Branch offers "Start from the default branch" (R-47).
+    fn offers_default_start(&self, start: &Option<String>) -> bool {
+        let Some(r) = self.repo() else { return false };
+        let Some(def) = r.default_branch.as_deref() else { return false };
+        let cur = r.current_branch();
+        let on_default =
+            cur.is_some_and(|c| c == def || r.branches.iter().any(|b| b.is_remote && b.name == def && def.split_once('/').is_some_and(|(_, tail)| tail == c)));
+        start.is_none() && !on_default
     }
 
     fn prompt_confirm(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -620,6 +753,12 @@ impl AppView {
             }
             Prompt::Askpass { request_id, .. } => {
                 let m = self.text(&self.field_a, cx);
+                // R-43: wipe the secret immediately so it can never appear in
+                // an underlying modal that shares `field_a`.
+                self.field_a.update(cx, |s, cx| {
+                    s.set_value("", window, cx);
+                    s.set_masked(false, window, cx);
+                });
                 self.send_prompt(Action::AnswerAskpass { request_id, answer: Some(m) });
             }
             Prompt::PrBranchName { number, .. } => {
@@ -641,17 +780,28 @@ impl AppView {
             }
             _ => self.send_prompt(Action::ConfirmPrompt { dont_ask_again: self.flag }),
         }
-        self.focus.focus(window);
+        if !matches!(self.modal, Modal::None) || self.state.clone.is_some() {
+            self.modal_focus.focus(window);
+        } else {
+            self.focus.focus(window);
+        }
     }
 
     /// Fills prompt/clone fields when a new prompt shows up.
     pub fn sync_prompt_fields(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let key = self.state.prompt.as_ref().map(|p| format!("{p:?}"));
         if key != self.prompt_seen {
+            let was_askpass = self.prompt_seen.as_deref().is_some_and(|s| s.starts_with("Askpass"));
             self.prompt_seen = key;
             self.flag = false;
             match self.state.prompt.clone() {
                 Some(Prompt::EditMessage { initial, .. }) => {
+                    if was_askpass {
+                        self.field_a.update(cx, |s, cx| {
+                            s.set_value("", window, cx);
+                            s.set_masked(false, window, cx);
+                        });
+                    }
                     self.body.update(cx, |s, cx| {
                         s.set_value(initial, window, cx);
                         s.focus(window, cx)
@@ -671,9 +821,28 @@ impl AppView {
                         s.focus(window, cx)
                     });
                 }
-                Some(_) => self.modal_focus.focus(window),
+                Some(_) => {
+                    if was_askpass {
+                        self.field_a.update(cx, |s, cx| {
+                            s.set_value("", window, cx);
+                            s.set_masked(false, window, cx);
+                        });
+                    }
+                    self.modal_focus.focus(window);
+                }
                 None => {
-                    self.field_a.update(cx, |s, cx| s.set_masked(false, window, cx));
+                    // R-43: clear the password when Askpass ends so an
+                    // underlying modal can never display it unmasked, and
+                    // return focus to any modal revealed beneath the prompt.
+                    self.field_a.update(cx, |s, cx| {
+                        if was_askpass {
+                            s.set_value("", window, cx);
+                        }
+                        s.set_masked(false, window, cx);
+                    });
+                    if self.overlay() != Overlay::None {
+                        self.modal_focus.focus(window);
+                    }
                 }
             }
         }
@@ -708,16 +877,20 @@ impl AppView {
     // ------------------------------------------------------------- render
 
     pub fn render_modal_layer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let (title, body, footer, wide): (SharedString, AnyElement, AnyElement, bool) = if let Some(p) = self.state.prompt.clone() {
-            let (t, b, f) = self.render_prompt(&p, window, cx);
-            (t, b, f, false)
-        } else if let Some(c) = self.state.clone.clone().filter(|_| matches!(self.modal, Modal::None)) {
-            let (t, b, f) = self.render_clone(&c, window, cx);
-            (t, b, f, true)
-        } else if matches!(self.modal, Modal::None) {
-            return None;
-        } else {
-            self.render_modal(window, cx)?
+        // R-43: the same choice Enter and Esc use.
+        let (title, body, footer, wide): (SharedString, AnyElement, AnyElement, bool) = match self.overlay() {
+            Overlay::None => return None,
+            Overlay::Prompt => {
+                let p = self.state.prompt.clone()?;
+                let (t, b, f) = self.render_prompt(&p, window, cx);
+                (t, b, f, false)
+            }
+            Overlay::Clone => {
+                let c = self.state.clone.clone()?;
+                let (t, b, f) = self.render_clone(&c, window, cx);
+                (t, b, f, true)
+            }
+            Overlay::Modal => self.render_modal(window, cx)?,
         };
         let t = cx.theme().clone();
         Some(
@@ -770,7 +943,8 @@ impl AppView {
     }
 
     fn modal_has_list(&self) -> bool {
-        matches!(self.modal, Modal::Palette | Modal::RepoSwitcher | Modal::Branches(_) | Modal::CherryPickTo { .. } | Modal::CoAuthors)
+        self.overlay() == Overlay::Modal
+            && matches!(self.modal, Modal::Palette | Modal::RepoSwitcher | Modal::Branches(_) | Modal::CherryPickTo { .. } | Modal::CoAuthors)
     }
 
     fn cancel_button(&self, cx: &mut Context<Self>) -> Button {
@@ -864,28 +1038,29 @@ impl AppView {
                     BranchMode::Rebase => "Rebase current branch onto…",
                     BranchMode::Compare => "Compare with branch",
                 };
-                let footer =
-                    if mode == BranchMode::Switch {
-                        h_flex()
-                            .gap_2()
-                            .child(Button::new("br-new").label("New branch…").on_click(
-                                cx.listener(|this, _, window, cx| this.open_modal(Modal::CreateBranch { from_current: true, start: None }, window, cx)),
-                            ))
-                            .child(
-                                Button::new("br-merge")
-                                    .label("Merge…")
-                                    .on_click(cx.listener(|this, _, window, cx| this.open_modal(Modal::Branches(BranchMode::Merge), window, cx))),
-                            )
-                            .child(
-                                Button::new("br-rebase")
-                                    .label("Rebase…")
-                                    .on_click(cx.listener(|this, _, window, cx| this.open_modal(Modal::Branches(BranchMode::Rebase), window, cx))),
-                            )
-                            .child(self.cancel_button(cx))
-                            .into_any_element()
-                    } else {
-                        self.footer(None, cx)
-                    };
+                let footer = if mode == BranchMode::Switch {
+                    h_flex()
+                        .gap_2()
+                        .child(
+                            Button::new("br-new")
+                                .label("New branch…")
+                                .on_click(cx.listener(|this, _, window, cx| this.open_modal(Modal::CreateBranch { start: None }, window, cx))),
+                        )
+                        .child(
+                            Button::new("br-merge")
+                                .label("Merge…")
+                                .on_click(cx.listener(|this, _, window, cx| this.open_modal(Modal::Branches(BranchMode::Merge), window, cx))),
+                        )
+                        .child(
+                            Button::new("br-rebase")
+                                .label("Rebase…")
+                                .on_click(cx.listener(|this, _, window, cx| this.open_modal(Modal::Branches(BranchMode::Rebase), window, cx))),
+                        )
+                        .child(self.cancel_button(cx))
+                        .into_any_element()
+                } else {
+                    self.footer(None, cx)
+                };
                 (title.into(), self.render_list(cx), footer, false)
             }
             Modal::CherryPickTo { oids } => (format!("Cherry-pick {} commit(s) onto…", oids.len()).into(), self.render_list(cx), self.footer(None, cx), false),
@@ -897,13 +1072,13 @@ impl AppView {
                     .into_any_element(),
                 false,
             ),
-            Modal::CreateBranch { start, .. } => {
+            Modal::CreateBranch { start } => {
                 let cur = self.repo().and_then(|r| r.current_branch()).unwrap_or("HEAD").to_string();
-                let default = self.repo().map(|r| r.branches.iter().any(|b| !b.is_remote && (b.name == "main" || b.name == "master"))).unwrap_or(false);
+                let offers_default = self.offers_default_start(&start);
                 let body = v_flex()
                     .gap_3()
                     .child(self.labeled("Name", &self.field_a))
-                    .when(start.is_none() && default && cur != "main" && cur != "master", |el| {
+                    .when(offers_default, |el| {
                         el.child(Checkbox::new("from-default").label("Start from the default branch instead of the current one").checked(self.flag).on_click(
                             cx.listener(|this, c: &bool, _, cx| {
                                 this.flag = *c;
@@ -913,7 +1088,10 @@ impl AppView {
                     })
                     .child(note(match &start {
                         Some(o) => format!("Starts at commit {}.", util::short(o)),
-                        None => format!("Starts from {}.", if self.flag { "the default branch".to_string() } else { cur }),
+                        None => {
+                            let def = self.repo().and_then(|r| r.default_branch.clone()).unwrap_or_else(|| "the default branch".into());
+                            format!("Starts from {}.", if offers_default && self.flag { def } else { cur })
+                        }
                     }))
                     .into_any_element();
                 ("New branch".into(), body, self.footer(Some(self.ok_button("ok", "Create branch", cx)), cx), false)
@@ -999,7 +1177,7 @@ impl AppView {
                     .into_any_element();
                 ("Discard changes".into(), body, self.footer(Some(self.ok_button("ok", "Discard", cx).danger()), cx), false)
             }
-            Modal::ConfirmDiscardLines { path, lines } => (
+            Modal::ConfirmDiscardLines { path, lines, .. } => (
                 "Discard lines".into(),
                 v_flex()
                     .gap_2()
@@ -2022,7 +2200,8 @@ mod tests {
             Modal::Branches(BranchMode::Merge),
             Modal::DeleteBranch { name: "b".into(), has_remote: true },
             Modal::ConfirmDiscard { paths: vec!["a".into()] },
-            Modal::ConfirmDiscardLines { path: "a".into(), lines: vec![1] },
+            Modal::ConfirmDiscardLines { path: "a".into(), lines: vec![1], fingerprint: 7 },
+            Modal::CreateBranch { start: None },
             Modal::ConfirmDropStash { oid: "o".into(), label: "l".into() },
             Modal::ConfirmReset { oid: "o".into() },
             Modal::ConfirmAbort,
@@ -2035,6 +2214,40 @@ mod tests {
         for m in [Modal::None, Modal::Palette, Modal::RepoSwitcher, Modal::Settings, Modal::Recover, Modal::ConfirmRemoveRepo { id: 1, name: "r".into() }] {
             assert!(!m.is_repo_scoped(), "{m:?}");
         }
+    }
+
+    // R-43: Enter/Esc act on what's drawn on top: a controller prompt over
+    // a local modal, the local modal over the clone dialog.
+    #[::core::prelude::v1::test]
+    fn top_overlay_matches_what_is_rendered() {
+        assert_eq!(top_overlay(true, true, true), Overlay::Prompt);
+        assert_eq!(top_overlay(true, true, false), Overlay::Prompt);
+        assert_eq!(top_overlay(true, false, false), Overlay::Prompt);
+        assert_eq!(top_overlay(false, true, true), Overlay::Modal);
+        assert_eq!(top_overlay(false, false, true), Overlay::Clone);
+        assert_eq!(top_overlay(false, false, false), Overlay::None);
+    }
+
+    // R-47: the "Start from the default branch" checkbox decides the start.
+    #[::core::prelude::v1::test]
+    fn create_branch_follows_the_default_branch_checkbox() {
+        let create = |offers, ticked| create_branch_action("b".into(), None, offers, ticked);
+        assert_eq!(create(true, true), Action::CreateBranch { name: "b".into(), from_current: false });
+        assert_eq!(create(true, false), Action::CreateBranch { name: "b".into(), from_current: true });
+        // A tick left over from a checkbox that isn't shown counts for nothing.
+        assert_eq!(create(false, true), Action::CreateBranch { name: "b".into(), from_current: true });
+        assert_eq!(
+            create_branch_action("b".into(), Some("abc".into()), true, true),
+            Action::CreateBranchFrom { name: "b".into(), oid: "abc".into(), checkout: true }
+        );
+    }
+
+    // R-120: Settings shows the identity already loaded, repo values first.
+    #[::core::prelude::v1::test]
+    fn identity_fields_prefer_repo_values() {
+        let id = GitIdentity { global_name: Some("G".into()), global_email: Some("g@x".into()), repo_name: None, repo_email: Some("r@x".into()) };
+        assert_eq!(identity_fields(&id), ("G".to_string(), "r@x".to_string()));
+        assert_eq!(identity_fields(&GitIdentity::default()), (String::new(), String::new()));
     }
 
     #[::core::prelude::v1::test]

@@ -149,7 +149,7 @@ impl Engine {
 
     /// The default branch to base new branches on: `<remote>/HEAD`'s target
     /// or a local `main`/`master`.
-    fn default_branch(&self) -> Option<String> {
+    pub(crate) fn default_branch(&self) -> Option<String> {
         let r = self.repo()?;
         let remote = r.current_branch_info().and_then(|b| b.upstream_remote.clone()).unwrap_or_else(|| "origin".into());
         let head_file = r.paths.common_dir.join("refs/remotes").join(&remote).join("HEAD");

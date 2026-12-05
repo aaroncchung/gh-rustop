@@ -12,19 +12,50 @@ use gpui_component::highlighter::{HighlightTheme, Language, SyntaxHighlighter};
 use gpui_component::input::Rope;
 
 use crate::app_view::AppView;
+use crate::diff::DiffSource;
 
 /// Diffs bigger than this aren't highlighted (keeps P-targets).
 const MAX_LINES: usize = 8_000;
 
 pub type LineStyles = Vec<(Range<usize>, HighlightStyle)>;
 
+/// Highlights for the Changes diff and the History diff, one slot each, so
+/// showing a commit's file never evicts the working-tree diff's colours and
+/// the two never take turns re-highlighting each other (R-122).
 #[derive(Default)]
 pub struct SyntaxCache {
-    key: Option<(String, usize, bool)>,
+    slots: [Slot; 2],
+}
+
+#[derive(Default)]
+struct Slot {
+    key: Option<SlotKey>,
     /// Diff line index → highlight runs within that line's text.
-    pub lines: Arc<HashMap<usize, LineStyles>>,
+    lines: Arc<HashMap<usize, LineStyles>>,
     done: bool,
     task: Option<Task<()>>,
+}
+
+/// What a slot was highlighted for. The diff is held, not just its address,
+/// so a freed diff's address can't be reused by another one.
+#[derive(Clone)]
+struct SlotKey {
+    path: String,
+    diff: Arc<FileDiff>,
+    dark: bool,
+}
+
+impl SlotKey {
+    fn is(&self, path: &str, diff: &Arc<FileDiff>) -> bool {
+        self.path == path && Arc::ptr_eq(&self.diff, diff)
+    }
+}
+
+fn slot_index(src: DiffSource) -> usize {
+    match src {
+        DiffSource::Changes => 0,
+        DiffSource::History => 1,
+    }
 }
 
 pub fn language_for(path: &str) -> Option<&'static str> {
@@ -52,56 +83,53 @@ pub fn language_for(path: &str) -> Option<&'static str> {
 }
 
 impl SyntaxCache {
+    fn slot(&self, path: &str, diff: &Arc<FileDiff>) -> Option<&Slot> {
+        self.slots.iter().find(|s| s.key.as_ref().is_some_and(|k| k.is(path, diff)))
+    }
+
     pub fn get(&self, path: &str, diff: &Arc<FileDiff>) -> Option<&HashMap<usize, LineStyles>> {
-        match &self.key {
-            Some((p, ptr, _)) if p == path && *ptr == Arc::as_ptr(diff) as usize => Some(&self.lines),
-            _ => None,
-        }
+        self.slot(path, diff).map(|s| &*s.lines)
     }
 
     #[cfg(feature = "bench")]
     pub fn is_done(&self, path: &str, diff: &Arc<FileDiff>) -> bool {
-        match &self.key {
-            Some((p, ptr, _)) if p == path && *ptr == Arc::as_ptr(diff) as usize => self.done,
-            _ => false,
-        }
+        self.slot(path, diff).is_some_and(|s| s.done)
     }
 
     #[cfg(feature = "bench")]
     pub fn clear(&mut self) {
-        self.key = None;
-        self.lines = Arc::new(HashMap::new());
-        self.done = false;
-        self.task = None;
+        self.slots = Default::default();
     }
 
-    pub fn request(&mut self, path: &str, diff: &Arc<FileDiff>, cx: &mut Context<AppView>) {
+    pub fn request(&mut self, src: DiffSource, path: &str, diff: &Arc<FileDiff>, cx: &mut Context<AppView>) {
         let dark = cx.theme().mode.is_dark();
-        let key = (path.to_string(), Arc::as_ptr(diff) as usize, dark);
-        if self.key.as_ref() == Some(&key) {
+        let ix = slot_index(src);
+        let slot = &mut self.slots[ix];
+        if slot.key.as_ref().is_some_and(|k| k.is(path, diff) && k.dark == dark) {
             return;
         }
-        self.key = Some(key.clone());
-        self.lines = Arc::new(HashMap::new());
-        self.done = false;
+        let key = SlotKey { path: path.to_string(), diff: diff.clone(), dark };
+        slot.key = Some(key.clone());
+        slot.lines = Arc::new(HashMap::new());
+        slot.done = false;
         let Some(lang) = language_for(path) else {
-            self.done = true;
-            self.task = None;
+            slot.done = true;
+            slot.task = None;
             return;
         };
         let Some(text) = diff.text().cloned() else {
-            self.done = true;
-            self.task = None;
+            slot.done = true;
+            slot.task = None;
             return;
         };
         if text.lines.len() > MAX_LINES {
-            self.done = true;
-            self.task = None;
+            slot.done = true;
+            slot.task = None;
             return;
         }
         let theme: Arc<HighlightTheme> = cx.theme().highlight_theme.clone();
         let bg = cx.background_executor().clone();
-        self.task = Some(cx.spawn(async move |this, cx| {
+        slot.task = Some(cx.spawn(async move |this, cx| {
             let result = bg
                 .spawn(async move {
                     let mut out: HashMap<usize, LineStyles> = HashMap::new();
@@ -153,12 +181,44 @@ impl SyntaxCache {
                 })
                 .await;
             let _ = this.update(cx, |v, cx| {
-                if v.syntax.key.as_ref() == Some(&key) {
-                    v.syntax.lines = Arc::new(result);
-                    v.syntax.done = true;
+                let slot = &mut v.syntax.slots[ix];
+                if slot.key.as_ref().is_some_and(|k| k.is(&key.path, &key.diff) && k.dark == key.dark) {
+                    slot.lines = Arc::new(result);
+                    slot.done = true;
                     cx.notify();
                 }
             });
         }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{SlotKey, slot_index};
+    use crate::diff::DiffSource;
+    use gh_rustop_state::git::diff::{DiffContent, FileDiff, RawStatus};
+    use std::sync::Arc;
+
+    fn fd() -> Arc<FileDiff> {
+        Arc::new(FileDiff {
+            old_path: "a.rs".into(),
+            new_path: "a.rs".into(),
+            status: RawStatus::Modified,
+            old_mode: 0,
+            new_mode: 0,
+            content: DiffContent::Empty,
+        })
+    }
+
+    // R-122: Changes and History keep separate slots, each matched to the
+    // very diff it highlighted (not an address that may be reused).
+    #[::core::prelude::v1::test]
+    fn slots_are_per_source_and_per_diff() {
+        assert_ne!(slot_index(DiffSource::Changes), slot_index(DiffSource::History));
+        let d = fd();
+        let k = SlotKey { path: "a.rs".into(), diff: d.clone(), dark: false };
+        assert!(k.is("a.rs", &d));
+        assert!(!k.is("b.rs", &d));
+        assert!(!k.is("a.rs", &fd()), "an equal but different diff");
     }
 }

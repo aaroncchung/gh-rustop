@@ -80,6 +80,21 @@ pub struct LoadedDiff {
     pub ignore_whitespace: bool,
 }
 
+/// Identifies the exact lines of a diff, context included: equal values
+/// mean line indices into one index the same lines of the other. Actions
+/// built from line indices carry it so they only ever run against the diff
+/// the user picked the lines from (R-44).
+pub fn diff_lines_fingerprint(text: &DiffText) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    text.lines.len().hash(&mut h);
+    for (i, l) in text.lines.iter().enumerate() {
+        (l.kind as u8, l.old_no, l.new_no, l.no_newline).hash(&mut h);
+        text.line_bytes(i).hash(&mut h);
+    }
+    h.finish()
+}
+
 #[derive(Debug, Clone, Default)]
 pub struct ImagePair {
     pub before: Option<Vec<u8>>,
@@ -297,11 +312,16 @@ pub struct RepoState {
     pub status: Arc<WorkingStatus>,
     pub status_loaded: bool,
     pub head: Option<Head>,
+    /// Resolved default branch (`<remote>/HEAD`, configured default, or
+    /// `main`/`master`) used by New Branch (R-47).
+    pub default_branch: Option<String>,
     pub branches: Arc<Vec<Branch>>,
     pub tags: Arc<Vec<Tag>>,
     pub remotes: Arc<Vec<Remote>>,
     pub stashes: Arc<Vec<StashEntry>>,
-    pub selection: HashMap<String, FileSel>,
+    /// Shared so publishing a snapshot doesn't deep-copy one entry per
+    /// changed file (R-97); mutate through `Arc::make_mut`.
+    pub selection: Arc<HashMap<String, FileSel>>,
     pub selected_file: Option<String>,
     pub diff: Option<LoadedDiff>,
     pub history: Option<HistoryState>,
@@ -756,5 +776,24 @@ mod tests {
         prs[0].head_oid = Some("b".repeat(40));
         let one = &[("origin", "https://github.com/parent/tool.git")];
         assert_eq!(repo(one, "pr/42", None, "parent/tool", prs).pr_for_current_branch().map(|p| p.number), Some(42));
+    }
+}
+
+#[cfg(test)]
+mod fingerprint_tests {
+    use super::*;
+    use gh_rustop_git::diff::parse_hunks;
+
+    // R-44: unlike the change fingerprint, line identity depends on context,
+    // since more context moves every index.
+    #[test]
+    fn line_fingerprint_tracks_indices() {
+        let small = parse_hunks(b"@@ -1,3 +1,3 @@\n a\n-b\n+B\n c\n");
+        let big = parse_hunks(b"@@ -1,4 +1,4 @@\n z\n a\n-b\n+B\n c\n");
+        let same = parse_hunks(b"@@ -1,3 +1,3 @@\n a\n-b\n+B\n c\n");
+        let edited = parse_hunks(b"@@ -1,3 +1,3 @@\n a\n-b\n+X\n c\n");
+        assert_eq!(diff_lines_fingerprint(&small), diff_lines_fingerprint(&same));
+        assert_ne!(diff_lines_fingerprint(&small), diff_lines_fingerprint(&big));
+        assert_ne!(diff_lines_fingerprint(&small), diff_lines_fingerprint(&edited));
     }
 }

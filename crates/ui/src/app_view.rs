@@ -51,9 +51,13 @@ pub struct AppView {
     /// the walk is done and the last row's page was requested.
     pub history_end_pending: Option<(u64, bool)>,
     pub diff_scroll: UniformListScrollHandle,
-    /// Gutter drag: (first line, select or unselect).
-    pub drag_anchor: Option<(usize, bool)>,
-    pub drag_last: Option<usize>,
+    /// Gutter drag in progress, tied to its file and diff (R-46).
+    pub diff_drag: Option<crate::diff::DiffDrag>,
+    /// Keyboard cursor for picking lines in the Changes diff (R-123).
+    pub diff_cursor: Option<crate::diff::DiffCursor>,
+    pub diff_focus: FocusHandle,
+    /// Decoded-once image previews for the Changes diff (R-115).
+    pub image_previews: crate::diff::ImagePreviews,
     draft_key: Option<(i64, String)>,
     restore_nonce: u64,
     pub syntax: SyntaxCache,
@@ -209,8 +213,10 @@ impl AppView {
             history_scroll: UniformListScrollHandle::new(),
             history_end_pending: None,
             diff_scroll: UniformListScrollHandle::new(),
-            drag_anchor: None,
-            drag_last: None,
+            diff_drag: None,
+            diff_cursor: None,
+            diff_focus: cx.focus_handle(),
+            image_previews: Default::default(),
             draft_key: None,
             restore_nonce: 0,
             syntax: SyntaxCache::default(),
@@ -256,12 +262,11 @@ impl AppView {
         // replaces the account already signed in.
         let signed_in = old.account.signed_in_gen != self.state.account.signed_in_gen || old.account.user.is_none() && self.state.account.user.is_some();
         if signed_in && matches!(self.modal, Modal::SignIn) {
-            self.close_modal(window, cx);
+            self.close_local_modal(window, cx);
         }
         if old.identity != self.state.identity && matches!(self.modal, Modal::Settings) {
-            if let Some(id) = self.state.identity.clone() {
-                let n = id.repo_name.or(id.global_name).unwrap_or_default();
-                let e = id.repo_email.or(id.global_email).unwrap_or_default();
+            if let Some(id) = self.state.identity.as_ref() {
+                let (n, e) = crate::dialogs::identity_fields(id);
                 self.field_a.update(cx, |s, cx| s.set_value(n, window, cx));
                 self.field_c.update(cx, |s, cx| s.set_value(e, window, cx));
             }
@@ -315,14 +320,15 @@ impl AppView {
             }
             // Keep the diff's syntax colours current.
             if let Some(d) = r.diff.as_ref() {
-                self.syntax.request(&d.path, &d.diff, cx);
+                self.syntax.request(crate::diff::DiffSource::Changes, &d.path, &d.diff, cx);
             }
             if let Some(d) = r.history.as_ref().and_then(|h| h.detail.as_ref()).and_then(|d| d.diff.as_ref()) {
-                self.syntax.request(&d.path, &d.diff, cx);
+                self.syntax.request(crate::diff::DiffSource::History, &d.path, &d.diff, cx);
             }
         } else {
             self.draft_key = None;
         }
+        self.sync_diff_state(window, cx);
         self.sync_prompt_fields(window, cx);
         cx.notify();
     }
@@ -374,7 +380,7 @@ impl AppView {
     }
     fn on_new_branch(&mut self, _: &NewBranch, window: &mut Window, cx: &mut Context<Self>) {
         if self.repo().is_some() {
-            self.open_modal(Modal::CreateBranch { from_current: true, start: None }, window, cx);
+            self.open_modal(Modal::CreateBranch { start: None }, window, cx);
         }
     }
     fn on_commit(&mut self, _: &Commit, _: &mut Window, cx: &mut Context<Self>) {
@@ -459,6 +465,9 @@ impl AppView {
     }
     fn on_toggle_selection(&mut self, _: &ToggleSelection, _: &mut Window, _: &mut Context<Self>) {
         self.toggle_selected_file();
+    }
+    fn on_focus_diff(&mut self, _: &FocusDiff, window: &mut Window, cx: &mut Context<Self>) {
+        self.focus_diff(window, cx);
     }
 
     /// Arrow keys: modal list, history list or changes list.
@@ -750,14 +759,16 @@ impl AppView {
                 );
             }
             if r.status.branch.head.is_none() && r.head.as_ref().map(|h| h.branch().is_none()).unwrap_or(false) && r.conflicts.is_none() {
-                col =
-                    col.child(
-                        banner("detached".into(), t.warning.opacity(0.12))
-                            .child(div().flex_1().child("You're not on a branch (detached HEAD). New commits won't belong to any branch."))
-                            .child(Button::new("detached-new").xsmall().label("Create branch").on_click(
-                                cx.listener(|this, _, window, cx| this.open_modal(Modal::CreateBranch { from_current: true, start: None }, window, cx)),
-                            )),
-                    );
+                col = col.child(
+                    banner("detached".into(), t.warning.opacity(0.12))
+                        .child(div().flex_1().child("You're not on a branch (detached HEAD). New commits won't belong to any branch."))
+                        .child(
+                            Button::new("detached-new")
+                                .xsmall()
+                                .label("Create branch")
+                                .on_click(cx.listener(|this, _, window, cx| this.open_modal(Modal::CreateBranch { start: None }, window, cx))),
+                        ),
+                );
             }
         }
         col
@@ -1001,6 +1012,7 @@ impl Render for AppView {
             .on_action(cx.listener(Self::on_select_first))
             .on_action(cx.listener(Self::on_select_last))
             .on_action(cx.listener(Self::on_toggle_selection))
+            .on_action(cx.listener(Self::on_focus_diff))
             .on_drop(cx.listener(|this, paths: &ExternalPaths, _, _| {
                 for p in paths.paths() {
                     if p.is_dir() {

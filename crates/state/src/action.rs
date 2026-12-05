@@ -73,6 +73,8 @@ pub enum Action {
     OpenInEditor(Option<String>),
     OpenInTerminal,
     ShowInFileManager(Option<String>),
+    /// Show a listed repo's folder, whichever repo is selected (R-119).
+    ShowRepoInFileManager(RepoId),
     ViewOnGitHub,
     WriteCommitGraph,
 
@@ -84,18 +86,26 @@ pub enum Action {
         checked: bool,
     },
     SetAllChecked(bool),
-    /// Toggle lines (indices into the loaded diff's lines) to `on`.
+    /// Toggle lines (indices into the loaded diff's lines) to `on`, only while
+    /// the loaded diff still has `fingerprint` ([`crate::diff_lines_fingerprint`],
+    /// R-123).
     SetLinesSelected {
         path: String,
         lines: Vec<usize>,
         on: bool,
+        fingerprint: u64,
     },
     LoadLargeDiff,
     DiscardFiles(Vec<String>),
     DiscardFilesNoBackup(Vec<String>),
+    /// Discard `lines` (indices into the loaded diff) of `path`, only while
+    /// the loaded diff is still the one they were picked from
+    /// ([`crate::diff_lines_fingerprint`]) and the working tree still makes
+    /// those changes (R-44).
     DiscardSelectedLines {
         path: String,
         lines: Vec<usize>,
+        fingerprint: u64,
     },
     IgnorePath(String),
     IgnoreExtension(String),

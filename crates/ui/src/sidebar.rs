@@ -141,10 +141,8 @@ impl AppView {
             let p2 = p.clone();
             menu.item(PopupMenuItem::new("Open").on_click(on_menu(&view, move |v, _, _| v.send(Action::SelectRepo(id)))))
                 .item(PopupMenuItem::new("Copy path").on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(p2.clone()))))
-                .item(PopupMenuItem::new("Show in file manager").on_click(on_menu(&view, move |v, _, _| {
-                    v.send(Action::SelectRepo(id));
-                    v.send(Action::ShowInFileManager(None))
-                })))
+                // R-119: this row's repo, whichever one is selected.
+                .item(PopupMenuItem::new("Show in file manager").on_click(on_menu(&view, move |v, _, _| v.send(Action::ShowRepoInFileManager(id)))))
                 .separator()
                 .item(PopupMenuItem::new("Remove from list…").on_click(on_menu(&view, move |v, w, cx| v.request_remove_repo(id, w, cx))))
         })

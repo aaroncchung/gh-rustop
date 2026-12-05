@@ -858,6 +858,7 @@ M2 is placed early on purpose. If the performance targets can't be met there, st
 | Open repo in editor / terminal / file manager | `Ctrl+Shift+A` / `` Ctrl+` `` / `Ctrl+Shift+E` |
 | Toggle unified/split diff | `Ctrl+Shift+D` |
 | Toggle selected line(s) or file | `Space` |
+| Pick lines in the Changes diff | `→` from the file list, then `↑`/`↓` (changed line), `Space` (line), `Enter` (hunk); `←`/`Esc` back |
 | Settings | `Ctrl+,` |
 
 ## Appendix B — Comparison with GitHub Desktop's architecture
