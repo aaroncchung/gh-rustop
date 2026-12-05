@@ -537,6 +537,7 @@ impl AppView {
             .gap_2()
             .pr_2()
             .child(div().pl_2().text_sm().font_weight(FontWeight::SEMIBOLD).child("gh-rustop"))
+            .child(div().text_xs().text_color(cx.theme().muted_foreground).child(concat!("v", env!("CARGO_PKG_VERSION"))))
             .child(
                 Button::new("repo-button")
                     .ghost()
