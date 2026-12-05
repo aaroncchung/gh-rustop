@@ -255,7 +255,7 @@ pub fn resolve_inside(root: &Path, rel: &str) -> Option<PathBuf> {
 /// restore, stash abort). Allows `:` on Unix where it is a normal filename
 /// character, while still blocking path traversal, `.git`, and Windows-invalid
 /// forms.
-fn validate_local_relpath(p: &str) -> Option<String> {
+pub fn validate_local_relpath(p: &str) -> Option<String> {
     if p.is_empty() || p.contains('\0') {
         return None;
     }
@@ -290,7 +290,16 @@ fn validate_local_relpath(p: &str) -> Option<String> {
     Some(out.join("/"))
 }
 
+pub use crate::safe_fs::{
+    EntryKind, copy_entry_lexical_inside, copy_entry_lexical_inside_new, create_file_lexical_inside, create_symlink_lexical_inside, entry_kind_lexical_inside,
+    open_file_lexical_inside, read_link_lexical_inside, remove_entry_lexical_inside, remove_file_or_link_and_prune_lexical_inside, write_file_lexical_inside,
+};
+
 /// Joins a validated path without following its leaf or traversing linked parents.
+///
+/// The check is textual and the path is opened again later, so a parent
+/// swapped for a link in between isn't caught (R-152): prefer the
+/// `*_lexical_inside` helpers, which act on what they checked.
 pub fn join_lexical_inside(root: &Path, rel: &str) -> Option<PathBuf> {
     let rel = validate_local_relpath(rel)?;
     let rel = Path::new(&rel);

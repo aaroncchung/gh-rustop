@@ -16,6 +16,9 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use crate::errors::{GitError, GitErrorKind};
 use crate::progress::{Progress, ProgressParser};
 
+/// How long [`GitRunner::ref_transaction`] waits for Git to lock the refs.
+pub const REF_PREPARE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// Minimum supported Git version (§4).
 pub const MIN_GIT_VERSION: GitVersion = GitVersion { major: 2, minor: 43, patch: 0 };
 
@@ -122,6 +125,103 @@ impl GitRunner {
             stdin: None,
             ok_codes: vec![0],
             progress: None,
+        }
+    }
+
+    /// Runs `git update-ref --stdin` as an interactive transaction: sends
+    /// `start`, `commands` (one per line) and `prepare`. Once Git reports
+    /// `prepare: ok` every ref in the transaction is locked, so nothing else
+    /// can change them while `check` runs; the transaction is committed only
+    /// when `check` returns `Ok(true)` and aborted otherwise. Returns whether
+    /// it was committed. A failed `prepare` (for example an old value that
+    /// no longer matches) is returned as the error Git printed.
+    ///
+    /// Git has [`REF_PREPARE_TIMEOUT`] to answer `prepare` (R-145); after that,
+    /// or on a broken pipe, it is killed and an error returned.
+    pub async fn ref_transaction<F, Fut>(&self, cwd: impl AsRef<Path>, commands: &str, check: F) -> Result<bool, GitError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<bool, GitError>>,
+    {
+        self.ref_transaction_within(cwd, commands, REF_PREPARE_TIMEOUT, check).await
+    }
+
+    async fn ref_transaction_within<F, Fut>(&self, cwd: impl AsRef<Path>, commands: &str, prepare_timeout: Duration, check: F) -> Result<bool, GitError>
+    where
+        F: FnOnce() -> Fut,
+        Fut: std::future::Future<Output = Result<bool, GitError>>,
+    {
+        use tokio::io::AsyncBufReadExt;
+        let started = Instant::now();
+        let cmd = self.cmd(cwd).args(["update-ref", "--stdin"]).stdin(Vec::new());
+        let mut child = cmd.build().spawn().map_err(|e| GitError::new(GitErrorKind::GitNotFound, format!("could not start git: {e}")))?;
+        let mut stdin = child.stdin.take().expect("piped");
+        let mut stdout = tokio::io::BufReader::new(child.stdout.take().expect("piped"));
+        let mut stderr = child.stderr.take().expect("piped");
+        let stderr_task = tokio::spawn(async move {
+            let mut all = Vec::new();
+            let _ = stderr.read_to_end(&mut all).await;
+            all
+        });
+        let mut script = String::from("start\n");
+        for line in commands.lines().filter(|l| !l.trim().is_empty()) {
+            script.push_str(line);
+            script.push('\n');
+        }
+        script.push_str("prepare\n");
+        let _ = stdin.write_all(script.as_bytes()).await;
+        let _ = stdin.flush().await;
+        let mut seen = Vec::new();
+        // Ok(true): prepared; Ok(false): Git exited (its error follows).
+        let handshake = tokio::time::timeout(prepare_timeout, async {
+            loop {
+                let mut line = String::new();
+                if stdout.read_line(&mut line).await? == 0 {
+                    return Ok::<bool, std::io::Error>(false);
+                }
+                seen.extend_from_slice(line.as_bytes());
+                if line.trim() == "prepare: ok" {
+                    return Ok(true);
+                }
+            }
+        })
+        .await;
+        let prepared = match handshake {
+            Ok(Ok(p)) => p,
+            Ok(Err(_)) | Err(_) => {
+                let why = if handshake.is_err() { "didn't answer in time" } else { "stopped responding" };
+                drop(stdin);
+                let _ = child.start_kill();
+                let status = child.wait().await.ok();
+                let err = String::from_utf8_lossy(&stderr_task.await.unwrap_or_default()).trim().to_string();
+                let mut msg = format!("Git {why} while locking refs, so nothing was changed.");
+                if let Some(code) = status.and_then(|s| s.code()) {
+                    msg.push_str(&format!(" (exit code {code})"));
+                }
+                if !err.is_empty() {
+                    msg.push_str(&format!("\n{err}"));
+                }
+                return Err(GitError::new(GitErrorKind::Other, msg));
+            }
+        };
+        let decision = if prepared { Some(check().await) } else { None };
+        let commit = matches!(decision, Some(Ok(true)));
+        let _ = stdin.write_all(if commit { b"commit\n" } else { b"abort\n" }).await;
+        let _ = stdin.shutdown().await;
+        drop(stdin);
+        let mut rest = Vec::new();
+        let _ = stdout.read_to_end(&mut rest).await;
+        seen.extend_from_slice(&rest);
+        let status = child.wait().await.map_err(|e| GitError::new(GitErrorKind::Other, e.to_string()))?;
+        let err = stderr_task.await.unwrap_or_default();
+        let output =
+            GitOutput { exit_code: status.code().unwrap_or(-1), stdout: seen, stderr: String::from_utf8_lossy(&err).into_owned(), duration: started.elapsed() };
+        match decision {
+            None => Err(GitError::from_output(if output.exit_code == 0 { GitOutput { exit_code: 128, ..output } } else { output })),
+            Some(Err(e)) => Err(e),
+            Some(Ok(false)) => Ok(false),
+            Some(Ok(true)) if output.exit_code == 0 => Ok(true),
+            Some(Ok(true)) => Err(GitError::from_output(output)),
         }
     }
 
@@ -435,6 +535,36 @@ fn expand_env(s: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // R-145: a `git update-ref --stdin` that never answers `prepare` is
+    // killed after the timeout instead of hanging the write queue.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn ref_transaction_times_out_and_kills_git() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let fake = dir.path().join("hanging-git");
+        let pid_file = dir.path().join("pid");
+        std::fs::write(&fake, format!("#!/bin/sh\necho $$ > '{}'\necho stuck >&2\nexec sleep 60\n", pid_file.display())).unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let runner = GitRunner::new(&fake);
+        let started = Instant::now();
+        let mut r = Err(GitError::other("not run"));
+        // A parallel test's fork can briefly hold the script open (ETXTBSY).
+        for _ in 0..100 {
+            r = runner.ref_transaction_within(dir.path(), "update HEAD 0 0", Duration::from_millis(300), || async { Ok(true) }).await;
+            match &r {
+                Err(e) if e.kind == GitErrorKind::GitNotFound => tokio::time::sleep(Duration::from_millis(20)).await,
+                _ => break,
+            }
+        }
+        let err = r.unwrap_err();
+        assert!(started.elapsed() < Duration::from_secs(30), "waited for the hung child");
+        assert!(err.message.contains("didn't answer in time"), "{}", err.message);
+        assert!(err.message.contains("stuck"), "stderr not surfaced: {}", err.message);
+        let pid = std::fs::read_to_string(&pid_file).unwrap().trim().parse::<i32>().unwrap();
+        assert_ne!(unsafe { libc::kill(pid, 0) }, 0, "the child is still running");
+    }
 
     #[test]
     fn sh_quotes_windows_verbatim_paths() {

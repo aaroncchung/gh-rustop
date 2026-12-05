@@ -191,49 +191,95 @@ impl Engine {
         );
     }
 
+    /// Deletes a branch with `-d` (or `-D` when `force`), and with
+    /// `delete_remote` its upstream branch too. The branch's tip, upstream
+    /// and push URL are read live inside the queued job, never from the
+    /// loaded snapshot; when `-d` refuses an unmerged branch, the force
+    /// prompt pins exactly those (R-149).
     pub fn delete_branch(&mut self, name: String, delete_remote: bool, force: bool) {
+        self.delete_branch_pinned(name, delete_remote, force, None);
+    }
+
+    /// The confirmed `-D` of the force-delete prompt: deletes only while the
+    /// branch, its upstream and the remote's push URL are still what the
+    /// prompt showed (R-149).
+    pub fn force_delete_branch(&mut self, target: ForceDeleteTarget) {
+        let ForceDeleteTarget { name, delete_remote, .. } = target.clone();
+        self.delete_branch_pinned(name, delete_remote, true, Some(target));
+    }
+
+    fn delete_branch_pinned(&mut self, name: String, delete_remote: bool, force: bool, pinned: Option<ForceDeleteTarget>) {
         let Some(r) = self.repo() else { return };
         if r.current_branch() == Some(name.as_str()) {
             self.error_text("Couldn't delete the branch", "Switch to another branch first.", None);
             return;
         }
-        let info = r.branches.iter().find(|b| !b.is_remote && b.name == name).cloned();
         let net = self.network_config();
-        let name2 = name.clone();
         self.run_op(
             "Deleting branch",
             HelperPermissions { credential: delete_remote, askpass: delete_remote, ..Default::default() },
             move |ctx| async move {
-                let name = name2;
-                let upstream = if delete_remote { info.as_ref().and_then(|b| b.upstream_remote.clone().zip(b.upstream_branch.clone())) } else { None };
+                let local_ref = format!("refs/heads/{name}");
+                let Some(local_oid) = commit::rev_parse_opt(&ctx.runner, ctx.wd(), &local_ref).await? else {
+                    return Err(GitError::new(GitErrorKind::InvalidArgument, format!("'{name}' no longer exists.")));
+                };
+                let upstream = if delete_remote { ops::branch_upstream(&ctx.runner, ctx.wd(), &name).await? } else { None };
+                if let Some(p) = &pinned {
+                    if delete_remote && upstream != p.expected_upstream {
+                        return Err(GitError::new(
+                            GitErrorKind::HeadMoved,
+                            format!("The upstream of '{name}' changed since you confirmed, so nothing was deleted. Delete it again to review."),
+                        ));
+                    }
+                }
+                // R-148: exactly one push URL, still the confirmed one.
+                let (push_urls, push_url) = match &upstream {
+                    Some((remote, _)) => {
+                        let again = "Delete it again to review.";
+                        let url = check_push_urls(&ctx, remote, pinned.as_ref().map(|p| p.push_urls.as_slice()), again).await?;
+                        (vec![url.clone()], Some(url))
+                    }
+                    None => (Vec::new(), None),
+                };
                 // R-31: the remote branch goes too. Fetch its actual tip from
-                // the server (the tracking ref may be stale or mapped
-                // elsewhere), so the backup keeps exactly what gets deleted.
-                let fetched = match &upstream {
-                    Some((remote, rb)) => ops::fetch_ref_isolated(&ctx.runner, ctx.wd(), remote, &format!("refs/heads/{rb}"), "branch-delete", &net).await?,
-                    None => None,
+                // the server the delete is pushed to (the tracking ref may be
+                // stale or mapped elsewhere, and `url` may differ from
+                // `pushurl`), so the lease and the backup are exactly what
+                // gets deleted.
+                let fetched = match (&upstream, &push_url) {
+                    (Some((_, rb)), Some(url)) => {
+                        ops::fetch_ref_isolated(&ctx.runner, ctx.wd(), url, &format!("refs/heads/{rb}"), "branch-delete", &net).await?
+                    }
+                    _ => None,
                 };
                 let remote_target = upstream.as_ref().zip(fetched.as_ref()).map(|((remote, rb), f)| (remote.as_str(), rb.as_str(), f.oid.as_str()));
-                let r = delete_branch_backed_up(&ctx, &name, force, remote_target, &net).await;
+                let mode = match &pinned {
+                    Some(p) => DeleteMode::Expect(&p.expected_oid),
+                    None if force => DeleteMode::Force,
+                    None => DeleteMode::Safe,
+                };
+                let r = delete_branch_backed_up(&ctx, &name, mode, remote_target, &net).await;
                 if let Some(f) = &fetched {
                     let _ = ops::delete_temp_ref(&ctx.runner, ctx.wd(), &f.refname).await;
                 }
                 match r {
-                    Ok(_) => Ok(true),
-                    Err(err) if !force && is_not_fully_merged(&err) => Ok(false),
+                    Ok(_) => Ok(None),
+                    Err(err) if !force && is_not_fully_merged(&err) => {
+                        Ok(Some(ForceDeleteTarget { name, expected_oid: local_oid, delete_remote, expected_upstream: upstream, push_urls }))
+                    }
                     Err(err) => Err(err),
                 }
             },
             move |e, repo_id, r| match r {
-                Ok(true) => {
+                Ok(None) => {
                     if e.is_current(repo_id) {
                         e.load_backups();
                     }
                     e.toast("Branch deleted. It can be restored from the backups list.");
                 }
-                Ok(false) => {
+                Ok(Some(target)) => {
                     if e.is_current(repo_id) {
-                        e.set_prompt(Prompt::ForceDeleteBranch { name, delete_remote }, Some(repo_id));
+                        e.set_prompt(Prompt::ForceDeleteBranch(target), Some(repo_id));
                     }
                 }
                 Err(err) => {
@@ -350,15 +396,14 @@ impl Engine {
                     return Err(GitError::new(GitErrorKind::InvalidArgument, "Restoring a stash requires nothing staged. Commit your staged changes first."));
                 }
                 let mut untracked = ops::stash_untracked_files(&ctx.runner, ctx.wd(), &oid).await.unwrap_or_default();
-                untracked.retain(|path| {
-                    url::join_lexical_inside(ctx.wd(), path)
-                        .is_some_and(|p| matches!(std::fs::symlink_metadata(p), Err(err) if err.kind() == std::io::ErrorKind::NotFound))
-                });
+                // R-152: checked without following links; a path whose parent
+                // isn't a plain folder is never recorded (so never deleted).
+                untracked.retain(|path| matches!(url::entry_kind_lexical_inside(ctx.wd(), path), Ok(None)));
                 let _ = ctx.store.set_operation(ctx.repo_id, Some(&OperationKind::StashApply { stash_oid: oid.clone(), pop }));
                 let _ = ctx.store.set_answer(ctx.repo_id, STASH_UNTRACKED_KEY, Some(&serde_json_vec(&untracked)));
                 if let Err(mut err) = ops::stash_apply(&ctx.runner, ctx.wd(), &oid).await {
                     // Narrow recorded untracked paths to those Git actually created on disk (L7).
-                    untracked.retain(|path| url::join_lexical_inside(ctx.wd(), path).is_some_and(|p| std::fs::symlink_metadata(p).is_ok()));
+                    untracked.retain(|path| matches!(url::entry_kind_lexical_inside(ctx.wd(), path), Ok(Some(_))));
                     let _ = ctx.store.set_answer(ctx.repo_id, STASH_UNTRACKED_KEY, Some(&serde_json_vec(&untracked)));
                     let has_unmerged = ctx.runner.cmd(ctx.wd()).args(["ls-files", "-u", "-z"]).run().await.map(|o| !o.stdout.is_empty()).unwrap_or(false);
                     if has_unmerged {
@@ -425,7 +470,7 @@ impl Engine {
                 | Prompt::RewritePushed { .. }
                 | Prompt::DiscardWithoutBackup { .. }
                 | Prompt::AddUpstream { .. }
-                | Prompt::ForceDeleteBranch { .. },
+                | Prompt::ForceDeleteBranch(_),
             ) => {}
             _ => return,
         }
@@ -436,19 +481,8 @@ impl Engine {
                     self.error_text("Couldn't stash", "Stashing needs a branch to be checked out.", None);
                     return;
                 };
-                self.run_op(
-                    "Stashing changes",
-                    HelperPermissions::default(),
-                    move |ctx| async move { ops::stash_push(&ctx.runner, ctx.wd(), &ops::stash_marker(&branch)).await },
-                    move |e, repo_id, r| match r {
-                        Ok(_) => {
-                            if e.is_current(repo_id) {
-                                e.run_confirmed(*then);
-                            }
-                        }
-                        Err(err) => e.repo_error(repo_id, "Couldn't stash the changes", &err),
-                    },
-                );
+                let head_oid = self.repo().and_then(|r| r.head.as_ref()).and_then(|h| h.oid()).map(String::from);
+                self.stash_then(branch, head_oid, *then);
             }
             Prompt::RewritePushed { then } => {
                 if dont_ask_again {
@@ -460,7 +494,7 @@ impl Engine {
             }
             Prompt::DiscardWithoutBackup { paths, .. } => self.discard_files(paths, false),
             Prompt::AddUpstream { repo_id, url } => self.add_upstream_remote(repo_id, url),
-            Prompt::ForceDeleteBranch { name, delete_remote } => self.delete_branch(name, delete_remote, true),
+            Prompt::ForceDeleteBranch(target) => self.force_delete_branch(target),
             _ => {}
         }
     }
@@ -470,6 +504,50 @@ impl Engine {
         self.handle(a);
         self.confirmed = false;
     }
+
+    /// "Stash and continue" (R-157): queues the confirmed operation now,
+    /// while its repo is selected, with the stash as the first step of the
+    /// same queued job. The job and its result are bound to this repo, so
+    /// switching repos meanwhile neither drops the operation nor runs it on
+    /// the newly selected repo; if the stash fails, the operation doesn't
+    /// run.
+    ///
+    /// The stash is only made while HEAD is still on `branch` at `head_oid`
+    /// (what the user confirmed): a switch meanwhile would stash another
+    /// branch's changes under this branch's name and run the operation there.
+    fn stash_then(&mut self, branch: String, head_oid: Option<String>, then: Action) {
+        self.pre_op = Some(Box::new(move |ctx| {
+            Box::pin(async move {
+                let live_ref = commit::head_symref(&ctx.runner, ctx.wd()).await?;
+                let live_oid = commit::rev_parse_opt(&ctx.runner, ctx.wd(), "HEAD").await?;
+                if live_ref.as_deref() != Some(format!("refs/heads/{branch}").as_str()) || live_oid != head_oid {
+                    return Err(GitError::new(
+                        GitErrorKind::HeadMoved,
+                        format!("HEAD moved away from {branch} since you confirmed, so nothing was stashed. Try again."),
+                    ));
+                }
+                ops::stash_push(&ctx.runner, ctx.wd(), &ops::stash_marker(&branch))
+                    .await
+                    .map(|_| ())
+                    .map_err(|e| GitError::new(e.kind, format!("Couldn't stash the changes first: {}", e.message)))
+            })
+        }));
+        self.run_confirmed(then);
+        // Not consumed: the operation refused before queueing anything, so
+        // nothing was stashed either.
+        self.pre_op = None;
+    }
+}
+
+/// How [`delete_branch_backed_up`] deletes the local branch.
+#[derive(Clone, Copy)]
+enum DeleteMode<'a> {
+    /// `git branch -d`: refuses an unmerged branch.
+    Safe,
+    /// `git branch -D`.
+    Force,
+    /// Only while the branch is still at this commit (R-149).
+    Expect(&'a str),
 }
 
 /// Deletes `name` (and, with `remote`, `(remote, branch, server_oid)`, the
@@ -480,21 +558,32 @@ impl Engine {
 async fn delete_branch_backed_up(
     ctx: &crate::controller::OpCtx,
     name: &str,
-    force: bool,
+    mode: DeleteMode<'_>,
     remote: Option<(&str, &str, &str)>,
     net: &[(String, String)],
 ) -> Result<(), GitError> {
     let wd = ctx.wd();
     let local_ref = format!("refs/heads/{name}");
-    let local_old = commit::rev_parse_opt(&ctx.runner, wd, &local_ref).await?;
+    // A pinned delete backs up exactly the commit it deletes, or nothing.
+    let local_old = match mode {
+        DeleteMode::Expect(oid) => Some(oid.to_string()),
+        _ => commit::rev_parse_opt(&ctx.runner, wd, &local_ref).await?,
+    };
     let mut refs = vec![BackedUpRef { name: local_ref.clone(), old: local_old, new: None }];
     if let Some((r, rb, server_oid)) = remote {
         refs.push(BackedUpRef { name: format!("refs/remotes/{r}/{rb}"), old: Some(server_oid.to_string()), new: None });
     }
     let mut b = backup::create_with_values(&ctx.runner, wd, "Delete branch", refs).await?;
     save_backup(ctx, &b);
-    if let Err(e) = ops::delete_branch(&ctx.runner, wd, name, force).await {
-        if commit::rev_parse_opt(&ctx.runner, wd, &local_ref).await?.is_some() {
+    let deleted = match mode {
+        DeleteMode::Safe => ops::delete_branch(&ctx.runner, wd, name, false).await,
+        DeleteMode::Force => ops::delete_branch(&ctx.runner, wd, name, true).await,
+        DeleteMode::Expect(oid) => ops::delete_branch_cas(&ctx.runner, wd, name, oid).await,
+    };
+    if let Err(e) = deleted {
+        // Nothing was deleted: the branch is still there, or (pinned) it
+        // moved, was replaced or was deleted by someone else.
+        if e.kind == GitErrorKind::HeadMoved || commit::rev_parse_opt(&ctx.runner, wd, &local_ref).await?.is_some() {
             drop_backup(ctx, &b).await;
             return Err(e);
         }
@@ -512,6 +601,26 @@ async fn delete_branch_backed_up(
     }
     save_backup(ctx, &b);
     result
+}
+
+/// Where a push to `remote` goes, refusing a remote that pushes to several
+/// URLs (each would need its own lease and backup) and, when `pinned`, one
+/// whose push URLs changed since the confirmation (R-148).
+pub(crate) async fn check_push_urls(ctx: &crate::controller::OpCtx, remote: &str, pinned: Option<&[String]>, again: &str) -> Result<String, GitError> {
+    let live = ops::remote_push_urls(&ctx.runner, ctx.wd(), remote).await?;
+    if live.len() > 1 {
+        return Err(GitError::new(
+            GitErrorKind::InvalidArgument,
+            format!("'{remote}' pushes to more than one URL, so gh-rustop can't check what this would overwrite. Use the command line for this remote."),
+        ));
+    }
+    if pinned.is_some_and(|p| p != live.as_slice()) {
+        return Err(GitError::new(
+            GitErrorKind::InvalidArgument,
+            format!("Where '{remote}' pushes to changed since you confirmed, so nothing was changed. {again}"),
+        ));
+    }
+    live.into_iter().next().ok_or_else(|| GitError::new(GitErrorKind::InvalidArgument, format!("'{remote}' has no URL to push to.")))
 }
 
 fn is_not_fully_merged(err: &GitError) -> bool {

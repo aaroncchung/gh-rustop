@@ -1,5 +1,6 @@
 //! Write and network operations through the `git` CLI (§5.4).
 
+use std::collections::BTreeSet;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 
@@ -92,6 +93,56 @@ pub async fn delete_branch(runner: &GitRunner, wd: &Path, name: &str, force: boo
     Ok(())
 }
 
+/// The configured upstream of a local branch: `branch.<name>.remote` and
+/// `branch.<name>.merge` with any `refs/heads/` removed. None unless both
+/// are set (R-149: pinned before a confirmation, re-checked after). Like
+/// Git's `%(upstream)`, the first of several `merge` values counts.
+pub async fn branch_upstream(runner: &GitRunner, wd: &Path, branch: &str) -> Result<Option<(String, String)>, GitError> {
+    reject_option_like(branch)?;
+    let remote = config_get(runner, wd, None, &format!("branch.{branch}.remote")).await?;
+    let out = runner.cmd(wd).args(["config", "--get-all"]).arg(format!("branch.{branch}.merge")).ok_codes(&[0, 1]).run().await?;
+    let merge = (out.exit_code == 0).then(|| out.stdout_str().lines().map(str::trim).find(|l| !l.is_empty()).map(str::to_string)).flatten();
+    Ok(match (remote, merge) {
+        (Some(r), Some(m)) if !r.is_empty() && !m.is_empty() => Some((r, m.strip_prefix("refs/heads/").map(str::to_string).unwrap_or(m))),
+        _ => None,
+    })
+}
+
+/// True for a full SHA-1 or SHA-256 object ID in hex.
+pub fn is_full_hex_oid(s: &str) -> bool {
+    (s.len() == 40 || s.len() == 64) && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Deletes `refs/heads/<name>` only while it still points at
+/// `expected_oid` (compare-and-swap), so a branch another tool replaced
+/// after the user confirmed is never deleted (R-149). Refuses while the
+/// branch is checked out (or being rebased) in any worktree, and removes
+/// its `branch.<name>` config section as `git branch -D` does.
+pub async fn delete_branch_cas(runner: &GitRunner, wd: &Path, name: &str, expected_oid: &str) -> Result<(), GitError> {
+    reject_option_like(name)?;
+    if !branch_name_ok(name) {
+        return Err(GitError::new(GitErrorKind::InvalidArgument, format!("'{name}' isn't a valid branch name.")));
+    }
+    if !is_full_hex_oid(expected_oid) {
+        return Err(GitError::new(GitErrorKind::InvalidArgument, "expected a full commit hash"));
+    }
+    let refname = format!("refs/heads/{name}");
+    if let Some((path, _)) = worktree_branches(runner, wd).await?.into_iter().find(|(_, b)| *b == refname) {
+        return Err(GitError::new(GitErrorKind::InvalidArgument, format!("'{name}' is checked out in '{}'. Switch branches there first.", path.display())));
+    }
+    runner.cmd(wd).args(["update-ref", "-m", "gh-rustop: delete branch", "-d"]).arg(&refname).arg(expected_oid).run().await.map_err(|e| {
+        let out = e.git_output().unwrap_or_default();
+        if out.contains("but expected") || out.contains("is at") || out.contains("cannot lock ref") {
+            GitError::new(GitErrorKind::HeadMoved, format!("'{name}' changed since you confirmed, so it wasn't deleted."))
+        } else {
+            e
+        }
+    })?;
+    // Exit 128 when there is no such section.
+    runner.cmd(wd).args(["config", "--local", "--remove-section"]).arg(format!("branch.{name}")).ok_codes(&[0, 1, 128]).run().await?;
+    Ok(())
+}
+
 /// Deletes `refs/heads/<branch>` on `remote`, only while it's still at
 /// `expected` (`--force-with-lease`), so commits pushed since are never
 /// deleted unseen (R-31).
@@ -124,6 +175,23 @@ pub async fn checkout_tracking(runner: &GitRunner, wd: &Path, local: &str, remot
     reject_option_like(local)?;
     reject_option_like(remote_ref)?;
     runner.cmd(wd).args(["checkout", "-q", "--track", "-b"]).arg(local).arg(remote_ref).arg("--").run().await?;
+    Ok(())
+}
+
+/// `git checkout --no-overwrite-ignore`: switches to `name` (or, with
+/// `track_from`, creates `name` tracking it), refusing rather than replacing
+/// ignored files in the way. For checkouts nobody is watching (R-157).
+pub async fn checkout_keep_ignored(runner: &GitRunner, wd: &Path, name: &str, track_from: Option<&str>) -> Result<(), GitError> {
+    reject_option_like(name)?;
+    let mut cmd = runner.cmd(wd).args(["checkout", "-q", "--no-overwrite-ignore"]);
+    match track_from {
+        Some(start) => {
+            reject_option_like(start)?;
+            cmd = cmd.args(["--track", "-b"]).arg(name).arg(start);
+        }
+        None => cmd = cmd.arg(name),
+    }
+    cmd.arg("--").run().await?;
     Ok(())
 }
 
@@ -170,9 +238,12 @@ pub async fn remove_remote(runner: &GitRunner, wd: &Path, name: &str) -> Result<
 }
 
 /// Every worktree's path and the full ref of the branch it holds
-/// (`git worktree list --porcelain`). A detached worktree in the middle of a
-/// rebase holds the branch being rebased (`rebase-*/head-name`), so it's
-/// listed too (R-15); other detached and bare worktrees are skipped.
+/// (`git worktree list --porcelain`). A worktree on an unborn branch
+/// (`HEAD 0000…` plus `branch refs/heads/<b>`) holds it too (R-150). A
+/// detached worktree in the middle of a rebase holds the branch being
+/// rebased (`rebase-*/head-name`), and one being bisected the branch the
+/// bisect started from (`BISECT_START`), so they're listed too (R-15,
+/// R-149); other detached and bare worktrees are skipped.
 pub async fn worktree_branches(runner: &GitRunner, wd: &Path) -> Result<Vec<(PathBuf, String)>, GitError> {
     let out = runner.cmd(wd).args(["worktree", "list", "--porcelain", "-z"]).run().await?;
     let mut v = Vec::new();
@@ -180,8 +251,10 @@ pub async fn worktree_branches(runner: &GitRunner, wd: &Path) -> Result<Vec<(Pat
         match branch {
             Some(b) => v.push((path, b)),
             None => {
-                if let Some(b) = crate::repo::open(&path).ok().and_then(|p| rebase_head_name(&p.git_dir)) {
-                    v.push((path, b));
+                if let Ok(p) = crate::repo::open(&path) {
+                    for b in [rebase_head_name(&p.git_dir), bisect_start_branch(&p.git_dir)].into_iter().flatten() {
+                        v.push((path.clone(), b));
+                    }
                 }
             }
         }
@@ -196,6 +269,14 @@ pub fn rebase_head_name(git_dir: &Path) -> Option<String> {
         let s = s.trim();
         s.starts_with("refs/").then(|| s.to_string())
     })
+}
+
+/// The branch a bisect in progress in `git_dir` returns to (`BISECT_START`
+/// holds its short name, or a commit when it started detached).
+pub fn bisect_start_branch(git_dir: &Path) -> Option<String> {
+    let s = std::fs::read_to_string(git_dir.join("BISECT_START")).ok()?;
+    let s = s.trim();
+    (!s.is_empty() && !is_full_hex_oid(s)).then(|| format!("refs/heads/{s}"))
 }
 
 /// Parses `git worktree list --porcelain -z` output: each non-bare
@@ -274,6 +355,24 @@ pub struct RefUpdate {
 }
 
 // ---------------------------------------------------------------- network
+
+/// `git remote get-url --push --all <remote>`: every URL a push to
+/// `remote` goes to (`pushurl`s, else `url`s, with `insteadOf` rewrites), in
+/// order and without repeats. Empty when there is no such remote. Pin them
+/// before a confirmation and compare after (R-148).
+pub async fn remote_push_urls(runner: &GitRunner, wd: &Path, remote: &str) -> Result<Vec<String>, GitError> {
+    reject_option_like(remote)?;
+    let out = runner.cmd(wd).args(["remote", "get-url", "--push", "--all", "--"]).arg(remote).ok_codes(&[0, 2]).run().await?;
+    let mut urls: Vec<String> = Vec::new();
+    if out.exit_code == 0 {
+        for l in out.stdout_str().lines().map(str::trim).filter(|l| !l.is_empty()) {
+            if !urls.iter().any(|u| u == l) {
+                urls.push(l.to_string());
+            }
+        }
+    }
+    Ok(urls)
+}
 
 /// `-c` options that add gh-rustop's credential helper for github.com while
 /// signed in (§8.3). The empty value clears the list first.
@@ -446,9 +545,13 @@ pub async fn push(
         cmd = cmd.arg(format!("--force-with-lease=refs/heads/{remote_branch}:{expected}"));
     }
     let src = match &opts.source_oid {
+        // `<oid>^{commit}` can't name a ref, so a local branch called like
+        // the hash isn't pushed instead (R-147).
         Some(oid) => {
-            reject_option_like(oid)?;
-            oid.clone()
+            if !is_full_hex_oid(oid) {
+                return Err(GitError::new(GitErrorKind::InvalidArgument, "expected a full commit hash to push"));
+            }
+            format!("{oid}^{{commit}}")
         }
         None => format!("refs/heads/{local}"),
     };
@@ -592,7 +695,21 @@ impl MergePreview {
 /// `git merge-tree --write-tree --name-only --messages -z HEAD <branch>` (§5.4).
 pub async fn merge_preview(runner: &GitRunner, wd: &Path, branch: &str) -> Result<MergePreview, GitError> {
     reject_option_like(branch)?;
-    let out = runner.cmd(wd).args(["merge-tree", "--write-tree", "--name-only", "--messages", "-z", "HEAD"]).arg(branch).ok_codes(&[0, 1]).run().await?;
+    merge_tree(runner, wd, "HEAD", branch).await
+}
+
+/// Like [`merge_preview`] for two exact commits, so the preview matches the
+/// ahead/behind counts computed for the same OIDs even if a branch moves
+/// meanwhile (R-162).
+pub async fn merge_preview_commits(runner: &GitRunner, wd: &Path, base_oid: &str, other_oid: &str) -> Result<MergePreview, GitError> {
+    if !is_full_hex_oid(base_oid) || !is_full_hex_oid(other_oid) {
+        return Err(GitError::new(GitErrorKind::InvalidArgument, "expected full commit hashes"));
+    }
+    merge_tree(runner, wd, &format!("{base_oid}^{{commit}}"), &format!("{other_oid}^{{commit}}")).await
+}
+
+async fn merge_tree(runner: &GitRunner, wd: &Path, ours: &str, theirs: &str) -> Result<MergePreview, GitError> {
+    let out = runner.cmd(wd).args(["merge-tree", "--write-tree", "--name-only", "--messages", "-z"]).arg(ours).arg(theirs).ok_codes(&[0, 1]).run().await?;
     let mut fields = out.stdout.split(|b| *b == 0).map(|s| String::from_utf8_lossy(s).into_owned());
     let tree = fields.next();
     let mut conflicted = Vec::new();
@@ -723,44 +840,31 @@ fn join_lexical_inside(root: &Path, rel: &str) -> Option<PathBuf> {
     Some(root.join(rel))
 }
 
-fn remove_file_or_link(path: &Path) -> std::io::Result<()> {
-    let meta = match std::fs::symlink_metadata(path) {
-        Ok(meta) => meta,
-        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(()),
-        Err(err) => return Err(err),
-    };
-    if meta.file_type().is_symlink() {
-        #[cfg(windows)]
-        {
-            use std::os::windows::fs::MetadataExt;
-            const FILE_ATTRIBUTE_DIRECTORY: u32 = 0x10;
-            if meta.file_attributes() & FILE_ATTRIBUTE_DIRECTORY != 0 {
-                return std::fs::remove_dir(path);
-            }
-        }
-        return std::fs::remove_file(path);
-    }
-    if meta.is_dir() {
-        return Err(std::io::Error::new(ErrorKind::IsADirectory, format!("'{}' is a directory", path.display())));
-    }
-    std::fs::remove_file(path)
-}
-
 /// Describes files or folders that would block restoring a tracked path.
 pub fn checkout_obstacle(wd: &Path, rel: &str) -> Option<String> {
-    checkout_obstacle_inner(wd, rel, false)
+    checkout_obstacle_inner(wd, rel, false, &BTreeSet::new())
 }
 
-fn checkout_obstacle_inner(wd: &Path, rel: &str, is_submodule: bool) -> Option<String> {
+/// `deleting` holds the paths the same discard deletes first: a file or
+/// link there doesn't block, and a folder whose every file and link is in
+/// it doesn't either (R-151: a staged rename `old` -> `old/new`).
+fn checkout_obstacle_inner(wd: &Path, rel: &str, is_submodule: bool, deleting: &BTreeSet<&str>) -> Option<String> {
     let Some(norm) = validate_local_relpath(rel) else {
         return Some(format!("'{rel}' is not a valid repository path."));
     };
     let path = Path::new(&norm);
     let mut parent = wd.to_path_buf();
+    let mut parent_rel = String::new();
     for part in path.parent()?.components() {
         parent.push(part);
+        if !parent_rel.is_empty() {
+            parent_rel.push('/');
+        }
+        parent_rel.push_str(&part.as_os_str().to_string_lossy());
         match std::fs::symlink_metadata(&parent) {
             Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {}
+            // Deleted first, so nothing below it exists by then.
+            Ok(_) if deleting.contains(parent_rel.as_str()) => return None,
             Ok(_) => return Some(format!("A file or link at '{}' blocks restoring '{rel}'. Move or discard it first.", parent.display())),
             Err(err) if err.kind() == ErrorKind::NotFound => return None,
             Err(err) => return Some(format!("Couldn't check '{}' before restoring '{rel}': {err}", parent.display())),
@@ -772,13 +876,42 @@ fn checkout_obstacle_inner(wd: &Path, rel: &str, is_submodule: bool) -> Option<S
     let full = wd.join(path);
     match std::fs::symlink_metadata(&full) {
         Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => match std::fs::read_dir(&full) {
-            Ok(mut entries) => entries.next().map(|_| format!("'{rel}' is now a folder with files in it. Move or discard those first.")),
+            Ok(mut entries) => match entries.next() {
+                None => None,
+                Some(_) if folder_cleared_by(&full, &norm, deleting) => None,
+                Some(_) => Some(format!("'{rel}' is now a folder with files in it. Move or discard those first.")),
+            },
             Err(err) => Some(format!("Couldn't check the folder '{rel}' before restoring it: {err}")),
         },
         Ok(_) => None,
         Err(err) if err.kind() == ErrorKind::NotFound => None,
         Err(err) => Some(format!("Couldn't check '{rel}' before restoring it: {err}")),
     }
+}
+
+/// True when deleting `deleting` leaves the folder `dir` (repo path `rel`)
+/// gone: every file and link below it is deleted, and every folder below
+/// it holds at least one of them, so pruning empty folders removes it all.
+/// Links are never followed.
+fn folder_cleared_by(dir: &Path, rel: &str, deleting: &BTreeSet<&str>) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else { return false };
+    let mut any = false;
+    for e in entries {
+        let Ok(e) = e else { return false };
+        let Some(name) = e.file_name().to_str().map(str::to_string) else { return false };
+        let child_rel = format!("{rel}/{name}");
+        let Ok(meta) = std::fs::symlink_metadata(e.path()) else { return false };
+        let ok = if meta.is_dir() && !meta.file_type().is_symlink() {
+            folder_cleared_by(&e.path(), &child_rel, deleting)
+        } else {
+            deleting.contains(child_rel.as_str())
+        };
+        if !ok {
+            return false;
+        }
+        any = true;
+    }
+    any
 }
 
 #[derive(Default)]
@@ -818,8 +951,9 @@ impl<'a> DiscardPaths<'a> {
     }
 
     fn check(&self, wd: &Path) -> Result<(), GitError> {
+        let deleting: BTreeSet<&str> = self.delete.iter().copied().collect();
         for &(path, is_submodule) in &self.restore {
-            if let Some(msg) = checkout_obstacle_inner(wd, path, is_submodule) {
+            if let Some(msg) = checkout_obstacle_inner(wd, path, is_submodule, &deleting) {
                 return Err(GitError::new(GitErrorKind::InvalidArgument, msg));
             }
         }
@@ -830,15 +964,16 @@ impl<'a> DiscardPaths<'a> {
     }
 }
 
-fn discard_target(wd: &Path, path: &str) -> Result<PathBuf, GitError> {
-    let full = join_lexical_inside(wd, path)
-        .ok_or_else(|| GitError::new(GitErrorKind::InvalidArgument, format!("Couldn't safely discard '{path}'. Check its parent folders.")))?;
+fn discard_target(wd: &Path, path: &str) -> Result<String, GitError> {
+    let unsafe_path = || GitError::new(GitErrorKind::InvalidArgument, format!("Couldn't safely discard '{path}'. Check its parent folders."));
+    let norm = validate_local_relpath(path).ok_or_else(unsafe_path)?;
+    let full = join_lexical_inside(wd, &norm).ok_or_else(unsafe_path)?;
     match std::fs::symlink_metadata(&full) {
         Ok(meta) if meta.is_dir() && !meta.file_type().is_symlink() => {
             Err(GitError::new(GitErrorKind::InvalidArgument, format!("'{path}' is a folder. Move it or discard individual files inside it.")))
         }
-        Ok(_) => Ok(full),
-        Err(err) if err.kind() == ErrorKind::NotFound => Ok(full),
+        Ok(_) => Ok(norm),
+        Err(err) if err.kind() == ErrorKind::NotFound => Ok(norm),
         Err(err) => Err(err.into()),
     }
 }
@@ -850,6 +985,10 @@ pub fn check_discard_files(wd: &Path, files: &[FileChange], has_head: bool) -> R
 
 /// Discards working-tree changes of whole files (back to HEAD). The caller
 /// backs the files up first (§9.3).
+///
+/// Deletes come before restores, so a restored path can take the place of
+/// folders the deletes empty (R-151). Deletes never follow a link in the
+/// path, even one swapped in after the check (R-152).
 pub async fn discard_files(runner: &GitRunner, wd: &Path, files: &[FileChange], has_head: bool) -> Result<(), GitError> {
     let paths = DiscardPaths::new(files, has_head);
     paths.check(wd)?;
@@ -857,14 +996,16 @@ pub async fn discard_files(runner: &GitRunner, wd: &Path, files: &[FileChange], 
     if !remove_from_index.is_empty() {
         runner.cmd(wd).args(["rm", "--cached", "-q", "-r", "--ignore-unmatch", "-f"]).pathspecs_stdin(&remove_from_index).run().await?;
     }
+    for p in delete {
+        let rel = discard_target(wd, p)?;
+        crate::fs_safe::remove_file_and_prune(wd, &rel).map_err(|e| match e.kind() {
+            ErrorKind::InvalidInput => GitError::new(GitErrorKind::InvalidArgument, format!("Couldn't safely discard '{p}'. Check its parent folders.")),
+            _ => GitError::from(e),
+        })?;
+    }
     if !restore.is_empty() {
         let restore_paths: Vec<&str> = restore.into_iter().map(|(p, _)| p).collect();
         runner.cmd(wd).args(["checkout", "-q", "HEAD"]).pathspecs_stdin(&restore_paths).run().await?;
-    }
-    for p in delete {
-        let full = discard_target(wd, p)?;
-        remove_file_or_link(&full)?;
-        remove_empty_parents(wd, &full);
     }
     Ok(())
 }

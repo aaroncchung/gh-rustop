@@ -2,13 +2,13 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::{Hash, Hasher};
-use std::io::{ErrorKind, Write};
+use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gh_rustop_git::backup::{self, Backup};
 use gh_rustop_git::commit::{self, CommitRequest, FileSelection, PendingSync, RetryOutcome, Selection};
-use gh_rustop_git::conflict::OperationKind;
+use gh_rustop_git::conflict::{self, OperationKind};
 use gh_rustop_git::diff::{self, DiffContent, DiffOptions, DiffText, FileDiff, LineKind};
 use gh_rustop_git::errors::{GitError, GitErrorKind};
 use gh_rustop_git::status::{ChangeKind, FileChange};
@@ -58,19 +58,27 @@ const REBASE_MESSAGES_KEY: &str = "rebase_messages_dir";
 
 /// The backup of an operation that paused on conflicts, and which kind of
 /// operation it was (see [`op_kind_tag`]); its `new` values are recorded
-/// only when that same kind of operation finishes (R-26, M6).
+/// only when that same operation finishes (R-26, M6). `fingerprint` is
+/// [`conflict::operation_fingerprint`] of the paused operation, so a later
+/// operation of the same kind never completes it (R-153). Rows saved before
+/// it existed have none and are treated as stale.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct PendingBackup {
     pub id: String,
     pub op_kind: String,
+    #[serde(default)]
+    pub fingerprint: Option<String>,
 }
 
 /// The prepared-messages folder of a gh-rustop rebase plan, kept while the
 /// rebase is paused so Continue/Skip can still supply messages (R-25). It
-/// only ever belongs to a rebase.
+/// only ever belongs to the rebase whose fingerprint it records (R-153);
+/// the fingerprint is filled in once the rebase pauses.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct PendingRebaseMessages {
     pub dir: PathBuf,
+    #[serde(default)]
+    pub fingerprint: Option<String>,
 }
 
 /// A stable name for an operation's kind, for matching a pending backup to
@@ -96,13 +104,63 @@ pub(crate) fn set_pending_backup(store: &gh_rustop_store::Store, repo_id: i64, p
     let _ = store.set_answer(repo_id, PENDING_BACKUP_KEY, s.as_deref());
 }
 
-pub(crate) fn rebase_messages_dir(store: &gh_rustop_store::Store, repo_id: i64) -> Option<PathBuf> {
-    store.answer(repo_id, REBASE_MESSAGES_KEY).ok().flatten().and_then(|s| serde_json::from_str::<PendingRebaseMessages>(&s).ok()).map(|p| p.dir)
+pub(crate) fn rebase_messages(store: &gh_rustop_store::Store, repo_id: i64) -> Option<PendingRebaseMessages> {
+    store.answer(repo_id, REBASE_MESSAGES_KEY).ok().flatten().and_then(|s| serde_json::from_str::<PendingRebaseMessages>(&s).ok())
 }
 
-pub(crate) fn set_rebase_messages_dir(store: &gh_rustop_store::Store, repo_id: i64, dir: Option<&Path>) {
-    let s = dir.and_then(|d| serde_json::to_string(&PendingRebaseMessages { dir: d.to_path_buf() }).ok());
+#[cfg(test)]
+pub(crate) fn rebase_messages_dir(store: &gh_rustop_store::Store, repo_id: i64) -> Option<PathBuf> {
+    rebase_messages(store, repo_id).map(|p| p.dir)
+}
+
+pub(crate) fn set_rebase_messages(store: &gh_rustop_store::Store, repo_id: i64, m: Option<&PendingRebaseMessages>) {
+    let s = m.and_then(|m| serde_json::to_string(m).ok());
     let _ = store.set_answer(repo_id, REBASE_MESSAGES_KEY, s.as_deref());
+}
+
+/// Records a prepared-messages folder before its rebase starts (no
+/// fingerprint yet), or forgets it.
+pub(crate) fn set_rebase_messages_dir(store: &gh_rustop_store::Store, repo_id: i64, dir: Option<&Path>) {
+    set_rebase_messages(store, repo_id, dir.map(|d| PendingRebaseMessages { dir: d.to_path_buf(), fingerprint: None }).as_ref());
+}
+
+/// Removes the recorded prepared-messages folder (only ever one inside the
+/// Git dir), the prepared plan folder holding it, and the record. Unlike
+/// [`gh_rustop_git::rebase::cleanup_prepared`] this also works while some
+/// other rebase is in progress.
+pub(crate) fn drop_rebase_messages(ctx: &OpCtx) {
+    if let Some(m) = rebase_messages(&ctx.store, ctx.repo_id) {
+        if m.dir.starts_with(&ctx.paths.git_dir) {
+            let plan_dir = m.dir.ancestors().find(|d| {
+                d.parent() == Some(ctx.paths.git_dir.as_path()) && d.file_name().is_some_and(|n| n.to_string_lossy().starts_with("gh-rustop-rebase-"))
+            });
+            let _ = std::fs::remove_dir_all(plan_dir.unwrap_or(&m.dir));
+        }
+    }
+    let _ = ctx.store.set_answer(ctx.repo_id, REBASE_MESSAGES_KEY, None);
+}
+
+/// Whether the paused-operation metadata recorded for `repo_id` belongs to
+/// some other operation than `live`, the one in progress now (R-153): a
+/// different kind, a different instance (fingerprint), or a record without
+/// a fingerprint. Reads the database and a few small files.
+pub(crate) fn pending_is_stale(store: &gh_rustop_store::Store, paths: &gh_rustop_git::RepoPaths, repo_id: i64, live: &OperationKind) -> bool {
+    let raw_backup = store.answer(repo_id, PENDING_BACKUP_KEY).ok().flatten();
+    let raw_messages = store.answer(repo_id, REBASE_MESSAGES_KEY).ok().flatten();
+    if raw_backup.is_none() && raw_messages.is_none() {
+        return false;
+    }
+    let fp = conflict::operation_fingerprint(paths, live);
+    let matches = |recorded: &Option<String>| fp.is_some() && *recorded == fp;
+    let backup_stale = raw_backup.is_some_and(|s| match serde_json::from_str::<PendingBackup>(&s) {
+        Ok(p) => p.op_kind != op_kind_tag(live) || !matches(&p.fingerprint),
+        Err(_) => true,
+    });
+    let messages_stale = raw_messages.is_some_and(|s| match serde_json::from_str::<PendingRebaseMessages>(&s) {
+        Ok(m) => !matches!(live, OperationKind::Rebase { .. }) || !matches(&m.fingerprint),
+        Err(_) => true,
+    });
+    backup_stale || messages_stale
 }
 
 /// Whether there's pending paused-operation metadata to reconcile.
@@ -110,22 +168,38 @@ pub(crate) fn has_pending_metadata(store: &gh_rustop_store::Store, repo_id: i64)
     store.answer(repo_id, PENDING_BACKUP_KEY).ok().flatten().is_some() || store.answer(repo_id, REBASE_MESSAGES_KEY).ok().flatten().is_some()
 }
 
-/// Nothing is in progress any more but metadata of a paused operation is
-/// still recorded: it was finished or aborted outside gh-rustop (e.g. `git
-/// rebase --continue` in a terminal). Completes the pending backup (or drops
-/// it when nothing changed) and removes prepared rebase messages, so they
-/// can't be mistaken for a later, unrelated operation's (R-25/R-26).
+/// Metadata of a paused operation is recorded, but that operation isn't
+/// the one in progress any more: it was finished or aborted outside
+/// gh-rustop (e.g. `git rebase --continue` in a terminal), and maybe
+/// another one started since (R-153).
+///
+/// - Nothing in progress: completes the pending backup (or drops it when
+///   nothing changed) and removes prepared rebase messages, so they can't
+///   be mistaken for a later, unrelated operation's (R-25/R-26).
+/// - Another operation in progress: forgets the stale records right away.
+///   The stale backup keeps only its `old` values (recording `new` now
+///   would describe the other operation), so it can still be restored.
+/// - The recorded operation itself is still paused: nothing to do.
 pub(crate) async fn reconcile_pending(ctx: &OpCtx) {
-    if operation_in_progress(ctx) {
+    let saved: Option<OperationKind> = ctx.store.operation(ctx.repo_id).ok().flatten();
+    if let Some(live) = gh_rustop_git::conflict::detect_operation(&ctx.paths, false, saved.as_ref()) {
+        if !pending_is_stale(&ctx.store, &ctx.paths, ctx.repo_id, &live) {
+            return;
+        }
+        let fp = conflict::operation_fingerprint(&ctx.paths, &live);
+        let messages_match =
+            matches!(live, OperationKind::Rebase { .. }) && rebase_messages(&ctx.store, ctx.repo_id).is_some_and(|m| fp.is_some() && m.fingerprint == fp);
+        if !messages_match {
+            drop_rebase_messages(ctx);
+        }
+        let backup_matches = pending_backup(&ctx.store, ctx.repo_id).is_some_and(|p| p.op_kind == op_kind_tag(&live) && fp.is_some() && p.fingerprint == fp);
+        if !backup_matches {
+            let _ = ctx.store.set_answer(ctx.repo_id, PENDING_BACKUP_KEY, None);
+        }
         return;
     }
     gh_rustop_git::rebase::cleanup_prepared(&ctx.paths.git_dir);
-    if let Some(dir) = rebase_messages_dir(&ctx.store, ctx.repo_id) {
-        if dir.starts_with(&ctx.paths.git_dir) {
-            let _ = std::fs::remove_dir_all(&dir);
-        }
-    }
-    set_rebase_messages_dir(&ctx.store, ctx.repo_id, None);
+    drop_rebase_messages(ctx);
     let Some(pending) = pending_backup(&ctx.store, ctx.repo_id) else {
         let _ = ctx.store.set_answer(ctx.repo_id, PENDING_BACKUP_KEY, None);
         return;
@@ -195,8 +269,10 @@ where
             let paused = !was_paused && (e.kind == GitErrorKind::MergeConflict || operation_in_progress(ctx));
             if paused {
                 let saved: Option<OperationKind> = ctx.store.operation(ctx.repo_id).ok().flatten();
-                let kind = gh_rustop_git::conflict::detect_operation(&ctx.paths, true, saved.as_ref()).map(|op| op_kind_tag(&op)).unwrap_or("unknown");
-                set_pending_backup(&ctx.store, ctx.repo_id, Some(&PendingBackup { id: b.id.clone(), op_kind: kind.to_string() }));
+                let op = gh_rustop_git::conflict::detect_operation(&ctx.paths, true, saved.as_ref());
+                let kind = op.as_ref().map(op_kind_tag).unwrap_or("unknown");
+                let fingerprint = op.as_ref().and_then(|op| mark_paused_operation(ctx, op));
+                set_pending_backup(&ctx.store, ctx.repo_id, Some(&PendingBackup { id: b.id.clone(), op_kind: kind.to_string(), fingerprint }));
                 return Err(e);
             }
             if backup::record_new(&ctx.runner, ctx.wd(), &mut b).await.is_ok() {
@@ -211,25 +287,53 @@ where
     }
 }
 
+/// An app-started operation just paused on conflicts: identifies it
+/// (R-153). A rebase is first marked with a fresh token, so even the same
+/// rebase aborted and restarted elsewhere gets a different fingerprint, and
+/// the prepared messages recorded for it are tied to that fingerprint.
+fn mark_paused_operation(ctx: &OpCtx, op: &OperationKind) -> Option<String> {
+    if matches!(op, OperationKind::Rebase { .. }) {
+        if let Err(err) = conflict::write_rebase_token(&ctx.paths, &conflict::new_operation_token()) {
+            tracing::warn!(error = %err, "couldn't mark the paused rebase");
+        }
+    }
+    let fp = conflict::operation_fingerprint(&ctx.paths, op);
+    if matches!(op, OperationKind::Rebase { .. }) {
+        if let Some(mut m) = rebase_messages(&ctx.store, ctx.repo_id) {
+            m.fingerprint = fp.clone();
+            set_rebase_messages(&ctx.store, ctx.repo_id, Some(&m));
+        }
+    }
+    fp
+}
+
 /// After Continue/Skip/Abort of `finished`: if nothing is in progress any
 /// more, removes the prepared rebase messages of a rebase (R-25) and
-/// completes the pending backup, but only when it belongs to the same kind
-/// of operation; a stale rebase backup is never finalized by, say, a stash
-/// apply (R-26, M6). Returns the completed backup when the operation
-/// finished (not aborted) and changed something, for the Undo banner.
-pub(crate) async fn finish_paused_operation(ctx: &OpCtx, finished: &OperationKind, aborted: bool) -> Option<Backup> {
+/// completes the pending backup, but only when it belongs to that very
+/// operation: the same kind (a stale rebase backup is never finalized by,
+/// say, a stash apply; R-26, M6) and the same instance, `live_fp` being
+/// [`conflict::operation_fingerprint`] read before Git continued (R-153).
+/// A pending backup of the same kind but another instance is stale: it's
+/// forgotten, keeping only its `old` values. Returns the completed backup
+/// when the operation finished (not aborted) and changed something, for
+/// the Undo banner.
+pub(crate) async fn finish_paused_operation(ctx: &OpCtx, finished: &OperationKind, aborted: bool, live_fp: Option<&str>) -> Option<Backup> {
     if operation_in_progress(ctx) {
         return None;
     }
     if matches!(finished, OperationKind::Rebase { .. }) {
         gh_rustop_git::rebase::cleanup_prepared(&ctx.paths.git_dir);
-        set_rebase_messages_dir(&ctx.store, ctx.repo_id, None);
+        drop_rebase_messages(ctx);
     }
     let pending = pending_backup(&ctx.store, ctx.repo_id)?;
     if pending.op_kind != op_kind_tag(finished) {
         return None;
     }
     set_pending_backup(&ctx.store, ctx.repo_id, None);
+    if live_fp.is_none() || pending.fingerprint.as_deref() != live_fp {
+        tracing::info!("a paused operation's backup belongs to an earlier operation; left as it was");
+        return None;
+    }
     let mut b = load_backup(ctx, &pending.id)?;
     backup::record_new(&ctx.runner, ctx.wd(), &mut b).await.ok()?;
     if backup::is_noop(&b) {
@@ -531,8 +635,12 @@ impl Engine {
             return;
         }
         let message = if description.trim().is_empty() { summary.trim().to_string() } else { format!("{}\n\n{}", summary.trim(), description.trim_end()) };
-        let branch_ref = r.current_branch().map(|b| format!("refs/heads/{b}")).unwrap_or_else(|| "HEAD".into());
-        let req = CommitRequest { files, message, amend, co_authors };
+        // R-160: what the user saw when amending. The queued job checks the
+        // live HEAD against it and backs up the ref it actually amends.
+        let expected_symref = r.current_branch().map(|b| format!("refs/heads/{b}"));
+        let expected_oid = r.head.as_ref().and_then(|h| h.oid()).map(String::from);
+        // R-160: an amend also re-checks the branch right before `git commit`.
+        let req = CommitRequest { files, message, amend, co_authors, expected_symref: amend.then(|| expected_symref.clone()) };
         let branch = r.current_branch().unwrap_or("").to_string();
         let summary2 = summary.trim().to_string();
         self.run_op(
@@ -542,9 +650,62 @@ impl Engine {
                 if !amend {
                     return Ok((commit::create_commit(&ctx.runner, &ctx.paths, &req).await?, None));
                 }
-                let ((out, _), b) =
+                let live_symref = commit::head_symref(&ctx.runner, ctx.wd()).await?;
+                let live_head = commit::rev_parse_opt(&ctx.runner, ctx.wd(), "HEAD").await?;
+                // A commit queued just before (or made by another tool) may have
+                // moved the branch forward; the commit the user saw must still be
+                // in its history. A switch, reset or rewrite is refused.
+                let head_ok = match (&expected_oid, &live_head) {
+                    (None, _) => true,
+                    (Some(want), Some(live)) if want == live => true,
+                    (Some(want), Some(live)) => {
+                        ctx.runner.cmd(ctx.wd()).args(["merge-base", "--is-ancestor", want, live]).ok_codes(&[0, 1, 128]).run().await?.exit_code == 0
+                    }
+                    (Some(_), None) => false,
+                };
+                if live_symref != expected_symref || !head_ok {
+                    return Err(GitError::new(
+                        GitErrorKind::HeadMoved,
+                        "The branch changed before the amend could start, so nothing was amended. Check the history and try again.",
+                    ));
+                }
+                // The exact ref being amended, read live.
+                let branch_ref = live_symref.unwrap_or_else(|| "HEAD".into());
+                let ((out, _), mut b) =
                     with_backup(&ctx, "Amend", vec![branch_ref.clone()], || async { commit::create_commit(&ctx.runner, &ctx.paths, &req).await.map(|o| (o, ())) })
                         .await?;
+                // R-160: a hook switched to another branch at the same commit
+                // during `git commit --amend`, so the amend rewrote that ref,
+                // not the one backed up (whose backup was dropped as
+                // unchanged). Back up the ref actually rewritten.
+                let amended_ref = out.head_ref.clone().unwrap_or_else(|| "HEAD".into());
+                if amended_ref != branch_ref {
+                    let replaced = match &out.warning {
+                        Some(commit::CommitWarning::ParentMismatch { replaced: Some(x), .. }) => Some(x.clone()),
+                        _ => out.old_head.clone(),
+                    };
+                    let nb = backup::create_with_values(
+                        &ctx.runner,
+                        ctx.wd(),
+                        "Amend",
+                        vec![backup::BackedUpRef { name: amended_ref.clone(), old: replaced, new: Some(out.new_head.clone()) }],
+                    )
+                    .await?;
+                    save_backup(&ctx, &nb);
+                    b = Some(nb);
+                }
+                // R-161: a post-commit hook (or another tool) moved the branch
+                // past the amend. The backup's `new` must be the amend itself,
+                // so Undo sees the ref moved and refuses instead of dropping
+                // that later commit too.
+                if out.head_moved_after_commit.is_some() {
+                    if let Some(b) = b.as_mut() {
+                        for r in b.refs.iter_mut().filter(|r| r.name == amended_ref) {
+                            r.new = Some(out.new_head.clone());
+                        }
+                        save_backup(&ctx, b);
+                    }
+                }
                 // R-48: another tool committed mid-amend, so the amend replaced
                 // its commit rather than the one backed up. Undo must restore
                 // the commit that was actually replaced, or not be offered.
@@ -558,7 +719,7 @@ impl Engine {
                                 &ctx.runner,
                                 ctx.wd(),
                                 "Amend",
-                                vec![backup::BackedUpRef { name: branch_ref, old: Some(x.clone()), new: Some(out.new_head.clone()) }],
+                                vec![backup::BackedUpRef { name: amended_ref, old: Some(x.clone()), new: Some(out.new_head.clone()) }],
                             )
                             .await?;
                             save_backup(&ctx, &nb);
@@ -580,16 +741,19 @@ impl Engine {
                         }
                         rs.draft = (String::new(), String::new());
                         rs.message_restore = Some((String::new(), String::new(), nonce));
+                        // R-161: `new_head` is the commit gh-rustop made, even when a
+                        // post-commit hook moved HEAD past it; Undo is then
+                        // shown as unavailable rather than aimed at the later commit.
+                        let moved = out.head_moved_after_commit.is_some();
                         rs.undo = match (&backup, amend) {
-                            (Some(b), _) => Some(UndoBanner::Rewrite { backup_id: b.id.clone(), label: "Amended the last commit".into(), moved_ref: None }),
+                            (Some(b), _) => Some(UndoBanner::Rewrite {
+                                backup_id: b.id.clone(),
+                                label: "Amended the last commit".into(),
+                                moved_ref: moved.then(|| out.head_ref.as_deref().map(short_ref).unwrap_or("HEAD").to_string()),
+                            }),
                             // An amend whose replaced commit is unknown: no Undo (R-48).
                             (None, true) => None,
-                            (None, false) => Some(UndoBanner::Commit {
-                                summary: summary2.clone(),
-                                oid: out.new_head.clone(),
-                                branch: out.head_ref.clone(),
-                                moved: false,
-                            }),
+                            (None, false) => Some(UndoBanner::Commit { summary: summary2.clone(), oid: out.new_head.clone(), branch: out.head_ref.clone(), moved }),
                         };
                     }
                     if amend && e.is_current(repo_id) {
@@ -805,27 +969,27 @@ async fn backup_files(ctx: &OpCtx, root: &Path, files: &[String], index_paths: &
 async fn save_discard_files(ctx: &OpCtx, folder: &Path, files: &[String], index_paths: &[String]) -> Result<Vec<String>, GitError> {
     let mut saved = Vec::new();
     let mut worktree_copies = HashMap::new();
+    // R-152: every step walks the path without following links, on both
+    // sides, so a parent folder swapped for a link can't redirect the copy.
+    let unsafe_path = |f: &str| GitError::new(GitErrorKind::InvalidArgument, format!("Couldn't safely back up '{f}'. Check its parent folders."));
     for f in files {
-        let src = url::join_lexical_inside(ctx.wd(), f)
-            .ok_or_else(|| GitError::new(GitErrorKind::InvalidArgument, format!("Couldn't safely back up '{f}'. Check its parent folders.")))?;
-        let meta = match std::fs::symlink_metadata(&src) {
-            Ok(meta) => meta,
-            Err(err) if err.kind() == ErrorKind::NotFound => continue,
+        if url::validate_local_relpath(f).is_none() {
+            return Err(unsafe_path(f));
+        }
+        let is_link = match url::entry_kind_lexical_inside(ctx.wd(), f) {
+            Ok(Some(url::EntryKind::File)) => false,
+            Ok(Some(url::EntryKind::Symlink { .. })) => true,
+            Ok(Some(_) | None) => continue,
+            // A parent that's a file or link: nothing is at this path inside
+            // the worktree. That parent either blocks the discard (checked
+            // before) or is discarded itself and backed up as its own entry.
+            Err(err) if err.kind() == ErrorKind::InvalidInput => continue,
             Err(err) => return Err(err.into()),
         };
-        let is_link = url::is_link_or_reparse_point(&meta);
-        if !meta.is_file() && !is_link {
-            continue;
-        }
-        let dst = folder.join(f);
-        if let Some(p) = dst.parent() {
-            std::fs::create_dir_all(p)?;
-        }
-        if is_link {
-            url::copy_symlink(&src, &dst)?;
-        } else {
-            std::fs::copy(&src, &dst)?;
-        }
+        url::copy_entry_lexical_inside(ctx.wd(), f, folder, f).map_err(|err| match err.kind() {
+            ErrorKind::InvalidInput => unsafe_path(f),
+            _ => GitError::from(err),
+        })?;
         worktree_copies.insert(f.as_str(), is_link);
         saved.push(f.clone());
     }
@@ -851,7 +1015,7 @@ async fn save_discard_files(ctx: &OpCtx, folder: &Path, files: &[String], index_
         let blob = ctx.runner.cmd(ctx.wd()).args(["cat-file", "blob", oid]).run().await?.stdout;
         let name = match worktree_copies.get(path) {
             None => path.to_string(),
-            Some(false) if std::fs::read(folder.join(path))? == blob => continue,
+            Some(false) if read_lexical_inside(folder, path)? == blob => continue,
             Some(_) => format!("{path}.staged"),
         };
         saved.push(write_discard_blob(folder, &name, &blob)?);
@@ -859,25 +1023,32 @@ async fn save_discard_files(ctx: &OpCtx, folder: &Path, files: &[String], index_
     Ok(saved)
 }
 
+/// Reads a file inside `root` without following links (R-152).
+fn read_lexical_inside(root: &Path, rel: &str) -> Result<Vec<u8>, GitError> {
+    let mut buf = Vec::new();
+    url::open_file_lexical_inside(root, rel)?.read_to_end(&mut buf)?;
+    Ok(buf)
+}
+
+/// Writes a staged blob into the backup folder under `name`, or the first
+/// free `name.<n>` (a worktree file or link may already have the .staged
+/// suffix). The folder is gh-rustop's own; the write still never follows a
+/// link (R-152).
 fn write_discard_blob(folder: &Path, name: &str, blob: &[u8]) -> Result<String, GitError> {
-    let dst = url::join_lexical_inside(folder, name).ok_or_else(|| GitError::other(format!("Couldn't safely back up '{name}'.")))?;
-    if let Some(parent) = dst.parent() {
-        std::fs::create_dir_all(parent)?;
-    }
-    // A worktree file or link may already have the .staged suffix.
     let mut candidate = name.to_string();
     let mut suffix = 1;
     loop {
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(folder.join(&candidate)) {
-            Ok(mut file) => {
-                file.write_all(blob)?;
+        match url::entry_kind_lexical_inside(folder, &candidate) {
+            Ok(None) => {
+                url::write_file_lexical_inside(folder, &candidate, blob, false)
+                    .map_err(|err| GitError::other(format!("Couldn't safely back up '{name}': {err}")))?;
                 return Ok(candidate);
             }
-            Err(err) if err.kind() == ErrorKind::AlreadyExists => {
+            Ok(Some(_)) => {
                 candidate = format!("{name}.{suffix}");
                 suffix += 1;
             }
-            Err(err) => return Err(err.into()),
+            Err(err) => return Err(GitError::other(format!("Couldn't safely back up '{name}': {err}"))),
         }
     }
 }
@@ -947,6 +1118,14 @@ async fn undo_backup_op(ctx: &OpCtx, b: &Backup, restore: bool, dirty: bool) -> 
             ));
         }
     }
+    // R-146: these restores re-sync index entries, which would clear the
+    // conflict stages of an operation in progress.
+    if matches!(b.action.as_str(), "Amend" | "Undo commit") {
+        let unmerged = !ctx.runner.cmd(ctx.wd()).args(["ls-files", "-u", "-z"]).run().await?.stdout.is_empty();
+        if conflict::detect_operation(&ctx.paths, unmerged, None).is_some() {
+            return Err(GitError::new(GitErrorKind::InvalidArgument, "Finish or abort the operation in progress before restoring this backup."));
+        }
+    }
     let names: Vec<String> = b.refs.iter().map(|r| r.name.clone()).collect();
     let action = b.action.clone();
     let label = format!("Undo {}", b.action.to_lowercase());
@@ -970,13 +1149,21 @@ async fn undo_backup_op(ctx: &OpCtx, b: &Backup, restore: bool, dirty: bool) -> 
                     // `reset --keep` can't run without a HEAD. Recreate the
                     // ref (only if it's still absent), then match the index
                     // for the restored commit's paths only, so unrelated
-                    // staged files stay staged.
+                    // staged files stay staged. R-146: a path staged since
+                    // (in the index, unlike after the undo) keeps that
+                    // staged content too.
                     "Undo commit" if commit::rev_parse_opt(&ctx.runner, ctx.wd(), "HEAD").await?.is_none() => {
-                        ctx.runner.cmd(ctx.wd()).args(["update-ref", "-m", "gh-rustop: restore commit", &r.name, old, ""]).run().await?;
                         let out = ctx.runner.cmd(ctx.wd()).args(["ls-tree", "-r", "-z", "--name-only", "--full-tree", old]).run().await?;
                         let paths: Vec<String> =
                             out.stdout.split(|b| *b == 0).filter(|s| !s.is_empty()).map(|s| String::from_utf8_lossy(s).into_owned()).collect();
-                        commit::sync_index(&ctx.runner, ctx.wd(), &paths).await?;
+                        // R-144: all or nothing. A held index lock fails
+                        // before the ref moves; a failed sync moves it back.
+                        ensure_index_unlocked(ctx)?;
+                        ctx.runner.cmd(ctx.wd()).args(["update-ref", "-m", "gh-rustop: restore commit", &r.name, old, ""]).run().await?;
+                        if let Err(e) = commit::sync_index_matching(&ctx.runner, ctx.wd(), None, Some("HEAD"), &paths).await {
+                            let back = ctx.runner.cmd(ctx.wd()).args(["update-ref", "-m", "gh-rustop: restore failed", "-d", &r.name, old]).run().await;
+                            return Err(rolled_back(e, back, &r.name, None));
+                        }
                     }
                     // The undone changes are still in the working tree, so
                     // `reset --keep` would refuse; move the ref back and
@@ -984,17 +1171,32 @@ async fn undo_backup_op(ctx: &OpCtx, b: &Backup, restore: bool, dirty: bool) -> 
                     // R-27: diff against the live HEAD, not the recorded
                     // `new`, so paths from commits made since are re-synced
                     // too (and a missing `new` can't break it).
+                    // R-146: only paths whose index entry still matches that
+                    // HEAD are re-synced; content staged independently (in
+                    // neither commit nor the working tree) stays staged.
                     "Amend" | "Undo commit" => {
+                        let live_head = commit::rev_parse_opt(&ctx.runner, ctx.wd(), "HEAD").await?;
+                        let Some(live) = live_head.as_deref() else {
+                            return Err(GitError::new(GitErrorKind::HeadMoved, "HEAD has no commit any more, so this backup can't be restored here."));
+                        };
                         let out = ctx
                             .runner
                             .cmd(ctx.wd())
-                            .args(["diff", "--name-only", "-z", "--no-renames", "--ignore-submodules=none", old, "HEAD", "--"])
+                            .args(["diff", "--name-only", "-z", "--no-renames", "--ignore-submodules=none", old, live, "--"])
                             .run()
                             .await?;
                         let paths: Vec<String> =
                             out.stdout.split(|b| *b == 0).filter(|s| !s.is_empty()).map(|s| String::from_utf8_lossy(s).into_owned()).collect();
+                        ensure_index_unlocked(ctx)?;
                         ops::reset(&ctx.runner, ctx.wd(), ops::ResetMode::Soft, old).await?;
-                        commit::sync_index(&ctx.runner, ctx.wd(), &paths).await?;
+                        if let Err(e) = commit::sync_index_matching(&ctx.runner, ctx.wd(), live_head.as_deref(), Some("HEAD"), &paths).await {
+                            let mut cmd = ctx.runner.cmd(ctx.wd()).args(["update-ref", "-m", "gh-rustop: restore failed"]);
+                            if r.name == "HEAD" {
+                                cmd = cmd.arg("--no-deref");
+                            }
+                            let back = cmd.arg(&r.name).arg(live).arg(old).run().await;
+                            return Err(rolled_back(e, back, &r.name, Some(live)));
+                        }
                     }
                     "Reset to here" => ops::reset(&ctx.runner, ctx.wd(), ops::ResetMode::Mixed, old).await?,
                     _ => {
@@ -1028,6 +1230,31 @@ async fn undo_backup_op(ctx: &OpCtx, b: &Backup, restore: bool, dirty: bool) -> 
     })
     .await?;
     Ok(if restore { format!("Restored the backup from {}", b.action.to_lowercase()) } else { format!("Undid {}", b.action.to_lowercase()) })
+}
+
+/// Fails while another process holds the index lock, before a restore moves
+/// anything (R-144).
+fn ensure_index_unlocked(ctx: &OpCtx) -> Result<(), GitError> {
+    if ctx.paths.git_dir.join("index.lock").exists() {
+        return Err(GitError::new(GitErrorKind::IndexLocked, gh_rustop_git::errors::friendly_message(GitErrorKind::IndexLocked)));
+    }
+    Ok(())
+}
+
+/// The error of an index sync that failed after a restore moved `refname`,
+/// saying so if moving it back (compare-and-swap) failed too.
+fn rolled_back(e: GitError, back: Result<gh_rustop_git::runner::GitOutput, GitError>, refname: &str, was: Option<&str>) -> GitError {
+    match back {
+        Ok(_) => e,
+        Err(re) => {
+            tracing::warn!(error = %re.message, "couldn't move the ref back after a failed restore");
+            let was = match was {
+                Some(w) => format!("its previous commit is {w}"),
+                None => "it didn't exist before".to_string(),
+            };
+            GitError::new(e.kind, format!("{} {} was moved but couldn't be put back; {was}.", e.message, short_ref(refname)))
+        }
+    }
 }
 
 fn short_ref(r: &str) -> &str {
@@ -1120,7 +1347,7 @@ mod tests {
         let ctx = test_ctx(tmp.path());
         let b = backup::create(&ctx.runner, ctx.wd(), "Rebase", &["refs/heads/main".to_string()]).await.unwrap();
         save_backup(&ctx, &b);
-        set_pending_backup(&ctx.store, ctx.repo_id, Some(&PendingBackup { id: b.id.clone(), op_kind: "rebase".into() }));
+        set_pending_backup(&ctx.store, ctx.repo_id, Some(&PendingBackup { id: b.id.clone(), op_kind: "rebase".into(), fingerprint: Some("fp-1".into()) }));
         let msgs = ctx.paths.git_dir.join("gh-rustop-rebase-test");
         std::fs::create_dir_all(&msgs).unwrap();
         set_rebase_messages_dir(&ctx.store, ctx.repo_id, Some(&msgs));
@@ -1128,15 +1355,15 @@ mod tests {
         git(tmp.path(), &["commit", "-q", "-am", "second"]);
 
         let stash = OperationKind::StashApply { stash_oid: "0".repeat(40), pop: false };
-        assert!(finish_paused_operation(&ctx, &stash, false).await.is_none());
+        assert!(finish_paused_operation(&ctx, &stash, false, Some("fp-1")).await.is_none());
         assert_eq!(pending_backup(&ctx.store, ctx.repo_id).map(|p| p.id), Some(b.id.clone()), "a stash apply must not take the rebase's backup");
         assert_eq!(load_backup(&ctx, &b.id).unwrap().refs[0].new, None);
         assert_eq!(rebase_messages_dir(&ctx.store, ctx.repo_id).as_deref(), Some(msgs.as_path()));
         assert!(msgs.is_dir());
-        assert!(finish_paused_operation(&ctx, &OperationKind::SquashMerge, false).await.is_none());
+        assert!(finish_paused_operation(&ctx, &OperationKind::SquashMerge, false, Some("fp-1")).await.is_none());
         assert!(pending_backup(&ctx.store, ctx.repo_id).is_some());
 
-        let done = finish_paused_operation(&ctx, &rebase_op(), false).await.expect("the rebase's backup is completed");
+        let done = finish_paused_operation(&ctx, &rebase_op(), false, Some("fp-1")).await.expect("the rebase's backup is completed");
         assert_eq!(done.id, b.id);
         assert_eq!(done.refs[0].new.as_deref(), Some(git(tmp.path(), &["rev-parse", "HEAD"]).as_str()));
         assert!(pending_backup(&ctx.store, ctx.repo_id).is_none());
@@ -1152,7 +1379,7 @@ mod tests {
         let ctx = test_ctx(tmp.path());
         let b = backup::create(&ctx.runner, ctx.wd(), "Cherry-pick", &["refs/heads/main".to_string()]).await.unwrap();
         save_backup(&ctx, &b);
-        set_pending_backup(&ctx.store, ctx.repo_id, Some(&PendingBackup { id: b.id.clone(), op_kind: "cherry-pick".into() }));
+        set_pending_backup(&ctx.store, ctx.repo_id, Some(&PendingBackup { id: b.id.clone(), op_kind: "cherry-pick".into(), fingerprint: None }));
         let msgs = ctx.paths.git_dir.join("gh-rustop-rebase-stale");
         std::fs::create_dir_all(&msgs).unwrap();
         set_rebase_messages_dir(&ctx.store, ctx.repo_id, Some(&msgs));
@@ -1167,6 +1394,37 @@ mod tests {
         assert!(has_pending_metadata(&ctx.store, ctx.repo_id));
         reconcile_pending(&ctx).await;
         assert!(!has_pending_metadata(&ctx.store, ctx.repo_id));
+    }
+
+    // R-153: a pending backup of the same kind but another instance (a rebase
+    // aborted outside gh-rustop, then another one started) is never completed
+    // with the later rebase's result; it's forgotten, keeping its old values.
+    #[tokio::test]
+    async fn pending_backup_of_another_instance_is_not_finalized() {
+        let tmp = tempfile::tempdir().unwrap();
+        let ctx = test_ctx(tmp.path());
+        let b = backup::create(&ctx.runner, ctx.wd(), "Rebase", &["refs/heads/main".to_string()]).await.unwrap();
+        save_backup(&ctx, &b);
+        set_pending_backup(&ctx.store, ctx.repo_id, Some(&PendingBackup { id: b.id.clone(), op_kind: "rebase".into(), fingerprint: Some("first".into()) }));
+        std::fs::write(tmp.path().join("a.txt"), "b\n").unwrap();
+        git(tmp.path(), &["commit", "-q", "-am", "second"]);
+        assert!(finish_paused_operation(&ctx, &rebase_op(), false, Some("second")).await.is_none());
+        assert!(pending_backup(&ctx.store, ctx.repo_id).is_none(), "the stale record is forgotten");
+        let kept = load_backup(&ctx, &b.id).expect("the stale backup stays restorable");
+        assert_eq!(kept.refs[0].new, None, "the later rebase's result is never recorded on it");
+        // Legacy rows without a fingerprint never match either.
+        set_pending_backup(&ctx.store, ctx.repo_id, Some(&PendingBackup { id: b.id.clone(), op_kind: "rebase".into(), fingerprint: None }));
+        assert!(finish_paused_operation(&ctx, &rebase_op(), false, Some("second")).await.is_none());
+        assert_eq!(load_backup(&ctx, &b.id).unwrap().refs[0].new, None);
+    }
+
+    // R-153: old database rows (no fingerprint field) still parse.
+    #[test]
+    fn pending_records_without_fingerprint_parse() {
+        let p: PendingBackup = serde_json::from_str(r#"{"id":"x","op_kind":"rebase"}"#).unwrap();
+        assert_eq!(p.fingerprint, None);
+        let m: PendingRebaseMessages = serde_json::from_str(r#"{"dir":"/tmp/x"}"#).unwrap();
+        assert_eq!(m.fingerprint, None);
     }
 
     // R-26: an operation that changed nothing leaves no backup and no Undo.

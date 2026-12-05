@@ -9,6 +9,7 @@ pub mod keychain;
 pub mod launch;
 pub mod logbuf;
 pub mod redact;
+pub mod safe_fs;
 pub mod scheme;
 pub mod url;
 mod win_sec;

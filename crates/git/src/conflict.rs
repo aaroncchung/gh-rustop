@@ -111,6 +111,72 @@ pub fn detect_operation(paths: &RepoPaths, has_unmerged: bool, saved: Option<&Op
     None
 }
 
+/// The file gh-rustop writes into a rebase's state folder
+/// (`rebase-merge`/`rebase-apply`) to tell its own rebase from a later one
+/// with the same commits. Git removes it with the folder.
+pub const REBASE_TOKEN_FILE: &str = "gh-rustop-op-id";
+
+fn rebase_state_dir(paths: &RepoPaths) -> Option<std::path::PathBuf> {
+    ["rebase-merge", "rebase-apply"].iter().map(|d| paths.git_dir.join(d)).find(|d| d.is_dir() && !d.join("applying").exists())
+}
+
+/// A fresh random token for [`write_rebase_token`].
+pub fn new_operation_token() -> String {
+    use rand::RngExt;
+    let n: u128 = rand::rng().random();
+    format!("{n:032x}")
+}
+
+/// Marks the rebase in progress as gh-rustop's with `token` (R-153). Fails
+/// when no rebase is in progress.
+pub fn write_rebase_token(paths: &RepoPaths, token: &str) -> std::io::Result<()> {
+    let dir = rebase_state_dir(paths).ok_or_else(|| std::io::Error::new(std::io::ErrorKind::NotFound, "no rebase in progress"))?;
+    std::fs::write(dir.join(REBASE_TOKEN_FILE), format!("{token}\n"))
+}
+
+/// The token [`write_rebase_token`] wrote into the rebase in progress.
+pub fn read_rebase_token(paths: &RepoPaths) -> Option<String> {
+    read_trim(&rebase_state_dir(paths)?.join(REBASE_TOKEN_FILE))
+}
+
+/// FNV-1a, stable across Rust versions (fingerprints are saved).
+fn fnv1a(data: &[u8]) -> u64 {
+    data.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x0000_0100_0000_01b3))
+}
+
+/// Identifies one paused operation instance, so saved messages and backups
+/// recorded for it aren't applied to a different operation of the same
+/// kind started later (R-153). None when the operation isn't (or is no
+/// longer) in progress, or for [`OperationKind::Unknown`].
+///
+/// - Rebase: `orig-head`, `onto` and `head-name` from the state folder, plus
+///   the [`write_rebase_token`] token when there is one (so the exact same
+///   rebase aborted and restarted elsewhere still differs).
+/// - Merge / cherry-pick / revert: `MERGE_HEAD` / `CHERRY_PICK_HEAD` /
+///   `REVERT_HEAD`.
+/// - Squash merge: a hash of `SQUASH_MSG`.
+/// - Stash apply: the stash commit and whether it's a pop.
+pub fn operation_fingerprint(paths: &RepoPaths, op: &OperationKind) -> Option<String> {
+    let g = &paths.git_dir;
+    match op {
+        OperationKind::Rebase { .. } => rebase_fingerprint(paths),
+        OperationKind::Merge { .. } => read_trim(&g.join("MERGE_HEAD")).map(|h| format!("merge:{}", h.split_whitespace().collect::<Vec<_>>().join(","))),
+        OperationKind::CherryPick { .. } => read_trim(&g.join("CHERRY_PICK_HEAD")).map(|h| format!("cherry-pick:{h}")),
+        OperationKind::Revert { .. } => read_trim(&g.join("REVERT_HEAD")).map(|h| format!("revert:{h}")),
+        OperationKind::SquashMerge => std::fs::read(g.join("SQUASH_MSG")).ok().map(|m| format!("squash:{:016x}:{}", fnv1a(&m), m.len())),
+        OperationKind::StashApply { stash_oid, pop } => Some(format!("stash:{stash_oid}:{}", if *pop { "pop" } else { "apply" })),
+        OperationKind::Unknown => None,
+    }
+}
+
+/// [`operation_fingerprint`] of the rebase in progress, if any.
+pub fn rebase_fingerprint(paths: &RepoPaths) -> Option<String> {
+    let dir = rebase_state_dir(paths)?;
+    let kind = dir.file_name()?.to_string_lossy().into_owned();
+    let field = |name: &str| read_trim(&dir.join(name)).unwrap_or_default();
+    Some(format!("rebase:{kind}:{}:{}:{}:{}", field("orig-head"), field("onto"), field("head-name"), field(REBASE_TOKEN_FILE)))
+}
+
 /// Reads `SQUASH_MSG` with Git's comment lines removed.
 pub fn read_squash_msg(paths: &RepoPaths, comment_char: &str) -> Option<String> {
     let s = std::fs::read_to_string(paths.git_dir.join("SQUASH_MSG")).ok()?;

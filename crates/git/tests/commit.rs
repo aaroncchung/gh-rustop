@@ -21,7 +21,7 @@ fn select(d: &diff::FileDiff, pred: impl Fn(&str, LineKind) -> bool) -> Selectio
 }
 
 fn req(files: Vec<FileSelection>, msg: &str) -> CommitRequest {
-    CommitRequest { files, message: msg.into(), amend: false, co_authors: vec![] }
+    CommitRequest { files, message: msg.into(), amend: false, co_authors: vec![], expected_symref: None }
 }
 
 fn all(path: &str) -> FileSelection {
@@ -203,6 +203,7 @@ async fn hook_that_stages_extra_files_is_synced() {
     f.write("a.txt", "a2\n");
     let out = commit::create_commit(&f.runner, &f.paths, &req(vec![all("a.txt")], "hooked")).await.unwrap();
     assert!(out.committed_paths.contains(&"generated.txt".to_string()));
+    assert_eq!(out.head_moved_after_commit, None);
     assert_eq!(f.show("HEAD:generated.txt").await, b"generated\n");
     let st = status::status(&f.runner, f.wd()).await.unwrap();
     assert!(st.files.is_empty(), "everything committed and synced: {:?}", st.files);
@@ -647,4 +648,393 @@ async fn undo_refuses_during_merge() {
     assert!(err.message.contains("operation in progress"), "{}", err.message);
     assert_eq!(f.head().await, ours.new_head);
     assert!(f.paths.git_dir.join("MERGE_HEAD").exists());
+}
+
+// ------------------------------------------------------------------
+// Phase 3.5 fixes.
+
+#[cfg(unix)]
+fn make_executable(p: &std::path::Path) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o755)).unwrap();
+}
+#[cfg(not(unix))]
+fn make_executable(_: &std::path::Path) {}
+
+fn write_hook(f: &Fixture, name: &str, body: &str) {
+    let hook = f.paths.git_dir.join("hooks").join(name);
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, body).unwrap();
+    make_executable(&hook);
+}
+
+/// A `git` wrapper that runs `before` (sh) right before any command whose
+/// arguments contain `pattern`, once `marker` exists (then removes it), and
+/// `after` right after it.
+#[cfg(unix)]
+fn wrapped_git(dir: &std::path::Path, marker: &std::path::Path, pattern: &str, before: &str, after: &str) -> std::path::PathBuf {
+    let real = String::from_utf8(std::process::Command::new("sh").args(["-c", "command -v git"]).output().unwrap().stdout).unwrap().trim().to_string();
+    let p = dir.join(format!("wrapped-git-{}", std::process::id()));
+    let m = marker.display();
+    std::fs::write(
+        &p,
+        format!(
+            r#"#!/bin/sh
+case " $* " in
+  *"{pattern}"*)
+    if [ -f "{m}" ]; then
+      rm -f "{m}"
+      GIT="{real}"
+      {before}
+      "{real}" "$@"
+      rc=$?
+      {after}
+      exit $rc
+    fi
+    ;;
+esac
+exec "{real}" "$@"
+"#
+        ),
+    )
+    .unwrap();
+    make_executable(&p);
+    for _ in 0..100 {
+        match std::process::Command::new(&p).arg("--version").output() {
+            Err(e) if e.raw_os_error() == Some(26) => std::thread::sleep(std::time::Duration::from_millis(20)),
+            _ => break,
+        }
+    }
+    p
+}
+
+// R-142: content staged after the commit (different from both the commit
+// and the working tree) survives Undo; unchanged paths are unstaged.
+#[tokio::test]
+async fn undo_keeps_content_staged_after_the_commit() {
+    let f = Fixture::new().await;
+    f.write("a.txt", "a1\n");
+    f.write("b.txt", "b1\n");
+    let first = f.commit_all("first").await;
+    f.write("a.txt", "a2\n");
+    f.write("b.txt", "b2\n");
+    let out = commit::create_commit(&f.runner, &f.paths, &req(vec![all("a.txt"), all("b.txt")], "second")).await.unwrap();
+    f.write("a.txt", "a3\n");
+    f.git(&["add", "a.txt"]).await;
+    f.write("a.txt", "a4\n");
+    let staged_blob = f.git(&["rev-parse", ":a.txt"]).await.trim().to_string();
+    commit::undo_last_commit(&f.runner, &f.paths, &out.new_head, out.head_ref.as_deref()).await.unwrap();
+    assert_eq!(f.head().await, first);
+    assert_eq!(f.git(&["rev-parse", ":a.txt"]).await.trim(), staged_blob, "staged a3 was lost");
+    assert_eq!(f.show(":b.txt").await, b"b1\n", "b.txt is unstaged back to the parent");
+    assert_eq!(f.read("a.txt"), b"a4\n");
+}
+
+#[tokio::test]
+async fn sync_index_matching_skips_changed_and_unmerged_paths() {
+    let f = Fixture::new().await;
+    f.write("a.txt", "a\n");
+    f.write("b.txt", "b\n");
+    f.write("c.txt", "c\n");
+    let base = f.commit_all("base").await;
+    f.git(&["checkout", "-q", "-b", "side"]).await;
+    f.write("c.txt", "side\n");
+    f.commit_all("side").await;
+    f.git(&["checkout", "-q", "main"]).await;
+    f.write("a.txt", "a2\n");
+    f.write("b.txt", "b2\n");
+    f.write("c.txt", "main\n");
+    let tip = f.commit_all("tip").await;
+    let r = f.runner.cmd(f.wd()).args(["merge", "side"]).ok_codes(&[0, 1]).run().await.unwrap();
+    assert_eq!(r.exit_code, 1);
+    f.write("b.txt", "b3\n");
+    f.git(&["add", "b.txt"]).await;
+    let paths: Vec<String> = ["a.txt", "b.txt", "c.txt"].map(String::from).to_vec();
+    let kept = commit::sync_index_matching(&f.runner, f.wd(), Some(&tip), Some(&base), &paths).await.unwrap();
+    assert_eq!(kept, vec!["b.txt".to_string(), "c.txt".to_string()]);
+    assert_eq!(f.show(":a.txt").await, b"a\n");
+    assert_eq!(f.show(":b.txt").await, b"b3\n");
+    assert!(!f.git(&["ls-files", "-u", "--", "c.txt"]).await.trim().is_empty(), "conflict stages were touched");
+}
+
+// R-143: a merge started after the plan (HEAD unmoved) makes apply refuse
+// without touching the ref or the conflict stages.
+#[tokio::test]
+async fn apply_undo_refuses_when_merge_started_after_plan() {
+    let f = Fixture::new().await;
+    f.write("a.txt", "a\n");
+    f.commit_all("first").await;
+    f.git(&["checkout", "-q", "-b", "side"]).await;
+    f.write("a.txt", "side\n");
+    f.commit_all("side").await;
+    f.git(&["checkout", "-q", "main"]).await;
+    f.write("a.txt", "main\n");
+    let ours = f.commit_all("ours").await;
+    let plan = commit::plan_undo(&f.runner, &f.paths, &ours, Some("refs/heads/main")).await.unwrap();
+    let r = f.runner.cmd(f.wd()).args(["merge", "side"]).ok_codes(&[0, 1]).run().await.unwrap();
+    assert_eq!(r.exit_code, 1);
+    let err = commit::apply_undo(&f.runner, &f.paths, &plan).await.unwrap_err();
+    assert_eq!(err.kind, GitErrorKind::InvalidArgument);
+    assert_eq!(f.head().await, ours);
+    assert!(f.paths.git_dir.join("MERGE_HEAD").exists());
+    assert!(!f.git(&["ls-files", "-u"]).await.trim().is_empty());
+}
+
+// R-144: a held index.lock fails Undo before the branch moves.
+#[tokio::test]
+async fn undo_fails_fast_when_index_locked() {
+    let f = Fixture::new().await;
+    f.write("a.txt", "a\n");
+    f.commit_all("first").await;
+    f.write("a.txt", "a2\n");
+    let ours = f.commit_all("ours").await;
+    std::fs::write(f.paths.git_dir.join("index.lock"), b"").unwrap();
+    let err = commit::undo_last_commit(&f.runner, &f.paths, &ours, Some("refs/heads/main")).await.unwrap_err();
+    assert_eq!(err.kind, GitErrorKind::IndexLocked);
+    assert_eq!(f.head().await, ours);
+}
+
+// R-144: when the index sync fails after the ref moved (a lock taken in
+// between), the branch is moved back before the error is returned.
+#[cfg(unix)]
+#[tokio::test]
+async fn undo_rolls_back_the_branch_when_index_sync_fails() {
+    for root in [false, true] {
+        let f = Fixture::new().await;
+        f.write("a.txt", "a\n");
+        let mut ours = f.commit_all("first").await;
+        if !root {
+            f.write("a.txt", "a2\n");
+            ours = f.commit_all("ours").await;
+        }
+        let marker = f.home.path().join("lock-after-update-ref");
+        let lock = f.paths.git_dir.join("index.lock");
+        let git = wrapped_git(f.home.path(), &marker, " update-ref ", "", &format!("touch '{}'", lock.display()));
+        let runner = common::isolated_runner_with(&git, f.home.path());
+        std::fs::write(&marker, "").unwrap();
+        let err = commit::undo_last_commit(&runner, &f.paths, &ours, Some("refs/heads/main")).await.unwrap_err();
+        assert!(lock.exists(), "the wrapper didn't run");
+        assert_eq!(err.kind, GitErrorKind::IndexLocked, "{err:?}");
+        std::fs::remove_file(&lock).unwrap();
+        assert_eq!(f.head().await, ours, "root={root}: the branch was left rewound");
+        assert_eq!(f.git(&["symbolic-ref", "HEAD"]).await.trim(), "refs/heads/main");
+    }
+}
+
+// R-145: a detached-HEAD Undo never detaches a HEAD another tool attached
+// to a branch at the same commit just before the ref update.
+#[cfg(unix)]
+#[tokio::test]
+async fn detached_undo_does_not_detach_a_reattached_head() {
+    let f = Fixture::new().await;
+    f.write("a.txt", "a\n");
+    f.commit_all("first").await;
+    f.write("a.txt", "a2\n");
+    let second = f.commit_all("second").await;
+    f.git(&["checkout", "-q", "--detach", &second]).await;
+    let marker = f.home.path().join("attach");
+    let git = wrapped_git(f.home.path(), &marker, " update-ref --stdin ", r#""$GIT" symbolic-ref HEAD refs/heads/main"#, "");
+    let runner = common::isolated_runner_with(&git, f.home.path());
+    std::fs::write(&marker, "").unwrap();
+    let err = commit::undo_last_commit(&runner, &f.paths, &second, None).await.unwrap_err();
+    assert!(!marker.exists(), "the wrapper didn't run");
+    assert_eq!(err.kind, GitErrorKind::HeadMoved, "{err:?}");
+    assert_eq!(f.git(&["symbolic-ref", "HEAD"]).await.trim(), "refs/heads/main", "HEAD was detached");
+    assert_eq!(f.head().await, second);
+}
+
+// R-161: a post-commit hook that commits again doesn't make the outcome
+// (and so the Undo banner) point at its commit.
+#[tokio::test]
+async fn post_commit_hook_moving_head_is_reported() {
+    let f = Fixture::new().await;
+    f.write("a.txt", "a\n");
+    let first = f.commit_all("first").await;
+    write_hook(
+        &f,
+        "post-commit",
+        "#!/bin/sh\n[ -n \"$GH_RUSTOP_TEST_IN_HOOK\" ] && exit 0\necho noise\nGH_RUSTOP_TEST_IN_HOOK=1 env -u GIT_INDEX_FILE git commit -q --allow-empty -m hook\n",
+    );
+    f.write("a.txt", "a2\n");
+    let out = commit::create_commit(&f.runner, &f.paths, &req(vec![all("a.txt")], "ours")).await.unwrap();
+    let head = f.head().await;
+    assert_eq!(f.git(&["log", "-1", "--format=%s", &out.new_head]).await.trim(), "ours");
+    assert_eq!(out.head_moved_after_commit.as_deref(), Some(head.as_str()));
+    assert_eq!(f.git(&["rev-parse", "HEAD^"]).await.trim(), out.new_head);
+    assert!(out.warning.is_none(), "{:?}", out.warning);
+    assert_eq!(out.old_head.as_deref(), Some(first.as_str()));
+    let err = commit::undo_last_commit(&f.runner, &f.paths, &out.new_head, out.head_ref.as_deref()).await.unwrap_err();
+    assert_eq!(err.kind, GitErrorKind::HeadMoved);
+}
+
+// R-161: a pre-commit hook that changes what's committed isn't mistaken
+// for HEAD moving afterwards.
+#[tokio::test]
+async fn pre_commit_hook_is_not_a_head_move() {
+    let f = Fixture::new().await;
+    f.write("a.txt", "a\n");
+    f.commit_all("init").await;
+    write_hook(&f, "pre-commit", "#!/bin/sh\necho generated > generated.txt\ngit add generated.txt\n");
+    f.write("a.txt", "a2\n");
+    let out = commit::create_commit(&f.runner, &f.paths, &req(vec![all("a.txt")], "hooked")).await.unwrap();
+    assert_eq!(out.head_moved_after_commit, None);
+    assert_eq!(out.new_head, f.head().await);
+    // Root commit and amend too.
+    let g = Fixture::new().await;
+    g.write("a.txt", "a\n");
+    let out = commit::create_commit(&g.runner, &g.paths, &req(vec![all("a.txt")], "root")).await.unwrap();
+    assert_eq!((out.head_moved_after_commit, out.new_head.clone()), (None, g.head().await));
+    let mut r = req(vec![], "root amended");
+    r.amend = true;
+    let out = commit::create_commit(&g.runner, &g.paths, &r).await.unwrap();
+    assert_eq!((out.head_moved_after_commit, out.new_head.clone()), (None, g.head().await));
+    assert!(out.warning.is_none(), "{:?}", out.warning);
+}
+
+// R-156: a temp index whose owner lock is held is never cleaned up,
+// however old; an unlocked old owner file and its index are.
+#[tokio::test]
+async fn cleanup_skips_locked_temp_indexes_whatever_their_age() {
+    let f = Fixture::new().await;
+    let g = &f.paths.git_dir;
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(7200);
+    let age = |p: &std::path::Path| std::fs::File::options().write(true).open(p).unwrap().set_modified(old).unwrap();
+    let live = g.join(format!("{}live", commit::TEMP_INDEX_PREFIX));
+    std::fs::write(&live, b"index").unwrap();
+    let owner = std::fs::File::create(g.join(format!("{}live.owner", commit::TEMP_INDEX_PREFIX))).unwrap();
+    owner.lock().unwrap();
+    age(&live);
+    age(&g.join(format!("{}live.owner", commit::TEMP_INDEX_PREFIX)));
+    let dead = g.join(format!("{}dead", commit::TEMP_INDEX_PREFIX));
+    std::fs::write(&dead, b"index").unwrap();
+    std::fs::write(g.join(format!("{}dead.owner", commit::TEMP_INDEX_PREFIX)), b"").unwrap();
+    age(&dead);
+    age(&g.join(format!("{}dead.owner", commit::TEMP_INDEX_PREFIX)));
+    commit::cleanup_temp_indexes(g);
+    assert!(live.exists(), "a locked temp index was deleted");
+    assert!(!dead.exists() && !g.join(format!("{}dead.owner", commit::TEMP_INDEX_PREFIX)).exists(), "an orphaned temp index was kept");
+    drop(owner);
+    // A child process forked by a parallel test can hold a copy of the
+    // locked descriptor until it execs, so allow a few tries.
+    for _ in 0..50 {
+        commit::cleanup_temp_indexes(g);
+        if !live.exists() {
+            break;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(!live.exists(), "an unlocked stale temp index was kept");
+}
+
+// R-142/R-146: undoing a commit that deleted `a` keeps a separately staged
+// `a/x` (resetting `a` back to a file would have dropped it).
+#[tokio::test]
+async fn undo_keeps_staged_path_below_a_deleted_file() {
+    let f = Fixture::new().await;
+    f.write("a", "file\n");
+    f.write("b.txt", "b\n");
+    let first = f.commit_all("first").await;
+    std::fs::remove_file(f.wd().join("a")).unwrap();
+    let out = commit::create_commit(&f.runner, &f.paths, &req(vec![all("a")], "delete a")).await.unwrap();
+    f.write("a/x", "staged\n");
+    f.git(&["add", "a/x"]).await;
+    f.write("a/x", "working\n");
+    let staged_blob = f.git(&["rev-parse", ":a/x"]).await.trim().to_string();
+    commit::undo_last_commit(&f.runner, &f.paths, &out.new_head, out.head_ref.as_deref()).await.unwrap();
+    assert_eq!(f.head().await, first);
+    assert_eq!(f.git(&["rev-parse", ":a/x"]).await.trim(), staged_blob, "staged a/x was lost");
+    assert_eq!(f.read("a/x"), b"working\n");
+    // The other direction: `a/x` committed, `a` staged in its place.
+    let paths = vec!["a/x".to_string(), "b.txt".to_string()];
+    let kept = commit::sync_index_matching(&f.runner, f.wd(), Some(&first), Some(&first), &paths).await.unwrap();
+    assert_eq!(kept, vec!["a/x".to_string()]);
+}
+
+// R-161: the summary's abbreviated hash is never resolved as a name, so a
+// branch named like it can't stand in for the commit.
+#[tokio::test]
+async fn ref_named_like_the_abbreviated_hash_is_ignored() {
+    let f = Fixture::new().await;
+    f.git(&["config", "core.abbrev", "7"]).await;
+    f.write("a.txt", "a\n");
+    let first = f.commit_all("first").await;
+    f.write("a.txt", "a2\n");
+    let ours = commit::create_commit(&f.runner, &f.paths, &req(vec![all("a.txt")], "ours")).await.unwrap().new_head;
+    // Same tree, parent, message and dates: the commit is made again.
+    f.git(&["reset", "-q", "--soft", &first]).await;
+    f.git(&["branch", &ours[..7], &first]).await;
+    let out = commit::create_commit(&f.runner, &f.paths, &req(vec![all("a.txt")], "ours")).await.unwrap();
+    assert_eq!(out.new_head, ours);
+    assert_eq!(out.head_moved_after_commit, None);
+    assert!(out.pending_sync.is_none());
+}
+
+// R-161: a post-commit hook that switches to another branch at the same
+// commit leaves `head_ref` on the branch committed to, marks HEAD as moved
+// and leaves the index unsynced.
+#[tokio::test]
+async fn post_commit_hook_switching_branch_at_same_commit() {
+    let f = Fixture::new().await;
+    f.write("a.txt", "a\n");
+    f.commit_all("first").await;
+    write_hook(&f, "post-commit", "#!/bin/sh\nenv -u GIT_INDEX_FILE git checkout -q -b other\n");
+    f.write("a.txt", "a2\n");
+    let out = commit::create_commit(&f.runner, &f.paths, &req(vec![all("a.txt")], "ours")).await.unwrap();
+    assert_eq!(f.git(&["symbolic-ref", "HEAD"]).await.trim(), "refs/heads/other");
+    assert_eq!(out.head_ref.as_deref(), Some("refs/heads/main"));
+    assert_eq!(f.git(&["rev-parse", "refs/heads/main"]).await.trim(), out.new_head);
+    assert_eq!(out.head_moved_after_commit.as_deref(), Some(out.new_head.as_str()));
+    let (pending, _) = out.pending_sync.clone().expect("the index sync is left for a retry");
+    assert_eq!(pending.new_head, out.new_head);
+    let err = commit::undo_last_commit(&f.runner, &f.paths, &out.new_head, out.head_ref.as_deref()).await.unwrap_err();
+    assert_eq!(err.kind, GitErrorKind::HeadMoved);
+}
+
+// R-160: a pre-commit hook's switch to a branch at the same commit makes the
+// commit land there, and `head_ref` says so.
+#[tokio::test]
+async fn pre_commit_hook_switching_branch_reports_the_branch_committed_to() {
+    let f = Fixture::new().await;
+    f.write("a.txt", "a\n");
+    let first = f.commit_all("first").await;
+    write_hook(&f, "pre-commit", "#!/bin/sh\nenv -u GIT_INDEX_FILE git checkout -q -b other\n");
+    f.write("a.txt", "a2\n");
+    let out = commit::create_commit(&f.runner, &f.paths, &req(vec![all("a.txt")], "ours")).await.unwrap();
+    assert_eq!(f.git(&["rev-parse", "refs/heads/main"]).await.trim(), first);
+    assert_eq!(f.git(&["rev-parse", "refs/heads/other"]).await.trim(), out.new_head);
+    assert_eq!(out.head_ref.as_deref(), Some("refs/heads/other"));
+    assert_eq!(out.head_moved_after_commit, None);
+}
+
+// R-160: `expected_symref` is checked right before `git commit`.
+#[tokio::test]
+async fn commit_refuses_when_branch_differs_from_expected() {
+    let f = Fixture::new().await;
+    f.write("a.txt", "a\n");
+    let first = f.commit_all("first").await;
+    f.write("a.txt", "a2\n");
+    let mut r = req(vec![all("a.txt")], "ours");
+    r.expected_symref = Some(Some("refs/heads/other".into()));
+    let err = commit::create_commit(&f.runner, &f.paths, &r).await.unwrap_err();
+    assert_eq!(err.kind, GitErrorKind::HeadMoved);
+    assert_eq!(f.head().await, first);
+    r.expected_symref = Some(Some("refs/heads/main".into()));
+    let out = commit::create_commit(&f.runner, &f.paths, &r).await.unwrap();
+    assert_eq!(out.new_head, f.head().await);
+}
+
+// R-161: a hook that deletes the branch doesn't turn a made commit into an
+// error.
+#[tokio::test]
+async fn post_commit_hook_deleting_the_branch_still_reports_the_commit() {
+    let f = Fixture::new().await;
+    f.write("a.txt", "a\n");
+    f.commit_all("first").await;
+    write_hook(&f, "post-commit", "#!/bin/sh\ngit update-ref -d refs/heads/main\n");
+    f.write("a.txt", "a2\n");
+    let out = commit::create_commit(&f.runner, &f.paths, &req(vec![all("a.txt")], "ours")).await.unwrap();
+    assert_eq!(f.git(&["log", "-1", "--format=%s", &out.new_head]).await.trim(), "ours");
+    assert_eq!(out.head_moved_after_commit.as_deref(), Some(""));
+    assert_eq!(out.head_ref.as_deref(), Some("refs/heads/main"));
+    assert!(out.pending_sync.is_some());
 }

@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use gh_rustop_git::errors::{GitError, GitErrorKind};
-use gh_rustop_git::{ops, refs};
+use gh_rustop_git::{commit, ops, refs};
 use gh_rustop_github::{ApiError, CheckState, Conditional, DevicePoll, GitHub, PullRequest};
 use gh_rustop_platform::ipc::HelperPermissions;
 use gh_rustop_platform::{keychain, launch, url};
@@ -542,11 +542,11 @@ impl Engine {
             HelperPermissions { credential: true, askpass: true, editor: false },
             move |ctx| async move {
                 let wd = ctx.wd().to_path_buf();
-                match (pr.is_cross_repository, fork) {
+                let target = match (pr.is_cross_repository, fork) {
                     (false, _) => {
                         ops::fetch_refspec(&ctx.runner, &wd, &base_remote, &format!("+refs/heads/{0}:refs/remotes/{base_remote}/{0}", pr.head_ref), &net)
                             .await?;
-                        Ok(SwitchTarget::Track(local2, format!("refs/remotes/{base_remote}/{}", pr.head_ref)))
+                        SwitchTarget::Track(local2, format!("refs/remotes/{base_remote}/{}", pr.head_ref))
                     }
                     (true, Some((remote, fork_url))) => {
                         let remotes = refs::remotes(&ctx.paths).unwrap_or_default();
@@ -555,23 +555,104 @@ impl Engine {
                         }
                         let _ = store.touch_fork_remote(ctx.repo_id, &remote);
                         ops::fetch_refspec(&ctx.runner, &wd, &remote, &format!("+refs/heads/{0}:refs/remotes/{remote}/{0}", pr.head_ref), &net).await?;
-                        Ok(SwitchTarget::Track(local2, format!("refs/remotes/{remote}/{}", pr.head_ref)))
+                        SwitchTarget::Track(local2, format!("refs/remotes/{remote}/{}", pr.head_ref))
                     }
                     (true, None) => {
                         // Deleted fork: read-only from refs/pull/<n>/head, no upstream.
                         // Never force over an existing local branch (R-13).
                         crate::links::fetch_pull_head_into(&ctx, &base_remote, number, &local2, &net).await?;
-                        Ok(SwitchTarget::Branch(local2))
+                        SwitchTarget::Branch(local2)
                     }
-                }
+                };
+                // What was fetched, so a background checkout can check the
+                // ref still points there (R-157).
+                let fetched_ref = match &target {
+                    SwitchTarget::Track(_, remote_ref) => remote_ref.clone(),
+                    SwitchTarget::Branch(b) => format!("refs/heads/{b}"),
+                    _ => String::new(),
+                };
+                let fetched = commit::rev_parse_opt(&ctx.runner, &wd, &format!("{fetched_ref}^{{commit}}")).await?;
+                Ok((target, fetched, ctx.paths.clone()))
             },
             move |e, repo_id, r| match r {
-                Ok(target) => {
+                Ok((target, fetched, paths)) => {
                     if e.is_current(repo_id) {
                         e.switch_to(target, None);
+                    } else if e.state.repo_entry(repo_id).is_none() {
+                        // R-157: removed from the list while fetching.
+                        tracing::info!(repo_id, "dropped a pull request checkout for a removed repo");
+                    } else {
+                        // R-157: the user switched repos meanwhile. Finish on
+                        // this repo, never the one selected now.
+                        e.switch_unselected_repo(repo_id, paths, target, fetched, number);
                     }
                 }
                 Err(err) => e.network_error(repo_id, title, &err),
+            },
+        );
+    }
+
+    /// Checks out a fetched pull request's branch in `repo_id`, a repo that
+    /// isn't selected any more (R-157). Only when its working tree has no
+    /// uncommitted changes and nothing is in progress, since nobody is there
+    /// to answer the usual questions; otherwise it says where the branch is.
+    ///
+    /// Only while the fetched ref still points at `fetched`, and never over
+    /// an ignored file in the way (`--no-overwrite-ignore`).
+    pub(crate) fn switch_unselected_repo(
+        &mut self,
+        repo_id: RepoId,
+        paths: gh_rustop_git::RepoPaths,
+        target: SwitchTarget,
+        fetched: Option<String>,
+        number: u64,
+    ) {
+        let (SwitchTarget::Branch(local) | SwitchTarget::Track(local, _)) = &target else { return };
+        let local = local.clone();
+        let name = self.state.repo_entry(repo_id).map(|r| r.record.name.clone()).unwrap_or_else(|| "the other repository".into());
+        let ctx = crate::controller::OpCtx { runner: self.runner.clone(), paths, store: self.store.clone(), repo_id, exe: self.exe.clone() };
+        let key = crate::controller::QueueKey::Repo(ctx.paths.common_dir.clone());
+        self.repo_common_dirs.insert(repo_id, ctx.paths.common_dir.clone());
+        self.enqueue_write(
+            key,
+            Some(repo_id),
+            Some(&format!("Checking out pull request #{number}")),
+            async move {
+                let wd = ctx.wd();
+                let unmerged = !ctx.runner.cmd(wd).args(["ls-files", "-u", "-z"]).run().await?.stdout.is_empty();
+                let saved: Option<gh_rustop_git::conflict::OperationKind> = ctx.store.operation(repo_id).ok().flatten();
+                if gh_rustop_git::conflict::detect_operation(&ctx.paths, unmerged, saved.as_ref()).is_some() {
+                    return Ok(false);
+                }
+                let dirty = !ctx.runner.cmd(wd).args(["status", "--porcelain", "-z", "--untracked-files=no", "--ignore-submodules=none"]).run().await?.stdout.is_empty();
+                if dirty {
+                    return Ok(false);
+                }
+                let (refname, track) = match &target {
+                    SwitchTarget::Track(local, remote_ref) => (remote_ref.clone(), Some((local.as_str(), remote_ref.as_str()))),
+                    SwitchTarget::Branch(b) => (format!("refs/heads/{b}"), None),
+                    _ => return Ok(false),
+                };
+                let now = commit::rev_parse_opt(&ctx.runner, wd, &format!("{refname}^{{commit}}")).await?;
+                if fetched.is_none() || now != fetched {
+                    return Err(GitError::new(
+                        GitErrorKind::HeadMoved,
+                        format!("{} changed after it was fetched, so it wasn't checked out.", refname.trim_start_matches("refs/heads/").trim_start_matches("refs/remotes/")),
+                    ));
+                }
+                match track {
+                    Some((local, remote_ref)) => ops::checkout_keep_ignored(&ctx.runner, wd, local, Some(remote_ref)).await?,
+                    None => ops::checkout_keep_ignored(&ctx.runner, wd, refname.trim_start_matches("refs/heads/"), None).await?,
+                }
+                Ok::<_, GitError>(true)
+            },
+            move |e, r| match r {
+                Ok(true) => e.toast(format!("Checked out pull request #{number} in {name}")),
+                Ok(false) => e.notice(
+                    format!("Pull request #{number} was fetched into {local} in {name}, but not checked out because that repository has uncommitted changes or an operation in progress."),
+                    vec![],
+                ),
+                Err(err) => e.repo_error(repo_id, "Couldn't check out the pull request", &err),
             },
         );
     }

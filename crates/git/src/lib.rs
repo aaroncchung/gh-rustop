@@ -6,6 +6,7 @@ pub mod commit;
 pub mod conflict;
 pub mod diff;
 pub mod errors;
+mod fs_safe;
 pub mod guard;
 pub mod history;
 pub mod ops;

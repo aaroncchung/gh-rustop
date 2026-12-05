@@ -253,25 +253,38 @@ impl Engine {
         let Ok(up) = ObjectId::from_hex(upstream_oid.as_bytes()) else { return };
         let paths = r.paths.clone();
         let repo_id = r.id;
-        self.spawn_blocking(
-            move || {
-                let ids = history::commits_between(&paths, up, head, 50).unwrap_or_default();
-                let repo = paths.open_gix().ok();
-                ids.into_iter()
-                    .map(|id| {
-                        let s = repo.as_ref().and_then(|r| history::commit_info_of(r, id).ok()).map(|c| c.summary).unwrap_or_default();
-                        (id.to_string(), s)
-                    })
-                    .collect::<Vec<_>>()
+        let runner = self.runner.clone();
+        let remote2 = remote.clone();
+        self.spawn(
+            async move {
+                // R-148: pin where the push goes, not just the remote's name.
+                let push_urls = ops::remote_push_urls(&runner, &paths.workdir, &remote2).await?;
+                let overwritten = tokio::task::spawn_blocking(move || {
+                    let ids = history::commits_between(&paths, up, head, 50).unwrap_or_default();
+                    let repo = paths.open_gix().ok();
+                    ids.into_iter()
+                        .map(|id| {
+                            let s = repo.as_ref().and_then(|r| history::commit_info_of(r, id).ok()).map(|c| c.summary).unwrap_or_default();
+                            (id.to_string(), s)
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await
+                .map_err(crate::controller::other)?;
+                Ok::<_, GitError>((push_urls, overwritten))
             },
-            move |e, overwritten| {
+            move |e, r| {
                 if !e.is_current(repo_id) {
                     return;
                 }
+                let (push_urls, overwritten) = match r {
+                    Ok(v) => v,
+                    Err(err) => return e.repo_error(repo_id, "Couldn't force push", &err),
+                };
                 if e.state.settings.behaviour.confirm_force_push || !overwritten.is_empty() {
-                    e.set_prompt(Prompt::ForcePush { branch, local_oid, remote, remote_branch, upstream_oid, overwritten }, Some(repo_id));
+                    e.set_prompt(Prompt::ForcePush { branch, local_oid, remote, remote_branch, upstream_oid, push_urls, overwritten }, Some(repo_id));
                 } else {
-                    e.force_push(ForcePushTarget { branch, local_oid, remote, remote_branch, upstream_oid });
+                    e.force_push(ForcePushTarget { branch, local_oid, remote, remote_branch, upstream_oid, push_urls });
                 }
             },
         );
@@ -282,7 +295,7 @@ impl Engine {
     /// the confirmation listed.
     pub fn force_push(&mut self, t: ForcePushTarget) {
         let Some(r) = self.repo() else { return };
-        let ForcePushTarget { branch, local_oid, remote, remote_branch: up_branch, upstream_oid: expected } = t;
+        let ForcePushTarget { branch, local_oid, remote, remote_branch: up_branch, upstream_oid: expected, push_urls } = t;
         // R-30: refuse if HEAD moved to another branch since the confirmation.
         if r.current_branch() != Some(branch.as_str()) {
             self.error_text("Couldn't force push", &format!("You switched away from {branch} since confirming. Force push it again from that branch."), None);
@@ -316,14 +329,15 @@ impl Engine {
                         format!("{local} has new commits since confirming. Force push it again to review what it overwrites."),
                     ));
                 }
-                let live_remote = ops::config_get(&ctx.runner, ctx.wd(), None, &format!("branch.{local}.remote")).await?;
-                let live_merge = ops::config_get(&ctx.runner, ctx.wd(), None, &format!("branch.{local}.merge")).await?;
-                if live_remote.as_deref() != Some(remote.as_str()) || live_merge.as_deref() != Some(format!("refs/heads/{up_branch}").as_str()) {
+                // The upstream as Git resolves it (the first `merge` value, R-149).
+                if ops::branch_upstream(&ctx.runner, ctx.wd(), &local).await? != Some((remote.clone(), up_branch.clone())) {
                     return Err(GitError::new(
                         GitErrorKind::InvalidArgument,
                         format!("The upstream of {local} changed since confirming. Force push it again."),
                     ));
                 }
+                // R-148: the remote's push URL is part of what was confirmed.
+                crate::branches::check_push_urls(&ctx, &remote, Some(&push_urls), "Force push it again to review.").await?;
                 // Keep the overwritten remote commits reachable (§9.3).
                 let b = backup::create_with_values(
                     &ctx.runner,

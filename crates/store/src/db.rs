@@ -3,12 +3,12 @@
 use std::path::{Path, PathBuf};
 
 use parking_lot::Mutex;
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize, de::DeserializeOwned};
 
 use crate::guard::assert_not_ui_thread;
 
-const MIGRATIONS: &[&str] = &[include_str!("../migrations/0001_initial.sql")];
+const MIGRATIONS: &[&str] = &[include_str!("../migrations/0001_initial.sql"), include_str!("../migrations/0002_repo_id_sequence.sql")];
 
 pub type RepoId = i64;
 
@@ -108,12 +108,29 @@ impl Store {
         let p = path.to_string_lossy().into_owned();
         let keys = remote_keys.join(";");
         self.with(|c| {
-            c.execute(
-                "INSERT INTO repos(path, name, group_name, remote_keys, added_at) VALUES (?1, ?2, ?3, ?4, ?5)
-                 ON CONFLICT(path) DO UPDATE SET name = excluded.name, group_name = excluded.group_name, remote_keys = excluded.remote_keys",
-                params![p, name, group, keys, now()],
-            )?;
-            c.query_row("SELECT id FROM repos WHERE path = ?1", [&p], |r| r.get(0))
+            let tx = Transaction::new_unchecked(c, TransactionBehavior::Immediate)?;
+            let existing_id = tx
+                .query_row("UPDATE repos SET name = ?2, group_name = ?3, remote_keys = ?4 WHERE path = ?1 RETURNING id", params![p, name, group, keys], |r| {
+                    r.get(0)
+                })
+                .optional()?;
+            let id = if let Some(id) = existing_id {
+                id
+            } else {
+                let next_id: RepoId = tx.query_row(
+                    "SELECT MAX(COALESCE((SELECT value FROM sequences WHERE name = 'repos'), 0), COALESCE((SELECT MAX(id) FROM repos), 0)) + 1",
+                    [],
+                    |r| r.get(0),
+                )?;
+                tx.execute("INSERT INTO sequences(name, value) VALUES ('repos', ?1) ON CONFLICT(name) DO UPDATE SET value = excluded.value", [next_id])?;
+                tx.execute(
+                    "INSERT INTO repos(id, path, name, group_name, remote_keys, added_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![next_id, p, name, group, keys, now()],
+                )?;
+                next_id
+            };
+            tx.commit()?;
+            Ok(id)
         })
     }
 
@@ -391,6 +408,143 @@ impl Store {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repo_id_is_not_reused_after_removing_only_repo() {
+        let store = Store::open_in_memory().unwrap();
+        let first = store.add_repo(Path::new("/r/a"), "a", None, &[]).unwrap();
+        assert_eq!(first, 1);
+        store.remove_repo(first).unwrap();
+        assert_eq!(store.add_repo(Path::new("/r/b"), "b", None, &[]).unwrap(), 2);
+    }
+
+    // R-155: removing a path and adding the very same path back gives it a
+    // new id, so late work for the removed row can't land on the new one.
+    #[test]
+    fn readding_the_same_path_after_removal_gets_a_new_id() {
+        let store = Store::open_in_memory().unwrap();
+        let first = store.add_repo(Path::new("/r/a"), "a", None, &[]).unwrap();
+        store.remove_repo(first).unwrap();
+        let again = store.add_repo(Path::new("/r/a"), "a", None, &[]).unwrap();
+        assert!(again > first, "re-added /r/a got id {again}, not newer than {first}");
+        assert_eq!(store.repo_by_path(Path::new("/r/a")).unwrap().map(|r| r.id), Some(again));
+    }
+
+    #[test]
+    fn repo_id_is_not_reused_after_removing_newest_repo() {
+        let store = Store::open_in_memory().unwrap();
+        assert_eq!(store.add_repo(Path::new("/r/a"), "a", None, &[]).unwrap(), 1);
+        let newest = store.add_repo(Path::new("/r/b"), "b", None, &[]).unwrap();
+        assert_eq!(newest, 2);
+        store.remove_repo(newest).unwrap();
+        assert_eq!(store.add_repo(Path::new("/r/c"), "c", None, &[]).unwrap(), 3);
+    }
+
+    #[test]
+    fn repo_id_sequence_survives_reopening_an_empty_database() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("store.db");
+        let store = Store::open(&db).unwrap();
+        let first = store.add_repo(Path::new("/r/a"), "a", None, &[]).unwrap();
+        let newest = store.add_repo(Path::new("/r/b"), "b", None, &[]).unwrap();
+        store.remove_repo(first).unwrap();
+        store.remove_repo(newest).unwrap();
+        drop(store);
+
+        let store = Store::open(&db).unwrap();
+        assert!(store.repos().unwrap().is_empty());
+        assert_eq!(store.add_repo(Path::new("/r/c"), "c", None, &[]).unwrap(), newest + 1);
+    }
+
+    #[test]
+    fn readding_repo_updates_metadata_without_allocating_an_id() {
+        let store = Store::open_in_memory().unwrap();
+        let path = Path::new("/r/a");
+        let id = store.add_repo(path, "a", None, &[]).unwrap();
+        assert_eq!(id, 1);
+        store.with(|c| c.execute("UPDATE repos SET added_at = 10, last_opened = 20 WHERE id = ?1", [id])).unwrap();
+
+        let remote_keys = vec!["github.com/owner/a".to_owned(), "github.com/fork/a".to_owned()];
+        assert_eq!(store.add_repo(path, "updated", Some("owner"), &remote_keys).unwrap(), id);
+        let repo = store.repo_by_path(path).unwrap().unwrap();
+        assert_eq!(repo.id, id);
+        assert_eq!(repo.name, "updated");
+        assert_eq!(repo.group.as_deref(), Some("owner"));
+        assert_eq!(repo.remote_keys, remote_keys);
+        assert_eq!(repo.added_at, 10);
+        assert_eq!(repo.last_opened, Some(20));
+        assert_eq!(store.add_repo(Path::new("/r/b"), "b", None, &[]).unwrap(), 2);
+    }
+
+    #[test]
+    fn migration_seeds_repo_id_sequence_from_v1_repos() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("store.db");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(MIGRATIONS[0]).unwrap();
+        conn.pragma_update(None, "user_version", 1).unwrap();
+        conn.execute_batch("INSERT INTO repos(id, path, name, added_at) VALUES (3, '/r/a', 'a', 0), (7, '/r/b', 'b', 0)").unwrap();
+        drop(conn);
+
+        let store = Store::open(&db).unwrap();
+        let version: i64 = store.with(|c| c.pragma_query_value(None, "user_version", |r| r.get(0))).unwrap();
+        assert_eq!(version, 2);
+        let ids: Vec<_> = store.repos().unwrap().into_iter().map(|repo| repo.id).collect();
+        assert_eq!(ids, [3, 7]);
+        store.remove_repo(7).unwrap();
+        assert_eq!(store.add_repo(Path::new("/r/c"), "c", None, &[]).unwrap(), 8);
+    }
+
+    #[test]
+    fn missing_repo_id_sequence_is_recreated_above_existing_ids() {
+        let store = Store::open_in_memory().unwrap();
+        assert_eq!(store.add_repo(Path::new("/r/a"), "a", None, &[]).unwrap(), 1);
+        store.with(|c| c.execute("DELETE FROM sequences WHERE name = 'repos'", [])).unwrap();
+
+        let id = store.add_repo(Path::new("/r/b"), "b", None, &[]).unwrap();
+        assert_eq!(id, 2);
+        store.remove_repo(id).unwrap();
+        assert_eq!(store.add_repo(Path::new("/r/c"), "c", None, &[]).unwrap(), 3);
+    }
+
+    #[test]
+    fn failed_repo_insert_rolls_back_id_allocation() {
+        let store = Store::open_in_memory().unwrap();
+        assert_eq!(store.add_repo(Path::new("/r/a"), "a", None, &[]).unwrap(), 1);
+        store
+            .with(|c| {
+                c.execute_batch(
+                    "CREATE TRIGGER reject_repo BEFORE INSERT ON repos WHEN NEW.path = '/r/b'
+                     BEGIN SELECT RAISE(ABORT, 'test insert failure'); END;",
+                )
+            })
+            .unwrap();
+
+        assert!(store.add_repo(Path::new("/r/b"), "b", None, &[]).is_err());
+        assert!(store.repo_by_path(Path::new("/r/b")).unwrap().is_none());
+        assert_eq!(store.add_repo(Path::new("/r/c"), "c", None, &[]).unwrap(), 2);
+    }
+
+    #[test]
+    fn concurrent_repo_additions_allocate_distinct_ids() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = dir.path().join("store.db");
+        let first = Store::open(&db).unwrap();
+        let second = Store::open(&db).unwrap();
+        let start = std::sync::Barrier::new(2);
+
+        let mut ids = std::thread::scope(|scope| {
+            let a = scope.spawn(|| {
+                start.wait();
+                first.add_repo(Path::new("/r/a"), "a", None, &[]).unwrap()
+            });
+            start.wait();
+            let b = second.add_repo(Path::new("/r/b"), "b", None, &[]).unwrap();
+            [a.join().unwrap(), b]
+        });
+        ids.sort_unstable();
+        assert_eq!(ids, [1, 2]);
+    }
 
     #[test]
     fn repos_and_records() {

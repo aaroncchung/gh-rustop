@@ -38,6 +38,8 @@ pub struct AppView {
     pub field_b: Entity<InputState>,
     pub field_c: Entity<InputState>,
     pub modal: Modal,
+    /// The repo a repo-scoped modal was opened for (R-159).
+    pub(crate) modal_repo: Option<gh_rustop_state::store::RepoId>,
     pub modal_index: usize,
     pub sidebar_open: bool,
     pub amend: bool,
@@ -194,6 +196,7 @@ impl AppView {
             field_b,
             field_c,
             modal: Modal::None,
+            modal_repo: None,
             modal_index: 0,
             sidebar_open: true,
             amend: false,
@@ -239,6 +242,12 @@ impl AppView {
     fn on_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let new = self.ctrl.snapshot();
         let old = std::mem::replace(&mut self.state, new);
+        // R-159: a dialog for one repo never stays open over another.
+        if self.modal_repo.is_some() && self.modal_repo != self.state.selected {
+            self.modal = Modal::None;
+            self.modal_repo = None;
+            self.focus.focus(window);
+        }
         if old.account.user.is_none() && self.state.account.user.is_some() && matches!(self.modal, Modal::SignIn) {
             self.close_modal(window, cx);
         }

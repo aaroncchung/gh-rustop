@@ -63,12 +63,60 @@ pub enum Modal {
     CoAuthors,
 }
 
+impl Modal {
+    /// Modals that act on the repo selected when they opened (R-159). They
+    /// close when the selection changes, and their actions are sent as
+    /// [`Action::ForRepo`] so the controller drops them for any other repo.
+    /// Recover stays global: it lists every repo's discards and each restore
+    /// names its own repo.
+    pub fn is_repo_scoped(&self) -> bool {
+        match self {
+            Modal::Branches(_)
+            | Modal::CherryPickTo { .. }
+            | Modal::CoAuthors
+            | Modal::CreateBranch { .. }
+            | Modal::RenameBranch { .. }
+            | Modal::DeleteBranch { .. }
+            | Modal::CreateTag { .. }
+            | Modal::Reword { .. }
+            | Modal::Squash { .. }
+            | Modal::Publish
+            | Modal::ConfirmDiscard { .. }
+            | Modal::ConfirmDiscardLines { .. }
+            | Modal::ConfirmDropStash { .. }
+            | Modal::ConfirmAbort
+            | Modal::ConfirmReset { .. }
+            | Modal::Backups
+            | Modal::Stashes
+            | Modal::Checks { .. } => true,
+            Modal::None
+            | Modal::Palette
+            | Modal::RepoSwitcher
+            | Modal::Clone
+            | Modal::CreateRepo
+            | Modal::Settings
+            | Modal::SignIn
+            | Modal::OpenUrl
+            | Modal::ConfirmTrustFolder { .. }
+            | Modal::ConfirmRemoveRepo { .. }
+            | Modal::Recover => false,
+        }
+    }
+}
+
 type Cmd = Box<dyn Fn(&mut AppView, &mut Window, &mut Context<AppView>)>;
 
 pub const SETTINGS_SECTIONS: &[&str] = &["Accounts", "Git", "Integrations", "Appearance", "Behaviour", "Diffs", "Advanced"];
 
 impl AppView {
     pub fn open_modal(&mut self, m: Modal, window: &mut Window, cx: &mut Context<Self>) {
+        // R-159: a repo-scoped modal belongs to the repo selected now.
+        if m.is_repo_scoped() {
+            let Some(id) = self.state.selected else { return };
+            self.modal_repo = Some(id);
+        } else {
+            self.modal_repo = None;
+        }
         self.modal_index = 0;
         self.flag = false;
         let clear = |s: &Entity<gpui_component::input::InputState>, v: &str, window: &mut Window, cx: &mut Context<Self>| {
@@ -156,13 +204,28 @@ impl AppView {
     pub fn close_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if !matches!(self.modal, Modal::None) {
             self.modal = Modal::None;
+            self.modal_repo = None;
         } else if self.state.prompt.is_some() {
-            self.send(Action::DismissPrompt);
+            self.send_prompt(Action::DismissPrompt);
         } else if self.state.clone.as_ref().is_some_and(|c| !c.running) {
             self.send(Action::CloseCloneDialog);
         }
         self.focus.focus(window);
         cx.notify();
+    }
+
+    /// Sends the answer to the prompt on screen, bound to that prompt and the
+    /// selected repo: dropped if either changed before it arrives (R-159).
+    pub(crate) fn send_prompt(&self, action: Action) {
+        self.send(Action::ForPrompt { prompt_id: self.state.prompt_id, repo_id: self.state.selected, action: Box::new(action) });
+    }
+
+    /// Sends an action from a repo-scoped modal, bound to the repo the modal
+    /// opened for; nothing is sent once another repo is selected (R-159).
+    pub(crate) fn send_modal_repo_action(&self, action: Action) {
+        if let Some(a) = scoped_action(self.modal_repo, self.state.selected, action) {
+            self.send(a);
+        }
     }
 
     fn commit_message_of(&self, oid: &str) -> Option<(String, String)> {
@@ -387,12 +450,12 @@ impl AppView {
                     Some((name, _, _)) => {
                         let name = name.clone();
                         match mode {
-                            BranchMode::Switch => self.send(Action::SwitchBranch(name)),
-                            BranchMode::Merge => self.send(Action::MergeBranch { branch: name, squash: false }),
-                            BranchMode::Squash => self.send(Action::MergeBranch { branch: name, squash: true }),
-                            BranchMode::Rebase => self.send(Action::RebaseOnto(name)),
+                            BranchMode::Switch => self.send_modal_repo_action(Action::SwitchBranch(name)),
+                            BranchMode::Merge => self.send_modal_repo_action(Action::MergeBranch { branch: name, squash: false }),
+                            BranchMode::Squash => self.send_modal_repo_action(Action::MergeBranch { branch: name, squash: true }),
+                            BranchMode::Rebase => self.send_modal_repo_action(Action::RebaseOnto(name)),
                             BranchMode::Compare => {
-                                self.send(Action::Compare(Some(name)));
+                                self.send_modal_repo_action(Action::Compare(Some(name)));
                                 self.send(Action::SelectTab(Tab::History));
                             }
                         }
@@ -403,7 +466,7 @@ impl AppView {
             Modal::CherryPickTo { oids } => {
                 let entries = self.branch_entries();
                 match picked.and_then(|i| entries.get(i)).filter(|e| !e.2) {
-                    Some((name, _, _)) => self.send(Action::CherryPickOnto { branch: name.clone(), oids }),
+                    Some((name, _, _)) => self.send_modal_repo_action(Action::CherryPickOnto { branch: name.clone(), oids }),
                     None => close = false,
                 }
             }
@@ -424,8 +487,8 @@ impl AppView {
                     close = false;
                 } else {
                     match start {
-                        Some(oid) => self.send(Action::CreateBranchFrom { name: a, oid, checkout: true }),
-                        None => self.send(Action::CreateBranch { name: a, from_current: from_current || !self.flag }),
+                        Some(oid) => self.send_modal_repo_action(Action::CreateBranchFrom { name: a, oid, checkout: true }),
+                        None => self.send_modal_repo_action(Action::CreateBranch { name: a, from_current: from_current || !self.flag }),
                     }
                 }
             }
@@ -433,15 +496,15 @@ impl AppView {
                 if a.is_empty() || a == old {
                     close = a == old;
                 } else {
-                    self.send(Action::RenameBranch { old, new: a });
+                    self.send_modal_repo_action(Action::RenameBranch { old, new: a });
                 }
             }
-            Modal::DeleteBranch { name, .. } => self.send(Action::DeleteBranch { name, delete_remote: self.flag, force: false }),
+            Modal::DeleteBranch { name, .. } => self.send_modal_repo_action(Action::DeleteBranch { name, delete_remote: self.flag, force: false }),
             Modal::CreateTag { oid } => {
                 if a.is_empty() {
                     close = false;
                 } else {
-                    self.send(Action::CreateTag { name: a, oid });
+                    self.send_modal_repo_action(Action::CreateTag { name: a, oid });
                 }
             }
             Modal::Reword { oid } => {
@@ -449,7 +512,7 @@ impl AppView {
                 if a.is_empty() {
                     close = false;
                 } else {
-                    self.send(Action::RewordCommit { oid, message: msg });
+                    self.send_modal_repo_action(Action::RewordCommit { oid, message: msg });
                 }
             }
             Modal::Squash { target, sources } => {
@@ -457,7 +520,7 @@ impl AppView {
                 if a.is_empty() {
                     close = false;
                 } else {
-                    self.send(Action::SquashCommits { target, sources, message: msg });
+                    self.send_modal_repo_action(Action::SquashCommits { target, sources, message: msg });
                 }
             }
             Modal::CreateRepo => {
@@ -484,7 +547,7 @@ impl AppView {
                 if a.is_empty() {
                     close = false;
                 } else {
-                    self.send(Action::PublishRepo(PublishOptions {
+                    self.send_modal_repo_action(Action::PublishRepo(PublishOptions {
                         name: a,
                         description: self.text(&self.field_c, cx),
                         private: self.publish_private,
@@ -506,16 +569,16 @@ impl AppView {
                     self.send(Action::OpenLink(a));
                 }
             }
-            Modal::ConfirmDiscard { paths } => self.send(Action::DiscardFiles(paths)),
-            Modal::ConfirmDiscardLines { path, lines } => self.send(Action::DiscardSelectedLines { path, lines }),
-            Modal::ConfirmDropStash { oid, .. } => self.send(Action::StashDrop(oid)),
+            Modal::ConfirmDiscard { paths } => self.send_modal_repo_action(Action::DiscardFiles(paths)),
+            Modal::ConfirmDiscardLines { path, lines } => self.send_modal_repo_action(Action::DiscardSelectedLines { path, lines }),
+            Modal::ConfirmDropStash { oid, .. } => self.send_modal_repo_action(Action::StashDrop(oid)),
             Modal::ConfirmTrustFolder { path, banner_id } => {
                 self.send(Action::TrustFolder(path));
                 self.send(Action::DismissError(banner_id));
             }
             Modal::ConfirmRemoveRepo { id, .. } => self.send(Action::RemoveRepo { id, move_to_trash: self.flag }),
-            Modal::ConfirmAbort => self.send(Action::AbortOperation),
-            Modal::ConfirmReset { oid } => self.send(Action::ResetToCommit(oid)),
+            Modal::ConfirmAbort => self.send_modal_repo_action(Action::AbortOperation),
+            Modal::ConfirmReset { oid } => self.send_modal_repo_action(Action::ResetToCommit(oid)),
             Modal::Settings | Modal::Recover | Modal::Backups | Modal::Stashes | Modal::Checks { .. } | Modal::Clone | Modal::None => {}
         }
         if close {
@@ -539,28 +602,30 @@ impl AppView {
         match p {
             Prompt::EditMessage { request_id, .. } => {
                 let m = self.text(&self.body, cx);
-                self.send(Action::AnswerEditor { request_id, message: Some(m) });
+                self.send_prompt(Action::AnswerEditor { request_id, message: Some(m) });
             }
             Prompt::Askpass { request_id, .. } => {
                 let m = self.text(&self.field_a, cx);
-                self.send(Action::AnswerAskpass { request_id, answer: Some(m) });
+                self.send_prompt(Action::AnswerAskpass { request_id, answer: Some(m) });
             }
             Prompt::PrBranchName { number, .. } => {
                 let b = self.text(&self.field_a, cx).trim().to_string();
                 if !b.is_empty() {
-                    self.send(Action::CheckoutPullRequestAs { number, branch: b });
+                    self.send_prompt(Action::CheckoutPullRequestAs { number, branch: b });
                 }
             }
-            Prompt::ForcePush { branch, local_oid, remote, remote_branch, upstream_oid, .. } => {
-                self.send(Action::ForcePush { branch, local_oid, remote, remote_branch, upstream_oid })
+            Prompt::ForcePush { branch, local_oid, remote, remote_branch, upstream_oid, push_urls, .. } => {
+                self.send_prompt(Action::ForcePush { branch, local_oid, remote, remote_branch, upstream_oid, push_urls })
             }
-            Prompt::SwitchWithChanges { target } => self.send(Action::SwitchTo { target, bring_changes: false }),
-            Prompt::PullDiverged => self.send(Action::PullWith { rebase: false, remember: self.flag }),
+            Prompt::SwitchWithChanges { target } => self.send_prompt(Action::SwitchTo { target, bring_changes: false }),
+            Prompt::PullDiverged => self.send_prompt(Action::PullWith { rebase: false, remember: self.flag }),
             Prompt::CloneForLink { request, dest } => {
-                self.send(Action::DismissPrompt);
-                self.send(Action::StartClone { url: request.remote_url.clone(), dest });
+                // Clone first: dismissing changes the prompt id, which would
+                // drop a second answer.
+                self.send_prompt(Action::StartClone { url: request.remote_url.clone(), dest });
+                self.send_prompt(Action::DismissPrompt);
             }
-            _ => self.send(Action::ConfirmPrompt { dont_ask_again: self.flag }),
+            _ => self.send_prompt(Action::ConfirmPrompt { dont_ask_again: self.flag }),
         }
         self.focus.focus(window);
     }
@@ -1176,7 +1241,7 @@ impl AppView {
                             .xsmall()
                             .label("Restore")
                             .tooltip("Put the refs back where they were before")
-                            .on_click(cx.listener(move |this, _, _, _| this.send(Action::RestoreBackup(id.clone())))),
+                            .on_click(cx.listener(move |this, _, _, _| this.send_modal_repo_action(Action::RestoreBackup(id.clone())))),
                     )
             }))
             .into_any_element()
@@ -1212,7 +1277,7 @@ impl AppView {
                         Button::new(("st-apply", i))
                             .xsmall()
                             .label("Apply")
-                            .on_click(cx.listener(move |this, _, _, _| this.send(Action::StashApply { oid: o1.clone(), pop: false }))),
+                            .on_click(cx.listener(move |this, _, _, _| this.send_modal_repo_action(Action::StashApply { oid: o1.clone(), pop: false }))),
                     )
                     .child(
                         Button::new(("st-pop", i))
@@ -1220,7 +1285,7 @@ impl AppView {
                             .primary()
                             .label("Restore")
                             .tooltip("Apply and remove the stash")
-                            .on_click(cx.listener(move |this, _, _, _| this.send(Action::StashApply { oid: o2.clone(), pop: true }))),
+                            .on_click(cx.listener(move |this, _, _, _| this.send_modal_repo_action(Action::StashApply { oid: o2.clone(), pop: true }))),
                     )
                     .child(Button::new(("st-drop", i)).xsmall().danger().label("Drop").tooltip("A backup is kept").on_click(
                         cx.listener(move |this, _, w, cx| this.open_modal(Modal::ConfirmDropStash { oid: o3.clone(), label: drop_label.clone() }, w, cx)),
@@ -1268,7 +1333,7 @@ impl AppView {
                         .label("Re-run failed checks")
                         .disabled(denied)
                         .when(denied, |b| b.tooltip("GitHub didn't allow re-running these checks"))
-                        .on_click(cx.listener(move |this, _, _, _| this.send(Action::RerunFailedChecks(number)))),
+                        .on_click(cx.listener(move |this, _, _, _| this.send_modal_repo_action(Action::RerunFailedChecks(number)))),
                 )
             })
             .child(Button::new("checks-close").primary().label("Close").on_click(cx.listener(|this, _, w, cx| this.close_modal(w, cx))))
@@ -1372,7 +1437,7 @@ impl AppView {
         let muted = cx.theme().muted_foreground;
         let note = move |s: String| div().text_sm().text_color(muted).child(s);
         let cancel = Button::new("prompt-cancel").label("Cancel").on_click(cx.listener(|this, _, w, cx| {
-            this.send(Action::DismissPrompt);
+            this.send_prompt(Action::DismissPrompt);
             this.focus.focus(w);
             cx.notify()
         }));
@@ -1406,12 +1471,12 @@ impl AppView {
                         cancel.into_any_element(),
                         Button::new("leave")
                             .label(format!("Leave them on {cur}"))
-                            .on_click(cx.listener(move |this, _, _, _| this.send(Action::SwitchTo { target: t1.clone(), bring_changes: false })))
+                            .on_click(cx.listener(move |this, _, _, _| this.send_prompt(Action::SwitchTo { target: t1.clone(), bring_changes: false })))
                             .into_any_element(),
                         Button::new("bring")
                             .primary()
                             .label(format!("Bring them to {to}"))
-                            .on_click(cx.listener(move |this, _, _, _| this.send(Action::SwitchTo { target: t2.clone(), bring_changes: true })))
+                            .on_click(cx.listener(move |this, _, _, _| this.send_prompt(Action::SwitchTo { target: t2.clone(), bring_changes: true })))
                             .into_any_element(),
                     ]),
                 )
@@ -1427,12 +1492,12 @@ impl AppView {
                     cancel.into_any_element(),
                     Button::new("pull-merge")
                         .label("Merge")
-                        .on_click(cx.listener(|this, _, _, _| this.send(Action::PullWith { rebase: false, remember: this.flag })))
+                        .on_click(cx.listener(|this, _, _, _| this.send_prompt(Action::PullWith { rebase: false, remember: this.flag })))
                         .into_any_element(),
                     Button::new("pull-rebase")
                         .primary()
                         .label("Rebase")
-                        .on_click(cx.listener(|this, _, _, _| this.send(Action::PullWith { rebase: true, remember: this.flag })))
+                        .on_click(cx.listener(|this, _, _, _| this.send_prompt(Action::PullWith { rebase: true, remember: this.flag })))
                         .into_any_element(),
                 ]),
             ),
@@ -1478,7 +1543,7 @@ impl AppView {
                 row(vec![
                     Button::new("keep")
                         .label(format!("Keep {owner}"))
-                        .on_click(cx.listener(|this, _, _, _| this.send(Action::KeepOtherSchemeOwner)))
+                        .on_click(cx.listener(|this, _, _, _| this.send_prompt(Action::KeepOtherSchemeOwner)))
                         .into_any_element(),
                     ok("Use gh-rustop", cx).into_any_element(),
                 ]),
@@ -1502,7 +1567,7 @@ impl AppView {
                 "This repository is a fork".into(),
                 note(format!("Add the parent repository ({url}) as the \"upstream\" remote, so you can pull its changes?")).into_any_element(),
                 row(vec![
-                    Button::new("no-upstream").label("Not now").on_click(cx.listener(|this, _, _, _| this.send(Action::DismissPrompt))).into_any_element(),
+                    Button::new("no-upstream").label("Not now").on_click(cx.listener(|this, _, _, _| this.send_prompt(Action::DismissPrompt))).into_any_element(),
                     ok("Add upstream", cx).into_any_element(),
                 ]),
             ),
@@ -1525,11 +1590,15 @@ impl AppView {
                 .into_any_element(),
                 row(vec![cancel.into_any_element(), ok("Discard", cx).danger().into_any_element()]),
             ),
-            Prompt::ForceDeleteBranch { name, delete_remote } => (
-                format!("Delete unmerged branch {name}?").into(),
+            Prompt::ForceDeleteBranch(t) => (
+                format!("Delete unmerged branch {}?", t.name).into(),
                 note(format!(
-                    "{name} has commits that aren't merged into its upstream or the current branch. Delete it anyway{}? A backup is kept, so it can be restored from the backups list.",
-                    if *delete_remote { " (and the remote branch)" } else { "" }
+                    "{} has commits that aren't merged into its upstream or the current branch. Delete it anyway{}? A backup is kept, so it can be restored from the backups list.",
+                    t.name,
+                    match (&t.expected_upstream, t.delete_remote) {
+                        (Some((remote, branch)), true) => format!(" (and {branch} on {remote})"),
+                        _ => String::new(),
+                    }
                 ))
                 .into_any_element(),
                 row(vec![cancel.into_any_element(), ok("Delete anyway", cx).danger().into_any_element()]),
@@ -1901,4 +1970,46 @@ impl AppView {
 fn compose_message(summary: &str, body: &str) -> String {
     let body = body.trim_end();
     if body.trim().is_empty() { summary.trim().to_string() } else { format!("{}\n\n{}", summary.trim(), body) }
+}
+
+/// `action` bound to the modal's repo, or None once another repo (or none)
+/// is selected (R-159).
+pub(crate) fn scoped_action(modal_repo: Option<store::RepoId>, selected: Option<store::RepoId>, action: Action) -> Option<Action> {
+    let repo_id = modal_repo?;
+    (selected == Some(repo_id)).then(|| Action::ForRepo { repo_id, action: Box::new(action) })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[::core::prelude::v1::test]
+    fn repo_scoped_modals() {
+        for m in [
+            Modal::Branches(BranchMode::Merge),
+            Modal::DeleteBranch { name: "b".into(), has_remote: true },
+            Modal::ConfirmDiscard { paths: vec!["a".into()] },
+            Modal::ConfirmDiscardLines { path: "a".into(), lines: vec![1] },
+            Modal::ConfirmDropStash { oid: "o".into(), label: "l".into() },
+            Modal::ConfirmReset { oid: "o".into() },
+            Modal::ConfirmAbort,
+            Modal::Backups,
+            Modal::Stashes,
+            Modal::Checks { number: 1 },
+        ] {
+            assert!(m.is_repo_scoped(), "{m:?}");
+        }
+        for m in [Modal::None, Modal::Palette, Modal::RepoSwitcher, Modal::Settings, Modal::Recover, Modal::ConfirmRemoveRepo { id: 1, name: "r".into() }] {
+            assert!(!m.is_repo_scoped(), "{m:?}");
+        }
+    }
+
+    #[::core::prelude::v1::test]
+    fn scoped_action_only_for_the_modal_repo() {
+        let a = Action::DiscardFiles(vec!["a.txt".into()]);
+        assert_eq!(scoped_action(Some(1), Some(1), a.clone()), Some(Action::ForRepo { repo_id: 1, action: Box::new(a.clone()) }));
+        assert_eq!(scoped_action(Some(1), Some(2), a.clone()), None);
+        assert_eq!(scoped_action(Some(1), None, a.clone()), None);
+        assert_eq!(scoped_action(None, Some(1), a), None);
+    }
 }

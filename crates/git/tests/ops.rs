@@ -453,6 +453,227 @@ async fn remote_branch_delete_is_leased() {
     assert!(remote.runner.cmd(remote.wd()).args(["rev-parse", "--verify", "-q", "refs/heads/feature"]).ok_codes(&[0, 1]).run().await.unwrap().exit_code == 1);
 }
 
+// ------------------------------------------------------------------
+// Phase 3.5 fixes.
+
+// R-147: a local branch named exactly like the pinned commit's hash can't
+// take its place in a push.
+#[tokio::test]
+async fn push_of_pinned_oid_ignores_branch_named_like_it() {
+    let remote = Fixture::new().await;
+    remote.write("r.txt", "r\n");
+    remote.commit_all("remote").await;
+    let f = Fixture::new().await;
+    f.write("a.txt", "a\n");
+    let a = f.commit_all("a").await;
+    f.write("a.txt", "b\n");
+    let b = f.commit_all("b").await;
+    f.git(&["branch", &a, &b]).await;
+    f.git(&["remote", "add", "origin", remote.wd().to_str().unwrap()]).await;
+    let opts = ops::PushOptions { source_oid: Some(a.clone()), ..Default::default() };
+    ops::push(&f.runner, f.wd(), "origin", "main", "feature", &opts, None, &[]).await.unwrap();
+    assert_eq!(remote.git(&["rev-parse", "refs/heads/feature"]).await.trim(), a);
+    let bad = ops::PushOptions { source_oid: Some("main".into()), ..Default::default() };
+    assert!(ops::push(&f.runner, f.wd(), "origin", "main", "feature", &bad, None, &[]).await.is_err());
+}
+
+// R-148: every push URL (pushurls win over url) can be pinned.
+#[tokio::test]
+async fn remote_push_urls_reads_every_pushurl() {
+    let f = Fixture::new().await;
+    f.git(&["remote", "add", "origin", "https://example.com/a.git"]).await;
+    assert_eq!(ops::remote_push_urls(&f.runner, f.wd(), "origin").await.unwrap(), vec!["https://example.com/a.git".to_string()]);
+    f.git(&["config", "remote.origin.pushurl", "https://example.com/b.git"]).await;
+    assert_eq!(ops::remote_push_urls(&f.runner, f.wd(), "origin").await.unwrap(), vec!["https://example.com/b.git".to_string()]);
+    f.git(&["config", "--add", "remote.origin.pushurl", "https://example.com/c.git"]).await;
+    f.git(&["config", "--add", "remote.origin.pushurl", "https://example.com/b.git"]).await;
+    assert_eq!(
+        ops::remote_push_urls(&f.runner, f.wd(), "origin").await.unwrap(),
+        vec!["https://example.com/b.git".to_string(), "https://example.com/c.git".to_string()]
+    );
+    assert!(ops::remote_push_urls(&f.runner, f.wd(), "nope").await.unwrap().is_empty());
+}
+
+// R-149: with several `branch.<b>.merge` values, the pinned upstream is the
+// one Git uses (`%(upstream)`), the first.
+#[tokio::test]
+async fn branch_upstream_matches_git_with_several_merge_values() {
+    let f = Fixture::new().await;
+    f.write("a.txt", "a\n");
+    f.commit_all("a").await;
+    f.git(&["branch", "topic"]).await;
+    f.git(&["update-ref", "refs/remotes/origin/first", "HEAD"]).await;
+    f.git(&["update-ref", "refs/remotes/origin/second", "HEAD"]).await;
+    f.git(&["config", "remote.origin.url", "https://example.com/a.git"]).await;
+    f.git(&["config", "remote.origin.fetch", "+refs/heads/*:refs/remotes/origin/*"]).await;
+    f.git(&["config", "branch.topic.remote", "origin"]).await;
+    f.git(&["config", "--add", "branch.topic.merge", "refs/heads/first"]).await;
+    f.git(&["config", "--add", "branch.topic.merge", "refs/heads/second"]).await;
+    let git_says = f.git(&["for-each-ref", "--format=%(upstream)", "refs/heads/topic"]).await;
+    assert_eq!(git_says.trim(), "refs/remotes/origin/first");
+    assert_eq!(ops::branch_upstream(&f.runner, f.wd(), "topic").await.unwrap(), Some(("origin".into(), "first".into())));
+}
+
+// R-149: a branch a bisect will return to can't be deleted, as with
+// `git branch -D`.
+#[tokio::test]
+async fn delete_branch_cas_refuses_a_branch_being_bisected() {
+    let f = Fixture::new().await;
+    f.write("a.txt", "a\n");
+    let a = f.commit_all("a").await;
+    f.write("a.txt", "b\n");
+    f.commit_all("b").await;
+    f.git(&["checkout", "-q", "-b", "topic"]).await;
+    f.write("a.txt", "c\n");
+    let c = f.commit_all("c").await;
+    f.git(&["bisect", "start", &c, &a]).await;
+    assert_eq!(std::fs::read_to_string(f.paths.git_dir.join("BISECT_START")).unwrap().trim(), "topic");
+    let err = ops::delete_branch_cas(&f.runner, f.wd(), "topic", &c).await.unwrap_err();
+    assert!(err.message.contains("checked out"), "{err:?}");
+    assert_eq!(f.git(&["rev-parse", "refs/heads/topic"]).await.trim(), c);
+    f.git(&["bisect", "reset"]).await;
+}
+
+// R-149: upstream is read for pinning, and a forced delete only removes the
+// branch while it's still at the confirmed commit.
+#[tokio::test]
+async fn delete_branch_cas_checks_the_tip() {
+    let f = Fixture::new().await;
+    f.write("a.txt", "a\n");
+    let a = f.commit_all("a").await;
+    f.git(&["checkout", "-q", "-b", "topic"]).await;
+    f.write("a.txt", "b\n");
+    let b = f.commit_all("b").await;
+    f.git(&["checkout", "-q", "main"]).await;
+    assert_eq!(ops::branch_upstream(&f.runner, f.wd(), "topic").await.unwrap(), None);
+    ops::set_upstream(&f.runner, f.wd(), "topic", "origin", "feat/x").await.unwrap();
+    assert_eq!(ops::branch_upstream(&f.runner, f.wd(), "topic").await.unwrap(), Some(("origin".into(), "feat/x".into())));
+    let err = ops::delete_branch_cas(&f.runner, f.wd(), "topic", &a).await.unwrap_err();
+    assert_eq!(err.kind, gh_rustop_git::GitErrorKind::HeadMoved, "{err:?}");
+    assert_eq!(f.git(&["rev-parse", "refs/heads/topic"]).await.trim(), b);
+    let err = ops::delete_branch_cas(&f.runner, f.wd(), "main", &a).await.unwrap_err();
+    assert!(err.message.contains("checked out"), "{err:?}");
+    ops::delete_branch_cas(&f.runner, f.wd(), "topic", &b).await.unwrap();
+    assert!(f.runner.cmd(f.wd()).args(["rev-parse", "--verify", "-q", "refs/heads/topic"]).ok_codes(&[1]).run().await.is_ok());
+    assert_eq!(ops::branch_upstream(&f.runner, f.wd(), "topic").await.unwrap(), None);
+    assert!(f.git(&["config", "--list"]).await.lines().all(|l| !l.starts_with("branch.topic.")));
+}
+
+// R-150: a linked worktree on an unborn branch holds that branch.
+#[tokio::test]
+async fn unborn_branch_in_linked_worktree_is_checked_out_elsewhere() {
+    let f = Fixture::new().await;
+    f.write("a.txt", "a\n");
+    f.commit_all("init").await;
+    let wt = f.home.path().join("orphan wt");
+    f.git(&["worktree", "add", "-q", "--orphan", "-b", "pr/1", wt.to_str().unwrap()]).await;
+    let got = ops::checked_out_elsewhere(&f.runner, f.wd(), "refs/heads/pr/1").await.unwrap().expect("unborn pr/1 not found");
+    assert_eq!(std::fs::canonicalize(got).unwrap(), std::fs::canonicalize(&wt).unwrap());
+    assert!(ops::delete_branch_cas(&f.runner, f.wd(), "pr/1", &"0".repeat(40)).await.is_err());
+}
+
+async fn rename_into_own_folder(f: &Fixture) -> Vec<status::FileChange> {
+    f.write("old", "content\n");
+    f.commit_all("init").await;
+    f.git(&["mv", "old", "tmp"]).await;
+    f.git(&["mv", "tmp", "old-new-tmp"]).await;
+    std::fs::create_dir(f.wd().join("old")).unwrap();
+    f.git(&["mv", "old-new-tmp", "old/new"]).await;
+    let st = status::status(&f.runner, f.wd()).await.unwrap();
+    let files: Vec<_> = st.files.into_iter().filter(|c| c.path == "old/new").collect();
+    assert_eq!(files.len(), 1, "expected a single rename row");
+    assert_eq!(files[0].kind, status::ChangeKind::Renamed);
+    assert_eq!(files[0].old_path.as_deref(), Some("old"));
+    files
+}
+
+// R-151: a staged rename `old` -> `old/new` can be discarded.
+#[tokio::test]
+async fn discard_rename_into_its_own_folder() {
+    let f = Fixture::new().await;
+    let files = rename_into_own_folder(&f).await;
+    ops::check_discard_files(f.wd(), &files, true).unwrap();
+    ops::discard_files(&f.runner, f.wd(), &files, true).await.unwrap();
+    assert_eq!(f.read("old"), b"content\n");
+    assert_eq!(f.git(&["status", "--porcelain"]).await.trim(), "");
+}
+
+// R-151: an unselected file in the folder still blocks the restore.
+#[tokio::test]
+async fn discard_rename_into_folder_with_other_files_is_refused() {
+    let f = Fixture::new().await;
+    let files = rename_into_own_folder(&f).await;
+    f.write("old/keep", "mine\n");
+    assert!(ops::check_discard_files(f.wd(), &files, true).is_err());
+    assert!(ops::discard_files(&f.runner, f.wd(), &files, true).await.is_err());
+    assert_eq!(f.read("old/keep"), b"mine\n");
+    assert_eq!(f.read("old/new"), b"content\n");
+}
+
+// R-162: the preview for exact commits matches the branch-name preview.
+#[tokio::test]
+async fn merge_preview_for_exact_commits() {
+    let f = Fixture::new().await;
+    f.write("a.txt", "base\n");
+    f.commit_all("base").await;
+    f.git(&["checkout", "-q", "-b", "feature"]).await;
+    f.write("a.txt", "feature\n");
+    let feature = f.commit_all("feature").await;
+    f.git(&["checkout", "-q", "main"]).await;
+    f.write("a.txt", "main\n");
+    let main = f.commit_all("main").await;
+    let by_name = ops::merge_preview(&f.runner, f.wd(), "feature").await.unwrap();
+    let by_oid = ops::merge_preview_commits(&f.runner, f.wd(), &main, &feature).await.unwrap();
+    // Trees differ only in the conflict markers' labels.
+    assert_eq!(by_oid.conflicted_files, by_name.conflicted_files);
+    assert_eq!(by_oid.conflicted_files, vec!["a.txt".to_string()]);
+    assert!(ops::merge_preview_commits(&f.runner, f.wd(), "HEAD", &feature).await.is_err());
+}
+
+// R-153: fingerprints tell paused operations of the same kind apart.
+#[tokio::test]
+async fn operation_fingerprints() {
+    let f = Fixture::new().await;
+    f.write("a.txt", "base\n");
+    f.commit_all("base").await;
+    f.git(&["checkout", "-q", "-b", "side"]).await;
+    f.write("a.txt", "side\n");
+    f.commit_all("side").await;
+    f.git(&["checkout", "-q", "main"]).await;
+    f.write("a.txt", "main\n");
+    f.commit_all("main").await;
+    // Merge.
+    f.runner.cmd(f.wd()).args(["merge", "side"]).ok_codes(&[1]).run().await.unwrap();
+    let op = conflict::detect_operation(&f.paths, true, None).unwrap();
+    let merge_fp = conflict::operation_fingerprint(&f.paths, &op).unwrap();
+    assert!(merge_fp.starts_with("merge:"));
+    f.git(&["merge", "--abort"]).await;
+    assert_eq!(conflict::operation_fingerprint(&f.paths, &op), None);
+    // Rebase: the same rebase started twice differs once tokens are written.
+    let mut fps = Vec::new();
+    for _ in 0..2 {
+        f.git(&["checkout", "-q", "side"]).await;
+        f.runner.cmd(f.wd()).args(["rebase", "main"]).ok_codes(&[1]).run().await.unwrap();
+        let op = conflict::detect_operation(&f.paths, true, None).unwrap();
+        let before = conflict::operation_fingerprint(&f.paths, &op).unwrap();
+        assert!(before.starts_with("rebase:rebase-merge:"), "{before}");
+        assert_eq!(conflict::read_rebase_token(&f.paths), None);
+        let token = conflict::new_operation_token();
+        conflict::write_rebase_token(&f.paths, &token).unwrap();
+        assert_eq!(conflict::read_rebase_token(&f.paths).as_deref(), Some(token.as_str()));
+        let after = conflict::operation_fingerprint(&f.paths, &op).unwrap();
+        assert!(after.ends_with(&token) && after != before);
+        fps.push((before, after));
+        f.git(&["rebase", "--abort"]).await;
+    }
+    assert_eq!(fps[0].0, fps[1].0, "without a token the same rebase looks the same");
+    assert_ne!(fps[0].1, fps[1].1);
+    assert!(conflict::write_rebase_token(&f.paths, "x").is_err());
+    let stash = OperationKind::StashApply { stash_oid: "abc".into(), pop: true };
+    assert_eq!(conflict::operation_fingerprint(&f.paths, &stash).as_deref(), Some("stash:abc:pop"));
+    assert_eq!(conflict::operation_fingerprint(&f.paths, &OperationKind::SquashMerge), None);
+}
+
 // The git crate stays independent of the platform crate (Track 2B).
 #[test]
 fn git_crate_does_not_depend_on_platform() {

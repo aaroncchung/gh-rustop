@@ -11,16 +11,28 @@ use gh_rustop_git::backup::Backup;
 use gh_rustop_git::runner::HelperConfig;
 
 use crate::branches::{clear_stash_untracked, drop_stash_backed_up, finish_squash, stash_untracked};
-use crate::changes::{finish_paused_operation, rebase_messages_dir, rewrite_label};
+use crate::changes::{drop_rebase_messages, finish_paused_operation, rebase_messages, rewrite_label};
 use crate::controller::{Engine, OpCtx};
 use crate::model::UndoBanner;
 use gh_rustop_store::RepoId;
 
 /// The prepared rebase messages for Continue/Skip (R-25), and a runner whose
 /// `GIT_EDITOR` is gh-rustop's editor helper so it can supply them.
-fn rebase_editor(ctx: &OpCtx, op: &OperationKind) -> (GitRunner, Option<std::path::PathBuf>) {
+///
+/// R-153: the messages are only used for the very rebase they were
+/// prepared for (`live_fp`, its fingerprint read now). Messages recorded
+/// for another rebase, one aborted outside gh-rustop say, are removed so
+/// they can never be applied to this one.
+fn rebase_editor(ctx: &OpCtx, op: &OperationKind, live_fp: Option<&str>) -> (GitRunner, Option<std::path::PathBuf>) {
     let dir = match op {
-        OperationKind::Rebase { .. } => rebase_messages_dir(&ctx.store, ctx.repo_id).filter(|d| d.is_dir()),
+        OperationKind::Rebase { .. } => match rebase_messages(&ctx.store, ctx.repo_id) {
+            Some(m) if live_fp.is_some() && m.fingerprint.as_deref() == live_fp => Some(m.dir).filter(|d| d.is_dir()),
+            Some(_) => {
+                drop_rebase_messages(ctx);
+                None
+            }
+            None => None,
+        },
         _ => None,
     };
     let runner =
@@ -101,10 +113,14 @@ impl Engine {
             .map(|f| f.path.clone())
             .collect();
         let op = c.op.clone();
+        let expected_fp = c.fingerprint.clone();
         self.run_op(
             "Continuing",
             HelperPermissions { editor: true, askpass: true, ..Default::default() },
             move |ctx| async move {
+                // R-153: which operation instance this is, read before Git
+                // moves on; it must be the one the user resolved.
+                let live_fp = same_operation(&ctx, &op, &expected_fp)?;
                 let r: Result<Option<String>, gh_rustop_git::GitError> = async {
                     match &op {
                         OperationKind::SquashMerge => {
@@ -129,7 +145,7 @@ impl Engine {
                             Ok(None)
                         }
                         _ => {
-                            let (runner, dir) = rebase_editor(&ctx, &op);
+                            let (runner, dir) = rebase_editor(&ctx, &op, live_fp.as_deref());
                             conflict::continue_operation(&runner, ctx.wd(), &op, &resolved, dir.as_deref()).await?;
                             let _ = ctx.store.set_operation::<OperationKind>(ctx.repo_id, None);
                             Ok(None)
@@ -138,7 +154,7 @@ impl Engine {
                 }
                 .await;
                 let msg = r?;
-                Ok((msg, finish_paused_operation(&ctx, &op, false).await))
+                Ok((msg, finish_paused_operation(&ctx, &op, false, live_fp.as_deref()).await))
             },
             |e, repo_id, r| match r {
                 Ok((msg, finished)) => {
@@ -167,19 +183,18 @@ impl Engine {
     pub fn abort_operation(&mut self) {
         let Some(c) = self.repo().and_then(|r| r.conflicts.clone()) else { return };
         let op = c.op.clone();
+        let expected_fp = c.fingerprint.clone();
         let untracked = self.repo().map(|r| stash_untracked(&self.store, r.id)).unwrap_or_default();
         self.run_op(
             "Aborting",
             HelperPermissions::default(),
             move |ctx| async move {
+                let live_fp = same_operation(&ctx, &op, &expected_fp)?;
                 conflict::abort_operation(&ctx.runner, ctx.wd(), &op).await?;
                 if let OperationKind::StashApply { .. } = op {
                     // This list includes only paths that were absent before apply.
                     for f in &untracked {
-                        if let Some(p) = url::join_lexical_inside(ctx.wd(), f) {
-                            url::remove_file_or_link(&p)?;
-                            ops::remove_empty_parents(ctx.wd(), &p);
-                        }
+                        remove_untracked_inside(ctx.wd(), f)?;
                     }
                     clear_stash_untracked(&ctx.store, ctx.repo_id);
                 }
@@ -187,7 +202,7 @@ impl Engine {
                     let _ = std::fs::remove_file(ctx.paths.git_dir.join("SQUASH_MSG"));
                 }
                 let _ = ctx.store.set_operation::<OperationKind>(ctx.repo_id, None);
-                finish_paused_operation(&ctx, &op, true).await;
+                finish_paused_operation(&ctx, &op, true, live_fp.as_deref()).await;
                 Ok(())
             },
             |e, repo_id, r| match r {
@@ -205,13 +220,15 @@ impl Engine {
     pub fn skip_operation(&mut self) {
         let Some(c) = self.repo().and_then(|r| r.conflicts.clone()) else { return };
         let op = c.op.clone();
+        let expected_fp = c.fingerprint.clone();
         self.run_op(
             "Skipping",
             HelperPermissions { editor: true, askpass: true, ..Default::default() },
             move |ctx| async move {
-                let (runner, dir) = rebase_editor(&ctx, &op);
+                let live_fp = same_operation(&ctx, &op, &expected_fp)?;
+                let (runner, dir) = rebase_editor(&ctx, &op, live_fp.as_deref());
                 conflict::skip_operation(&runner, ctx.wd(), &op, dir.as_deref()).await?;
-                Ok(finish_paused_operation(&ctx, &op, false).await)
+                Ok(finish_paused_operation(&ctx, &op, false, live_fp.as_deref()).await)
             },
             |e, repo_id, r| match r {
                 Ok(finished) => {
@@ -257,5 +274,40 @@ impl Engine {
                 }
             },
         );
+    }
+}
+
+/// The live fingerprint of `op`, refusing when it isn't the operation
+/// instance the user saw (`expected`, read with the status): a different
+/// rebase, or the next step of this one, say (R-153).
+fn same_operation(ctx: &OpCtx, op: &OperationKind, expected: &Option<String>) -> Result<Option<String>, gh_rustop_git::GitError> {
+    let live = conflict::operation_fingerprint(&ctx.paths, op);
+    if live != *expected {
+        return Err(gh_rustop_git::GitError::new(
+            GitErrorKind::HeadMoved,
+            "The operation in progress changed since the conflicts were shown, so nothing was done. Check them again.",
+        ));
+    }
+    Ok(live)
+}
+
+/// Deletes a file or link a stash apply created, then the folders that
+/// leaves empty, never recursing into a folder and without following a
+/// link anywhere in the path (R-152). Whatever is there now that isn't a
+/// file or link (a folder made since, say) is left alone.
+fn remove_untracked_inside(root: &std::path::Path, rel: &str) -> Result<(), gh_rustop_git::GitError> {
+    let unsafe_path = || gh_rustop_git::GitError::new(GitErrorKind::InvalidArgument, format!("Couldn't safely remove '{rel}'. Check its parent folders."));
+    match url::entry_kind_lexical_inside(root, rel) {
+        Ok(Some(url::EntryKind::File | url::EntryKind::Symlink { .. })) => {}
+        Ok(_) => return Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => return Err(unsafe_path()),
+        Err(e) => return Err(e.into()),
+    }
+    match url::remove_file_or_link_and_prune_lexical_inside(root, rel) {
+        Ok(()) => Ok(()),
+        // Replaced by a folder (or a FIFO) since the check: left alone.
+        Err(e) if e.kind() == std::io::ErrorKind::IsADirectory => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => Err(unsafe_path()),
+        Err(e) => Err(e.into()),
     }
 }

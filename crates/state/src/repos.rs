@@ -229,6 +229,8 @@ impl Engine {
     pub fn reload_repo_list(&mut self) {
         let store = self.store.clone();
         let current: HashMap<RepoId, bool> = self.state.repos.iter().map(|r| (r.record.id, r.missing)).collect();
+        self.repo_list_gen += 1;
+        let generation = self.repo_list_gen;
         self.spawn_blocking(
             move || {
                 let repos = store.repos().unwrap_or_default();
@@ -242,7 +244,12 @@ impl Engine {
                     })
                     .collect::<Vec<_>>()
             },
-            |e, mut entries: Vec<RepoEntry>| {
+            move |e, mut entries: Vec<RepoEntry>| {
+                // R-155: the list changed since this read started (a repo was
+                // removed, say); it would put back what changed.
+                if e.repo_list_gen != generation {
+                    return;
+                }
                 // A summary set since the read started is newer than the row.
                 for ent in entries.iter_mut() {
                     if let Some(cur) = e.state.repo_entry(ent.record.id) {
@@ -263,9 +270,17 @@ impl Engine {
 
     pub fn add_local_repo_then(&mut self, path: PathBuf, select: bool, then: impl FnOnce(&mut Engine, RepoId) + Send + 'static) {
         let store = self.store.clone();
+        let removing = self.removing_paths.clone();
         self.spawn_blocking(
             move || -> Result<RepoRecord, GitError> {
                 let paths = repo::discover(&path)?;
+                // R-155: held across the check and the database write, so a
+                // removal either finished queueing before (refused here) or
+                // starts after (and the completion below refuses).
+                let removing = removing.lock();
+                if removing.contains(&canonical_or_raw(&paths.workdir)) {
+                    return Err(still_removing());
+                }
                 if let Some(r) = store.repo_by_path(&paths.workdir).map_err(other)? {
                     return Ok(r);
                 }
@@ -276,8 +291,17 @@ impl Engine {
                 store.repo_by_path(&paths.workdir).map_err(other)?.ok_or_else(|| GitError::other(format!("repo {id} vanished")))
             },
             move |e, r| match r {
+                Ok(rec) if e.removing_paths.lock().contains(&canonical_or_raw(&rec.path)) => {
+                    e.error("Couldn't add this repository", &still_removing());
+                }
+                // R-155: the row this read was removed meanwhile (ids are
+                // never reused, so a re-add gets a new one).
+                Ok(rec) if e.removed_ids.contains(&rec.id) => {
+                    tracing::info!(id = rec.id, "dropped an add for a repo removed meanwhile");
+                }
                 Ok(rec) => {
                     let id = rec.id;
+                    e.repo_list_gen += 1;
                     if !e.state.repos.iter().any(|x| x.record.id == id) {
                         let mut v = (*e.state.repos).clone();
                         v.push(RepoEntry { record: rec, summary: RepoSummary::default(), missing: false });
@@ -299,6 +323,7 @@ impl Engine {
     /// "Add all repos in folder…": scans up to 3 levels deep (F1).
     pub fn add_repos_in_folder(&mut self, root: PathBuf) {
         let store = self.store.clone();
+        let removing = self.removing_paths.clone();
         self.spawn_blocking(
             move || {
                 let mut found = Vec::new();
@@ -306,6 +331,11 @@ impl Engine {
                 let mut added = 0;
                 for p in found {
                     let Ok(paths) = repo::open(&p) else { continue };
+                    // R-155: a repo still being removed is skipped.
+                    let removing = removing.lock();
+                    if removing.contains(&canonical_or_raw(&paths.workdir)) {
+                        continue;
+                    }
                     if store.repo_by_path(&paths.workdir).ok().flatten().is_some() {
                         continue;
                     }
@@ -319,6 +349,7 @@ impl Engine {
                 added
             },
             |e, added: usize| {
+                e.repo_list_gen += 1;
                 e.toast(match added {
                     0 => "No new repositories found".to_string(),
                     1 => "Added 1 repository".to_string(),
@@ -333,6 +364,25 @@ impl Engine {
     pub fn remove_repo(&mut self, id: RepoId, move_to_trash: bool) {
         let Some(entry) = self.state.repo_entry(id).cloned() else { return };
         let common_dir = self.common_dir_of(id);
+        // R-155: marked as being removed (under the lock the add-repo workers
+        // hold) until the queued cleanup has run, so re-adding the folder
+        // meanwhile is refused rather than trashed. The database row goes
+        // first and synchronously, so reload_repo_list or a re-add can't
+        // resurrect it; if that fails nothing else is touched.
+        let removing_key = canonical_or_raw(&entry.record.path);
+        {
+            let mut removing = self.removing_paths.lock();
+            let inserted = removing.insert(removing_key.clone());
+            if let Err(err) = self.store.remove_repo(id) {
+                if inserted {
+                    removing.remove(&removing_key);
+                }
+                drop(removing);
+                self.error_text("Couldn't remove the repository", &err.to_string(), None);
+                return;
+            }
+        }
+        self.removed_ids.insert(id);
         self.summary_refreshed.remove(&id);
         self.followup_attempts.remove(&id);
         self.repo_common_dirs.remove(&id);
@@ -342,11 +392,7 @@ impl Engine {
         let mut v = (*self.state.repos).clone();
         v.retain(|r| r.record.id != id);
         self.state.repos = Arc::new(v);
-        // Delete the DB row synchronously so reload_repo_list or a re-add
-        // cannot resurrect the removed repo while filesystem cleanup is queued.
-        if let Err(err) = self.store.remove_repo(id) {
-            tracing::warn!(error = %err, "couldn't remove the repo from the database");
-        }
+        self.repo_list_gen += 1;
         let next = self.state.repos.first().map(|r| r.record.id);
         if self.state.selected.is_none() {
             if let Some(n) = next {
@@ -368,7 +414,8 @@ impl Engine {
                 }
                 if move_to_trash { launch::move_to_trash(&entry.record.path).map_err(|e| e.to_string()) } else { Ok(()) }
             },
-            |e, r| {
+            move |e, r| {
+                e.removing_paths.lock().remove(&removing_key);
                 if let Err(msg) = r {
                     e.error_text("Couldn't move the folder to the Trash", &msg, None);
                 }
@@ -554,9 +601,18 @@ impl Engine {
                 gh_rustop_platform::bench_ipc::record_phase_duration("dur_first_status_git_ms", t_st.elapsed());
                 let saved: Option<OperationKind> = store.operation(repo_id).ok().flatten();
                 let op = conflict::detect_operation(&paths, status.has_conflicts(), saved.as_ref());
+                let fingerprint = op.as_ref().and_then(|op| conflict::operation_fingerprint(&paths, op));
                 if saved.is_some() && op.is_none() {
                     let _ = store.set_operation::<OperationKind>(repo_id, None);
                 }
+                // R-154: a squash merge started outside gh-rustop is only
+                // recognisable while it has conflicts; recorded, it stays in
+                // progress (while SQUASH_MSG exists) once they're resolved.
+                if saved.is_none() && matches!(op, Some(OperationKind::SquashMerge)) {
+                    let _ = store.set_operation(repo_id, Some(&OperationKind::SquashMerge));
+                }
+                // R-153: metadata recorded for an operation that isn't this one.
+                let stale_pending = op.as_ref().is_some_and(|op| crate::changes::pending_is_stale(&store, &paths, repo_id, op));
                 let mut scans = Vec::new();
                 if op.is_some() {
                     for f in status.files.iter().filter(|f| f.conflict.is_some()) {
@@ -572,14 +628,19 @@ impl Engine {
                     _ => None,
                 };
                 let head = refs::head(&paths).ok();
-                Ok::<_, GitError>((status, op, scans, other, head))
+                Ok::<_, GitError>((status, op, fingerprint, scans, other, head, stale_pending))
             },
             move |e, r| {
                 if !e.is_current(repo_id) || e.status_gen != generation {
                     return;
                 }
                 match r {
-                    Ok((status, op, scans, other, head)) => e.apply_status(status, op, scans, other, head),
+                    Ok((status, op, fingerprint, scans, other, head, stale_pending)) => {
+                        e.apply_status(status, op.map(|op| (op, fingerprint)), scans, other, head);
+                        if stale_pending {
+                            e.reconcile_pending_metadata(repo_id);
+                        }
+                    }
                     Err(err) => {
                         if matches!(err.kind, gh_rustop_git::GitErrorKind::DubiousOwnership | gh_rustop_git::GitErrorKind::NotARepository) {
                             e.error("Couldn't read this repository", &err);
@@ -592,10 +653,10 @@ impl Engine {
         ));
     }
 
-    fn apply_status(
+    pub(crate) fn apply_status(
         &mut self,
         status: WorkingStatus,
-        op: Option<OperationKind>,
+        op: Option<(OperationKind, Option<String>)>,
         scans: Vec<(String, gh_rustop_git::conflict::Resolution, bool)>,
         other: Option<String>,
         head: Option<Head>,
@@ -623,9 +684,15 @@ impl Engine {
         #[cfg(feature = "bench")]
         gh_rustop_platform::bench_ipc::mark_phase("first_status_applied_ms");
         // Conflicts.
-        r.conflicts = op.map(|op| {
-            let prev: HashMap<String, bool> =
-                r.conflicts.as_ref().map(|c| c.files.iter().map(|f| (f.path.clone(), f.marked_resolved)).collect()).unwrap_or_default();
+        r.conflicts = op.map(|(op, fingerprint)| {
+            // R-153: "marked resolved" belongs to one operation instance (and
+            // one rebase step); a new one starts unmarked.
+            let prev: HashMap<String, bool> = r
+                .conflicts
+                .as_ref()
+                .filter(|c| c.op == op && c.fingerprint == fingerprint)
+                .map(|c| c.files.iter().map(|f| (f.path.clone(), f.marked_resolved)).collect())
+                .unwrap_or_default();
             let sides = conflict::side_names(&op, r.head.as_ref().and_then(|h| h.branch()), other.as_deref());
             ConflictState {
                 files: scans
@@ -639,6 +706,7 @@ impl Engine {
                     .collect(),
                 op,
                 sides,
+                fingerprint,
             }
         });
         let show_staged_notice = staged_elsewhere && !r.staged_notice_shown;
@@ -674,10 +742,11 @@ impl Engine {
         }
     }
 
-    /// Nothing is in progress, yet a paused operation's metadata is still
-    /// recorded: it finished or was aborted outside gh-rustop. Unless a write
-    /// is queued or running (which may be that operation), reconcile it in a
-    /// silent queued write that re-checks the live state first (R-25/R-26).
+    /// A paused operation's metadata is still recorded, but nothing is in
+    /// progress, or another operation is (R-153): it finished or was aborted
+    /// outside gh-rustop. Unless a write is queued or running (which may be
+    /// that operation), reconcile it in a silent queued write that re-checks
+    /// the live state first (R-25/R-26).
     fn reconcile_pending_metadata(&mut self, repo_id: RepoId) {
         if !crate::changes::has_pending_metadata(&self.store, repo_id) {
             return;
@@ -714,13 +783,13 @@ impl Engine {
         self.cancel_history_search();
         let compare_branch = self.repo_mut().and_then(|r| {
             r.history = None;
-            r.compare.take().map(|c| c.branch)
+            r.compare.take().map(|c| (c.branch, c.other_is_remote))
         });
         if self.state.tab == Tab::History {
             self.ensure_history();
         }
-        if let Some(branch) = compare_branch {
-            self.compare(Some(branch));
+        if let Some((branch, is_remote)) = compare_branch {
+            self.compare_kind(Some(branch), Some(is_remote));
         }
     }
 
@@ -802,11 +871,36 @@ impl Engine {
         }
         if head_changed {
             self.on_head_changed();
-        } else if unpushed_dirty {
-            self.refresh_unpushed();
+        } else {
+            if unpushed_dirty {
+                self.refresh_unpushed();
+            }
+            // HEAD changes recompute the comparison already.
+            self.refresh_compare_if_moved();
         }
         self.update_selected_summary();
         self.update_undo_moved();
+    }
+
+    /// R-162: the compared branch moved or was deleted since the comparison
+    /// was computed: recompute it for the new tip, or close it. Either way
+    /// results still in flight for the old pair are dropped.
+    pub(crate) fn refresh_compare_if_moved(&mut self) {
+        let Some(r) = self.repo() else { return };
+        let Some(c) = r.compare.as_ref() else { return };
+        match r.branches.iter().find(|b| b.name == c.branch && b.is_remote == c.other_is_remote).map(|b| b.oid.clone()) {
+            None => {
+                if let Some(r) = self.repo_mut() {
+                    r.compare = None;
+                }
+                self.compare_gen += 1;
+            }
+            Some(oid) if oid != c.other_oid => {
+                let (branch, is_remote) = (c.branch.clone(), c.other_is_remote);
+                self.compare_kind(Some(branch), Some(is_remote));
+            }
+            Some(_) => {}
+        }
     }
 
     /// R-87: Undo is disabled once a ref it would move has changed since
@@ -1013,6 +1107,7 @@ impl Engine {
                         message: "Initial commit".into(),
                         amend: false,
                         co_authors: vec![],
+                        expected_symref: None,
                     };
                     commit::create_commit(&runner, &paths, &req).await?;
                 }
@@ -1267,39 +1362,43 @@ impl Engine {
             label,
             move || -> Result<usize, String> {
                 let mut n = 0;
+                // R-152: both sides are walked without following links, so a
+                // folder swapped for a link can't redirect the restore.
+                let root = &entry.record.path;
                 for f in &rec.files {
-                    let src = url::join_lexical_inside(&rec.folder, f).ok_or_else(|| format!("Couldn't safely read the backup of '{f}'."))?;
-                    let dst =
-                        url::join_lexical_inside(&entry.record.path, f).ok_or_else(|| format!("Couldn't safely restore '{f}'. Check its parent folders."))?;
-                    let meta = std::fs::symlink_metadata(&src).map_err(|e| e.to_string())?;
-                    if let Some(p) = dst.parent() {
-                        std::fs::create_dir_all(p).map_err(|e| e.to_string())?;
-                    }
-                    match std::fs::symlink_metadata(&dst) {
-                        Ok(_) => {
-                            let name = format!("{}.before-restore", dst.file_name().unwrap_or_default().to_string_lossy());
-                            let mut keep = dst.with_file_name(&name);
+                    let unsafe_path = |e: std::io::Error| {
+                        if e.kind() == std::io::ErrorKind::InvalidInput {
+                            format!("Couldn't safely restore '{f}'. Check its parent folders.")
+                        } else {
+                            format!("Couldn't restore '{f}': {e}")
+                        }
+                    };
+                    // Whatever is there now is kept next to it first.
+                    match url::entry_kind_lexical_inside(root, f).map_err(unsafe_path)? {
+                        None => {}
+                        Some(url::EntryKind::File | url::EntryKind::Symlink { .. }) => {
+                            // Create-new (`O_EXCL`), so a file made under one
+                            // of these names meanwhile is never overwritten;
+                            // the copy keeps the file's permission bits.
                             let mut suffix = 1;
                             loop {
-                                match std::fs::symlink_metadata(&keep) {
-                                    Ok(_) => {
-                                        keep = dst.with_file_name(format!("{name}.{suffix}"));
-                                        suffix += 1;
-                                    }
-                                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => break,
-                                    Err(err) => return Err(err.to_string()),
+                                let keep = if suffix == 1 { format!("{f}.before-restore") } else { format!("{f}.before-restore-{suffix}") };
+                                match url::copy_entry_lexical_inside_new(root, f, root, &keep) {
+                                    Ok(()) => break,
+                                    Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && suffix < 1000 => suffix += 1,
+                                    Err(e) => return Err(unsafe_path(e)),
                                 }
                             }
-                            std::fs::rename(&dst, &keep).map_err(|e| e.to_string())?;
                         }
-                        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                        Err(err) => return Err(err.to_string()),
+                        Some(_) => return Err(format!("Couldn't restore '{f}': something that isn't a file is in its place. Move it away, then try again.")),
                     }
-                    if url::is_link_or_reparse_point(&meta) {
-                        url::copy_symlink(&src, &dst).map_err(|e| e.to_string())?;
-                    } else {
-                        std::fs::copy(&src, &dst).map_err(|e| e.to_string())?;
-                    }
+                    url::copy_entry_lexical_inside(&rec.folder, f, root, f).map_err(|e| {
+                        if e.kind() == std::io::ErrorKind::InvalidInput {
+                            format!("Couldn't safely read the backup of '{f}', or safely restore it. Check its parent folders.")
+                        } else {
+                            format!("Couldn't restore '{f}': {e}")
+                        }
+                    })?;
                     n += 1;
                 }
                 let _ = store.delete_discard(&rec.id);
@@ -1437,6 +1536,16 @@ fn scan(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
 /// A ref name as shown to the user.
 fn display_ref(name: &str) -> &str {
     name.strip_prefix("refs/heads/").or_else(|| name.strip_prefix("refs/remotes/")).or_else(|| name.strip_prefix("refs/tags/")).unwrap_or(name)
+}
+
+/// The key a repo folder is marked under while its removal is queued
+/// (R-155): canonical when it still exists, as given otherwise.
+pub(crate) fn canonical_or_raw(p: &Path) -> PathBuf {
+    std::fs::canonicalize(p).map(|c| repo::dunce_canonicalize(&c)).unwrap_or_else(|_| p.to_path_buf())
+}
+
+fn still_removing() -> GitError {
+    GitError::new(gh_rustop_git::GitErrorKind::InvalidArgument, "This repository is still being removed. Try again in a moment.")
 }
 
 #[cfg(test)]

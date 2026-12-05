@@ -632,12 +632,36 @@ fn discard_refuses_a_file_blocking_a_tracked_parent() {
     e.write("a.txt", "other edit\n");
     e.open();
 
-    e.ctrl.send(Action::DiscardFiles(vec!["d/x".into(), "d".into(), "a.txt".into()]));
+    e.ctrl.send(Action::DiscardFiles(vec!["d/x".into(), "a.txt".into()]));
     e.wait("discard refused", |s| s.errors.iter().any(|err| err.message.contains("blocks restoring 'd/x'")));
     e.idle();
     assert_eq!(e.read("d"), "my untracked file\n");
     assert_eq!(e.read("a.txt"), "other edit\n");
     assert!(!e._home.path().join("data/discarded").exists());
+}
+
+// R-151/R-152: discarding the blocking file together with the path it blocks
+// works; the backup skips `d/x` (nothing is there through a real folder) and
+// keeps `d` itself.
+#[test]
+fn discard_of_blocking_file_and_tracked_child_backs_up_the_file() {
+    let e = setup(Settings::default());
+    std::fs::create_dir(e.repo.join("d")).unwrap();
+    e.write("d/x", "tracked\n");
+    e.git(&["add", "d/x"]);
+    e.git(&["commit", "-qm", "track d/x"]);
+    std::fs::remove_file(e.repo.join("d/x")).unwrap();
+    std::fs::remove_dir(e.repo.join("d")).unwrap();
+    e.write("d", "my untracked file\n");
+    e.open();
+    e.ctrl.send(Action::DiscardFiles(vec!["d/x".into(), "d".into()]));
+    e.idle();
+    let s = e.ctrl.snapshot();
+    assert!(s.errors.is_empty(), "{:?}", s.errors.iter().map(|x| &x.message).collect::<Vec<_>>());
+    assert_eq!(e.read("d/x"), "tracked\n");
+    let id = s.repos[0].record.id;
+    let folder = std::fs::read_dir(e._home.path().join("data/discarded").join(id.to_string())).unwrap().next().unwrap().unwrap().path();
+    assert_eq!(std::fs::read_to_string(folder.join("d")).unwrap(), "my untracked file\n");
 }
 
 #[test]
@@ -1361,6 +1385,7 @@ fn force_push_refuses_after_switching_branch() {
         remote: "origin".into(),
         remote_branch: "main".into(),
         upstream_oid: head,
+        push_urls: Vec::new(),
     });
     e.wait("refused", |s| s.errors.iter().any(|x| x.title == "Couldn't force push" && x.message.contains("main")));
     e.idle();
@@ -1393,7 +1418,7 @@ fn delete_unmerged_branch_asks_then_backs_up_remote() {
     e.open();
     e.wait("upstream loaded", |s| s.repo.as_ref().is_some_and(|r| r.branches.iter().any(|b| b.name == "feature" && b.upstream_remote.is_some())));
     e.ctrl.send(Action::DeleteBranch { name: "feature".into(), delete_remote: true, force: false });
-    e.wait("force prompt", |s| matches!(&s.prompt, Some(Prompt::ForceDeleteBranch { name, delete_remote: true }) if name == "feature"));
+    e.wait("force prompt", |s| matches!(&s.prompt, Some(Prompt::ForceDeleteBranch(t)) if t.name == "feature" && t.delete_remote));
     e.idle();
     assert_eq!(e.git(&["rev-parse", "refs/heads/feature"]).trim(), local);
     assert!(e.git(&["for-each-ref", "refs/gh-rustop/backup/"]).trim().is_empty(), "the refused -d must not leave a backup");
@@ -1551,6 +1576,7 @@ fn force_push_refuses_changed_local_oid() {
         remote: "origin".into(),
         remote_branch: "main".into(),
         upstream_oid: confirmed.clone(),
+        push_urls: Vec::new(),
     });
     e.wait("refused", |s| s.errors.iter().any(|x| x.title == "Couldn't force push" && x.message.contains("new commits")));
     e.idle();
@@ -1563,6 +1589,7 @@ fn force_push_refuses_changed_local_oid() {
         remote: "origin".into(),
         remote_branch: "elsewhere".into(),
         upstream_oid: confirmed.clone(),
+        push_urls: Vec::new(),
     });
     e.wait("refused upstream", |s| s.errors.iter().any(|x| x.title == "Couldn't force push" && x.message.contains("upstream")));
     e.idle();
@@ -1659,4 +1686,648 @@ fn external_abort_reconciles_pending_backup() {
     assert_eq!(e.git(&["rev-parse", "HEAD"]).trim(), c3);
     assert!(prepared_rebase_dirs(&e.repo).is_empty());
     assert_eq!(e.git(&["for-each-ref", "refs/gh-rustop/backup/"]).trim(), "");
+}
+
+// ------------------------------------------------------------------
+// Phase 3.5: state and UI fixes from the fix review.
+
+fn errors_of(e: &Env) -> Vec<String> {
+    e.ctrl.snapshot().errors.iter().map(|x| format!("{}: {}", x.title, x.message)).collect()
+}
+
+fn selected_id(e: &Env) -> i64 {
+    e.ctrl.snapshot().selected.expect("a repo is selected")
+}
+
+// R-146: undoing an amend re-syncs the index only for paths still matching
+// the amended commit; content staged independently since stays staged.
+#[test]
+fn restoring_amend_backup_keeps_independently_staged_content() {
+    let e = setup(Settings::default());
+    e.write("a.txt", "second\n");
+    e.git(&["commit", "-q", "-am", "second"]);
+    let second = e.git(&["rev-parse", "HEAD"]).trim().to_string();
+    e.open();
+    e.write("b.txt", "b\n");
+    e.refresh();
+    e.ctrl.send(Action::Commit { summary: "second amended".into(), description: "".into(), amend: true, co_authors: vec![] });
+    e.wait("amended", |s| s.repo.as_ref().is_some_and(|r| matches!(r.undo, Some(UndoBanner::Rewrite { .. }))));
+    e.idle();
+    let Some(UndoBanner::Rewrite { backup_id, .. }) = undo_banner(&e) else { panic!("no amend banner") };
+    // Staged content that's in neither the amended commit nor the worktree.
+    e.write("a.txt", "staged only\n");
+    e.git(&["add", "a.txt"]);
+    e.write("a.txt", "worktree\n");
+    e.write("b.txt", "b staged\n");
+    e.git(&["add", "b.txt"]);
+    e.write("b.txt", "b worktree\n");
+    e.refresh();
+    e.wait("backup listed", |s| s.repo.as_ref().is_some_and(|r| r.backups.iter().any(|b| b.id == backup_id)));
+    e.ctrl.send(Action::UndoRewrite(backup_id));
+    e.wait("undone", |s| s.toasts.iter().any(|(_, t)| t == "Undid amend"));
+    e.idle();
+    assert_eq!(e.git(&["rev-parse", "HEAD"]).trim(), second);
+    assert_eq!(e.git(&["show", ":a.txt"]), "staged only\n", "staged content was erased");
+    assert_eq!(e.git(&["show", ":b.txt"]), "b staged\n", "staged content was erased");
+    assert_eq!(e.read("a.txt"), "worktree\n");
+}
+
+// R-146: restoring the "Undo commit" backup of a first commit keeps a path
+// staged again since the undo.
+#[test]
+fn restoring_unborn_undo_backup_keeps_restaged_content() {
+    let e = setup(Settings::default());
+    e.open();
+    let root = e.git(&["rev-parse", "HEAD"]).trim().to_string();
+    e.ctrl.send(Action::UndoLastCommit { expected: root.clone(), branch: Some("refs/heads/main".into()) });
+    e.wait("message restored", |s| s.repo.as_ref().and_then(|r| r.message_restore.as_ref()).is_some_and(|m| m.0 == "first"));
+    e.idle();
+    e.wait("backup listed", |s| s.repo.as_ref().is_some_and(|r| r.backups.iter().any(|b| b.action == "Undo commit")));
+    e.write("a.txt", "staged since\n");
+    e.git(&["add", "a.txt"]);
+    e.write("a.txt", "worktree\n");
+    e.refresh();
+    let b = backups_with(&e, "Undo commit").remove(0);
+    e.ctrl.send(Action::UndoRewrite(b.id));
+    e.wait("restored", |s| s.toasts.iter().any(|(_, t)| t == "Undid undo commit"));
+    e.idle();
+    assert_eq!(e.git(&["rev-parse", "HEAD"]).trim(), root);
+    assert_eq!(e.git(&["show", ":a.txt"]), "staged since\n");
+}
+
+// R-146: an Amend restore refuses while a merge has conflicts, so their
+// stages are never cleared.
+#[test]
+fn restoring_amend_backup_refuses_during_conflicts() {
+    let e = setup(Settings::default());
+    e.write("s.txt", "second\n");
+    e.git(&["add", "s.txt"]);
+    e.git(&["commit", "-q", "-m", "second"]);
+    e.git(&["checkout", "-q", "-b", "other"]);
+    e.write("a.txt", "other\n");
+    e.git(&["commit", "-q", "-am", "other"]);
+    e.git(&["checkout", "-q", "main"]);
+    e.open();
+    e.write("c.txt", "c\n");
+    e.refresh();
+    e.ctrl.send(Action::Commit { summary: "amended".into(), description: "".into(), amend: true, co_authors: vec![] });
+    e.wait("amended", |s| s.repo.as_ref().is_some_and(|r| matches!(r.undo, Some(UndoBanner::Rewrite { .. }))));
+    e.idle();
+    let Some(UndoBanner::Rewrite { backup_id, .. }) = undo_banner(&e) else { panic!("no amend banner") };
+    e.write("a.txt", "mine\n");
+    e.git(&["commit", "-q", "-am", "mine"]);
+    let out = std::process::Command::new("git").current_dir(&e.repo).envs(e.env.iter().cloned()).args(["merge", "other"]).output().unwrap();
+    assert!(!out.status.success(), "the merge should conflict");
+    e.refresh();
+    e.wait("backup listed", |s| s.repo.as_ref().is_some_and(|r| r.backups.iter().any(|b| b.id == backup_id)));
+    e.ctrl.send(Action::RestoreBackup(backup_id));
+    e.wait("refused", |s| s.errors.iter().any(|x| x.message.contains("Finish or abort the operation")));
+    e.idle();
+    assert!(!e.git(&["ls-files", "-u"]).trim().is_empty(), "conflict stages were cleared");
+}
+
+// R-148: the force-push confirmation pins the remote's push URL.
+#[test]
+fn force_push_refuses_when_push_url_changes() {
+    let e = setup(Settings::default());
+    let bare = add_bare_remote(&e);
+    e.git(&["push", "-q", "-u", "origin", "main"]);
+    let pushed = e.git(&["rev-parse", "HEAD"]).trim().to_string();
+    e.write("a.txt", "rewritten\n");
+    e.git(&["commit", "-q", "-a", "--amend", "-m", "rewritten"]);
+    e.open();
+    e.wait("diverged", |s| s.repo.as_ref().and_then(|r| r.current_branch_info()).is_some_and(|b| b.ahead == 1 && b.behind == 1));
+    e.ctrl.send(Action::Push);
+    e.wait("force prompt", |s| matches!(s.prompt, Some(Prompt::ForcePush { .. })));
+    let Some(Prompt::ForcePush { branch, local_oid, remote, remote_branch, upstream_oid, push_urls, .. }) = e.ctrl.snapshot().prompt.clone() else {
+        unreachable!()
+    };
+    assert_eq!(push_urls, vec![bare.to_str().unwrap().to_string()]);
+    let evil = e._home.path().join("evil.git");
+    git(&e.env, e._home.path(), &["init", "-q", "--bare", evil.to_str().unwrap()]);
+    e.git(&["remote", "set-url", "--push", "origin", evil.to_str().unwrap()]);
+    e.ctrl.send(Action::ForcePush { branch, local_oid, remote, remote_branch, upstream_oid, push_urls });
+    e.wait("refused", |s| s.errors.iter().any(|x| x.title == "Couldn't force push" && x.message.contains("pushes to changed")));
+    e.idle();
+    assert_eq!(git(&e.env, &bare, &["rev-parse", "refs/heads/main"]).trim(), pushed);
+    assert_eq!(git(&e.env, &evil, &["for-each-ref"]).trim(), "");
+    assert!(backups_with(&e, "Force push").is_empty());
+}
+
+fn unmerged_feature_with_upstream(e: &Env) -> (PathBuf, String) {
+    let bare = add_bare_remote(e);
+    e.git(&["checkout", "-q", "-b", "feature"]);
+    e.write("f.txt", "pushed\n");
+    e.git(&["add", "f.txt"]);
+    e.git(&["commit", "-q", "-m", "pushed"]);
+    e.git(&["push", "-q", "-u", "origin", "feature"]);
+    e.write("f.txt", "local only\n");
+    e.git(&["commit", "-q", "-am", "local only"]);
+    let local = e.git(&["rev-parse", "HEAD"]).trim().to_string();
+    e.git(&["checkout", "-q", "main"]);
+    (bare, local)
+}
+
+// R-149: `-D` deletes only the branch tip and upstream `-d` saw.
+#[test]
+fn force_delete_refuses_when_branch_or_upstream_changes() {
+    let e = setup(Settings::default());
+    let (bare, local) = unmerged_feature_with_upstream(&e);
+    e.open();
+    e.wait("upstream loaded", |s| s.repo.as_ref().is_some_and(|r| r.branches.iter().any(|b| b.name == "feature" && b.upstream_remote.is_some())));
+    let ask = |e: &Env| {
+        e.ctrl.send(Action::DeleteBranch { name: "feature".into(), delete_remote: true, force: false });
+        e.wait("force prompt", |s| matches!(&s.prompt, Some(Prompt::ForceDeleteBranch(t)) if t.name == "feature"));
+        let Some(Prompt::ForceDeleteBranch(t)) = e.ctrl.snapshot().prompt.clone() else { unreachable!() };
+        t
+    };
+    let t = ask(&e);
+    assert_eq!(t.expected_oid, local);
+    assert_eq!(t.expected_upstream, Some(("origin".into(), "feature".into())));
+    assert_eq!(t.push_urls, vec![bare.to_str().unwrap().to_string()]);
+
+    // The branch is replaced (still unmerged) before confirming.
+    e.git(&["checkout", "-q", "feature"]);
+    e.write("f.txt", "replaced\n");
+    e.git(&["commit", "-q", "-am", "replaced"]);
+    let replaced = e.git(&["rev-parse", "HEAD"]).trim().to_string();
+    e.git(&["checkout", "-q", "main"]);
+    e.refresh();
+    e.wait("back on main", |s| s.repo.as_ref().and_then(|r| r.current_branch()) == Some("main"));
+    e.ctrl.send(Action::ConfirmPrompt { dont_ask_again: false });
+    e.wait("refused", |s| s.errors.iter().any(|x| x.message.contains("changed since you confirmed")));
+    e.idle();
+    assert_eq!(e.git(&["rev-parse", "refs/heads/feature"]).trim(), replaced);
+    assert!(git(&e.env, &bare, &["for-each-ref", "refs/heads/"]).contains("feature"));
+    assert!(backups_with(&e, "Delete branch").is_empty(), "the refused delete must not leave a backup");
+
+    // The upstream is pointed elsewhere before confirming.
+    let t = ask(&e);
+    assert_eq!(t.expected_oid, replaced);
+    e.git(&["push", "-q", "origin", "main:other"]);
+    e.git(&["config", "branch.feature.merge", "refs/heads/other"]);
+    e.ctrl.send(Action::ConfirmPrompt { dont_ask_again: false });
+    e.wait("refused", |s| s.errors.iter().any(|x| x.message.contains("upstream of 'feature' changed")));
+    e.idle();
+    assert_eq!(e.git(&["rev-parse", "refs/heads/feature"]).trim(), replaced);
+    let server = git(&e.env, &bare, &["for-each-ref", "--format=%(refname)", "refs/heads/"]);
+    assert!(server.contains("refs/heads/feature") && server.contains("refs/heads/other"), "{server}");
+    assert!(backups_with(&e, "Delete branch").is_empty());
+}
+
+// R-153: pause an app rebase, abort it outside, start another rebase: the
+// first rebase's messages and backup are never used for the second.
+#[test]
+fn external_rebase_after_abort_never_reuses_pending_metadata() {
+    let e = setup(Settings::default());
+    e.write("a.txt", "2\n");
+    e.git(&["commit", "-q", "-am", "two"]);
+    let c2 = e.git(&["rev-parse", "HEAD"]).trim().to_string();
+    e.write("a.txt", "3\n");
+    e.git(&["commit", "-q", "-am", "three"]);
+    let c3 = e.git(&["rev-parse", "HEAD"]).trim().to_string();
+    e.git(&["branch", "base", &c2]);
+    e.open();
+    e.ctrl.send(Action::MoveCommit { oid: c3.clone(), to: c2.clone() });
+    e.wait("conflict", |s| s.repo.as_ref().and_then(|r| r.conflicts.as_ref()).is_some());
+    e.idle();
+    e.wait("backup listed", |s| s.repo.as_ref().is_some_and(|r| r.backups.iter().any(|b| b.action == "Reorder")));
+    assert!(e.repo.join(".git/rebase-merge/gh-rustop-op-id").is_file(), "the paused rebase is marked");
+    assert!(!prepared_rebase_dirs(&e.repo).is_empty());
+
+    // Outside gh-rustop: abort, then start a different rebase that pauses.
+    e.git(&["rebase", "--abort"]);
+    e.git(&["checkout", "-q", "base"]);
+    e.write("a.txt", "X\n");
+    e.git(&["commit", "-q", "-am", "x"]);
+    e.git(&["checkout", "-q", "main"]);
+    // Deterministic on headless CI whatever EDITOR is: the external rebase
+    // and the app's Continue (which has no prepared messages for this
+    // rebase) both take the message as is.
+    e.git(&["config", "core.editor", "true"]);
+    let out =
+        std::process::Command::new("git").current_dir(&e.repo).envs(e.env.iter().cloned()).env("GIT_EDITOR", "true").args(["rebase", "base"]).output().unwrap();
+    assert!(!out.status.success(), "the external rebase should stop on a conflict");
+    e.refresh();
+    // The stale records are cleared while the unrelated rebase is paused.
+    let start = std::time::Instant::now();
+    while !prepared_rebase_dirs(&e.repo).is_empty() && start.elapsed() < T {
+        e.refresh();
+    }
+    assert!(prepared_rebase_dirs(&e.repo).is_empty(), "stale rebase messages kept");
+    e.wait("conflict shown", |s| s.repo.as_ref().and_then(|r| r.conflicts.as_ref()).is_some());
+
+    e.write("a.txt", "resolved\n");
+    e.refresh();
+    e.wait("resolved", |s| s.repo.as_ref().and_then(|r| r.conflicts.as_ref()).is_some_and(|c| c.unresolved().is_empty()));
+    e.ctrl.send(Action::ContinueOperation);
+    e.wait("finished", |s| s.repo.as_ref().is_some_and(|r| r.conflicts.is_none()));
+    e.idle();
+    assert_eq!(e.git(&["log", "-1", "--format=%s"]).trim(), "three");
+    assert!(!matches!(undo_banner(&e), Some(UndoBanner::Rewrite { .. })), "Undo offered for the unrelated rebase");
+    e.wait("backups loaded", |s| s.repo.as_ref().is_some_and(|r| r.backups.iter().any(|b| b.action == "Reorder")));
+    let b = backups_with(&e, "Reorder").remove(0);
+    assert_eq!(b.refs[0].old.as_deref(), Some(c3.as_str()));
+    assert_eq!(b.refs[0].new, None, "the first rebase's backup recorded the second rebase's result");
+}
+
+// R-154: a squash merge started outside gh-rustop stays in progress after
+// its last conflict is resolved.
+#[test]
+fn external_squash_merge_stays_active_after_resolving() {
+    let e = setup(Settings::default());
+    e.git(&["checkout", "-q", "-b", "feature"]);
+    e.write("a.txt", "feature\n");
+    e.git(&["commit", "-q", "-am", "feature"]);
+    e.git(&["checkout", "-q", "main"]);
+    e.write("a.txt", "main\n");
+    e.git(&["commit", "-q", "-am", "main"]);
+    let out = std::process::Command::new("git").current_dir(&e.repo).envs(e.env.iter().cloned()).args(["merge", "--squash", "feature"]).output().unwrap();
+    assert!(!out.status.success(), "the squash merge should conflict");
+    e.open();
+    e.wait("squash conflict", |s| {
+        s.repo.as_ref().and_then(|r| r.conflicts.as_ref()).is_some_and(|c| c.op == gh_rustop_state::git::conflict::OperationKind::SquashMerge)
+    });
+    e.write("a.txt", "resolved\n");
+    e.git(&["add", "a.txt"]);
+    e.refresh();
+    e.idle();
+    e.refresh();
+    let s = e.ctrl.snapshot();
+    let c = s.repo.as_ref().unwrap().conflicts.as_ref().expect("Continue banner gone while SQUASH_MSG remains");
+    assert_eq!(c.op, gh_rustop_state::git::conflict::OperationKind::SquashMerge);
+    assert!(e.repo.join(".git/SQUASH_MSG").is_file());
+}
+
+// R-155: re-adding a repo whose removal is still queued is refused until
+// the removal has run; then it can be added again.
+#[cfg(unix)]
+#[test]
+fn readding_repo_waits_for_queued_removal() {
+    let e = setup(Settings::default());
+    e.open();
+    let id = selected_id(&e);
+    e.slow_pre_commit_hook(2);
+    e.write("a.txt", "changed\n");
+    e.refresh();
+    e.ctrl.send(Action::Commit { summary: "in flight".into(), description: "".into(), amend: false, co_authors: vec![] });
+    std::thread::sleep(Duration::from_millis(400));
+    e.ctrl.send(Action::RemoveRepo { id, move_to_trash: false });
+    e.ctrl.send(Action::AddLocalRepo(e.repo.clone()));
+    e.wait("re-add refused", |s| s.errors.iter().any(|x| x.message.contains("still being removed")));
+    assert!(e.ctrl.snapshot().repos.is_empty(), "{:?}", errors_of(&e));
+    e.wait_for_commit("in flight");
+    std::thread::sleep(Duration::from_millis(300));
+    e._rt.block_on(e.ctrl.flush());
+    e.ctrl.send(Action::AddLocalRepo(e.repo.clone()));
+    let repo = e.repo.clone();
+    e.wait("re-added", move |s| s.repos.iter().any(|r| r.record.path == repo));
+    let new_id = e.ctrl.snapshot().repos[0].record.id;
+    assert_ne!(new_id, id, "R-158: a removed repo's ID is never reused");
+}
+
+// R-158: removing the newest repo and adding another gives a fresh ID, so
+// in-flight work for the removed repo can't match the new one.
+#[test]
+fn removed_repo_id_is_never_reused() {
+    let e = setup(Settings::default());
+    e.open();
+    let first = selected_id(&e);
+    let other = e.other_repo(&[]);
+    e.add_and_select(&other);
+    let removed = selected_id(&e);
+    assert_ne!(removed, first);
+    e.ctrl.send(Action::RemoveRepo { id: removed, move_to_trash: false });
+    e.wait("removed", move |s| !s.repos.iter().any(|r| r.record.id == removed));
+    let third = e._home.path().join("third");
+    std::fs::create_dir_all(&third).unwrap();
+    git(&e.env, &third, &["init", "-q", "-b", "main"]);
+    git(&e.env, &third, &["commit", "-q", "--allow-empty", "-m", "third"]);
+    let third = std::fs::canonicalize(&third).unwrap();
+    e.add_and_select(&third);
+    let id = selected_id(&e);
+    assert!(id != removed && id != first, "ID {id} reused (removed {removed})");
+}
+
+// R-159: an action scoped to a repo is dropped once another is selected.
+#[test]
+fn for_repo_action_is_dropped_after_switching_repos() {
+    let e = setup(Settings::default());
+    e.open();
+    let a = selected_id(&e);
+    let other = e.other_repo(&[("a.txt", "other\n")]);
+    e.add_and_select(&other);
+    let b = selected_id(&e);
+    std::fs::write(other.join("a.txt"), "dirty\n").unwrap();
+    e.write("a.txt", "dirty in a\n");
+    e.ctrl.send(Action::RefreshStatus);
+    e.wait("dirty", |s| s.repo.as_ref().is_some_and(|r| r.status.is_dirty()));
+    e.ctrl.send(Action::ForRepo { repo_id: a, action: Box::new(Action::DiscardFilesNoBackup(vec!["a.txt".into()])) });
+    e._rt.block_on(e.ctrl.flush());
+    std::thread::sleep(Duration::from_millis(300));
+    e._rt.block_on(e.ctrl.flush());
+    assert_eq!(std::fs::read_to_string(other.join("a.txt")).unwrap(), "dirty\n", "acted on the newly selected repo");
+    assert_eq!(e.read("a.txt"), "dirty in a\n");
+    e.ctrl.send(Action::ForRepo { repo_id: b, action: Box::new(Action::DiscardFilesNoBackup(vec!["a.txt".into()])) });
+    let p = other.join("a.txt");
+    e.wait("discarded in the selected repo", move |_| std::fs::read_to_string(&p).is_ok_and(|c| c == "other\n"));
+}
+
+// R-160: if HEAD switches branches before a queued amend runs, nothing is
+// amended (so no branch is left without a backup).
+#[cfg(unix)]
+#[test]
+fn amend_refuses_when_branch_switched_before_it_runs() {
+    let e = with_git_wrapper(
+        r#"#!/bin/sh
+case " $* " in
+  *" stash push "*)
+    if [ -f .git/pause-stash ]; then
+      touch .git/stash-started
+      while [ ! -f .git/resume-stash ]; do sleep 0.01; done
+    fi
+    ;;
+esac
+exec git "$@"
+"#,
+    );
+    let first = e.git(&["rev-parse", "HEAD"]).trim().to_string();
+    e.git(&["branch", "topic"]);
+    e.write(".git/pause-stash", "");
+    e.write("b.txt", "untracked\n");
+    e.refresh();
+    e.ctrl.send(Action::StashAll);
+    wait_for_path(&e.repo.join(".git/stash-started"));
+    e.ctrl.send(Action::Commit { summary: "amended".into(), description: "".into(), amend: true, co_authors: vec![] });
+    std::thread::sleep(Duration::from_millis(200));
+    e.git(&["checkout", "-q", "topic"]);
+    e.write(".git/resume-stash", "");
+    e.wait("refused", |s| s.errors.iter().any(|x| x.title == "Couldn't amend the commit" && x.message.contains("changed before the amend")));
+    e.idle();
+    assert_eq!(e.git(&["rev-parse", "refs/heads/topic"]).trim(), first);
+    assert_eq!(e.git(&["rev-parse", "refs/heads/main"]).trim(), first);
+    assert!(backups_with(&e, "Amend").is_empty());
+}
+
+// R-161: a post-commit hook that commits again doesn't make Undo target the
+// hook's commit.
+#[cfg(unix)]
+#[test]
+fn post_commit_hook_commit_marks_undo_moved() {
+    let e = setup(Settings::default());
+    e.open();
+    write_executable(
+        &e.repo.join(".git/hooks/post-commit"),
+        "#!/bin/sh\nif [ -z \"$IN_HOOK\" ]; then IN_HOOK=1 env -u GIT_INDEX_FILE git commit -q --allow-empty --no-verify -m hook; fi\n",
+    );
+    e.write("a.txt", "mine\n");
+    e.refresh();
+    e.ctrl.send(Action::Commit { summary: "mine".into(), description: "".into(), amend: false, co_authors: vec![] });
+    e.wait("committed", |s| s.repo.as_ref().is_some_and(|r| matches!(r.undo, Some(UndoBanner::Commit { .. }))));
+    e.idle();
+    assert_eq!(e.git(&["log", "-1", "--format=%s"]).trim(), "hook");
+    let mine = e.git(&["rev-parse", "HEAD~1"]).trim().to_string();
+    let Some(UndoBanner::Commit { oid, moved, summary, .. }) = undo_banner(&e) else { panic!("no commit banner") };
+    assert_eq!(summary, "mine");
+    assert_eq!(oid, mine, "Undo must point at gh-rustop's commit, not the hook's");
+    assert!(moved, "Undo must be unavailable while HEAD is past the commit");
+}
+
+// R-162: the comparison follows the compared branch: recomputed when it
+// moves, closed when it's deleted.
+#[test]
+fn compare_follows_branch_moves_and_deletion() {
+    let e = setup(Settings::default());
+    e.git(&["checkout", "-q", "-b", "feature"]);
+    e.write("f.txt", "1\n");
+    e.git(&["add", "f.txt"]);
+    e.git(&["commit", "-q", "-m", "f1"]);
+    let f1 = e.git(&["rev-parse", "HEAD"]).trim().to_string();
+    e.git(&["checkout", "-q", "main"]);
+    let head = e.git(&["rev-parse", "HEAD"]).trim().to_string();
+    e.open();
+    e.ctrl.send(Action::Compare(Some("feature".into())));
+    e.wait("compared", |s| s.repo.as_ref().and_then(|r| r.compare.as_ref()).is_some_and(|c| c.ahead.len() == 1 && c.preview.is_some()));
+    let c = e.ctrl.snapshot().repo.as_ref().unwrap().compare.clone().unwrap();
+    assert_eq!((c.head_oid.as_str(), c.other_oid.as_str()), (head.as_str(), f1.as_str()));
+
+    e.git(&["checkout", "-q", "feature"]);
+    e.write("f.txt", "2\n");
+    e.git(&["commit", "-q", "-am", "f2"]);
+    let f2 = e.git(&["rev-parse", "HEAD"]).trim().to_string();
+    e.git(&["checkout", "-q", "main"]);
+    e.ctrl.send(Action::WindowFocus(true));
+    let f2b = f2.clone();
+    e.wait("recompared", move |s| {
+        s.repo.as_ref().and_then(|r| r.compare.as_ref()).is_some_and(|c| c.other_oid == f2b && c.ahead.len() == 2 && c.preview.is_some())
+    });
+
+    e.git(&["branch", "-D", "feature"]);
+    e.ctrl.send(Action::WindowFocus(true));
+    e.wait("closed", |s| s.repo.as_ref().is_some_and(|r| r.compare.is_none() && !r.branches.iter().any(|b| b.name == "feature")));
+}
+
+// R-157: switching repos while "Stash and continue" runs still finishes the
+// confirmed merge on the original repo, and never touches the new one.
+#[cfg(unix)]
+#[test]
+fn stash_and_continue_finishes_on_original_repo_after_switch() {
+    let e = with_git_wrapper(
+        r#"#!/bin/sh
+case " $* " in
+  *" stash push "*)
+    if [ -f .git/pause-stash ]; then
+      touch .git/stash-started
+      while [ ! -f .git/resume-stash ]; do sleep 0.01; done
+    fi
+    ;;
+esac
+exec git "$@"
+"#,
+    );
+    let other = e.other_repo(&[]);
+    git(&e.env, &other, &["switch", "-q", "-c", "feature"]);
+    git(&e.env, &other, &["commit", "-q", "--allow-empty", "-m", "other feature"]);
+    git(&e.env, &other, &["switch", "-q", "main"]);
+    let other_head = git(&e.env, &other, &["rev-parse", "HEAD"]);
+    e.add_and_select(&other);
+    e.select_path(&e.repo);
+    e.git(&["checkout", "-q", "-b", "feature"]);
+    e.write("f.txt", "feature\n");
+    e.git(&["add", "f.txt"]);
+    e.git(&["commit", "-q", "-m", "feature work"]);
+    let feature = e.git(&["rev-parse", "HEAD"]);
+    e.git(&["checkout", "-q", "main"]);
+    e.write(".git/pause-stash", "");
+    e.write("a.txt", "dirty\n");
+    e.ctrl.send(Action::RefreshStatus);
+    e.wait("dirty repo", |s| s.repo.as_ref().is_some_and(|r| r.status.is_dirty() && r.branches.iter().any(|b| b.name == "feature")));
+    e.ctrl.send(Action::MergeBranch { branch: "feature".into(), squash: false });
+    e.wait("stash offered", |s| matches!(s.prompt, Some(Prompt::StashBeforeOperation { .. })));
+    e.ctrl.send(Action::ConfirmPrompt { dont_ask_again: false });
+    wait_for_path(&e.repo.join(".git/stash-started"));
+    e.select_path(&other);
+    e.write(".git/resume-stash", "");
+    let start = std::time::Instant::now();
+    while e.git(&["rev-parse", "HEAD"]) != feature && start.elapsed() < T {
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    assert_eq!(e.git(&["rev-parse", "HEAD"]), feature, "the confirmed merge never ran; errors: {:?}", errors_of(&e));
+    assert!(e.git(&["stash", "list"]).contains("!!gh-rustop<main>"));
+    e.idle();
+    assert_eq!(git(&e.env, &other, &["rev-parse", "HEAD"]), other_head, "the newly selected repo was merged");
+    assert_eq!(e.ctrl.snapshot().repo.as_ref().unwrap().paths.workdir, other);
+}
+
+// R-148: a remote that pushes to several URLs is never force pushed to.
+#[test]
+fn force_push_refuses_several_push_urls() {
+    let e = setup(Settings::default());
+    let bare = add_bare_remote(&e);
+    e.git(&["push", "-q", "-u", "origin", "main"]);
+    let pushed = e.git(&["rev-parse", "HEAD"]).trim().to_string();
+    let second = e._home.path().join("second.git");
+    git(&e.env, e._home.path(), &["init", "-q", "--bare", second.to_str().unwrap()]);
+    e.git(&["config", "--add", "remote.origin.pushurl", bare.to_str().unwrap()]);
+    e.git(&["config", "--add", "remote.origin.pushurl", second.to_str().unwrap()]);
+    e.write("a.txt", "rewritten\n");
+    e.git(&["commit", "-q", "-a", "--amend", "-m", "rewritten"]);
+    e.open();
+    e.wait("diverged", |s| s.repo.as_ref().and_then(|r| r.current_branch_info()).is_some_and(|b| b.ahead == 1 && b.behind == 1));
+    e.ctrl.send(Action::Push);
+    e.wait("force prompt", |s| matches!(s.prompt, Some(Prompt::ForcePush { .. })));
+    let Some(Prompt::ForcePush { branch, local_oid, remote, remote_branch, upstream_oid, push_urls, .. }) = e.ctrl.snapshot().prompt.clone() else {
+        unreachable!()
+    };
+    assert_eq!(push_urls.len(), 2);
+    e.ctrl.send(Action::ForcePush { branch, local_oid, remote, remote_branch, upstream_oid, push_urls });
+    e.wait("refused", |s| s.errors.iter().any(|x| x.title == "Couldn't force push" && x.message.contains("more than one URL")));
+    e.idle();
+    assert_eq!(git(&e.env, &bare, &["rev-parse", "refs/heads/main"]).trim(), pushed);
+    assert_eq!(git(&e.env, &second, &["for-each-ref"]).trim(), "");
+    assert!(backups_with(&e, "Force push").is_empty());
+}
+
+// R-148/R-31: with `pushurl` != `url`, deleting the remote branch leases
+// and backs up the tip on the server the delete goes to.
+#[test]
+fn delete_remote_branch_reads_the_tip_from_the_push_url() {
+    let e = setup(Settings::default());
+    let (bare, _local) = unmerged_feature_with_upstream(&e);
+    let server_tip = git(&e.env, &bare, &["rev-parse", "refs/heads/feature"]).trim().to_string();
+    // Fetches come from a mirror that doesn't have the branch.
+    let mirror = e._home.path().join("mirror.git");
+    git(&e.env, e._home.path(), &["init", "-q", "--bare", mirror.to_str().unwrap()]);
+    e.git(&["config", "remote.origin.pushurl", bare.to_str().unwrap()]);
+    e.git(&["config", "remote.origin.url", mirror.to_str().unwrap()]);
+    e.open();
+    e.wait("upstream loaded", |s| s.repo.as_ref().is_some_and(|r| r.branches.iter().any(|b| b.name == "feature" && b.upstream_remote.is_some())));
+    e.ctrl.send(Action::DeleteBranch { name: "feature".into(), delete_remote: true, force: false });
+    e.wait("force prompt", |s| matches!(&s.prompt, Some(Prompt::ForceDeleteBranch(t)) if t.name == "feature"));
+    e.ctrl.send(Action::ConfirmPrompt { dont_ask_again: false });
+    e.wait("deleted", |s| s.toasts.iter().any(|t| t.1.contains("Branch deleted")));
+    e.idle();
+    assert!(!git(&e.env, &bare, &["for-each-ref", "refs/heads/"]).contains("feature"), "the remote branch wasn't deleted");
+    e.wait("backup listed", |s| s.repo.as_ref().is_some_and(|r| r.backups.iter().any(|b| b.action == "Delete branch")));
+    let b = backups_with(&e, "Delete branch").remove(0);
+    let remote_entry = b.refs.iter().find(|r| r.name == "refs/remotes/origin/feature").expect("remote tip backed up");
+    assert_eq!(remote_entry.old.as_deref(), Some(server_tip.as_str()));
+}
+
+// R-152: Recover keeps what is in the way as a create-new copy that never
+// overwrites an existing `.before-restore` and keeps its permission bits.
+#[cfg(unix)]
+#[test]
+fn restore_discard_never_overwrites_before_restore_copies() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = setup(Settings::default());
+    e.open();
+    e.write("a.txt", "precious edit\n");
+    e.refresh();
+    e.ctrl.send(Action::DiscardFiles(vec!["a.txt".into()]));
+    e.idle();
+    e.ctrl.send(Action::LoadDiscards);
+    e.wait("discard recorded", |s| s.recover.len() == 1);
+    let id = e.ctrl.snapshot().recover[0].id.clone();
+    e.write("a.txt", "in the way\n");
+    std::fs::set_permissions(e.repo.join("a.txt"), std::fs::Permissions::from_mode(0o600)).unwrap();
+    e.write("a.txt.before-restore", "someone else's\n");
+    e.ctrl.send(Action::RestoreDiscard(id));
+    e.wait("restored", |s| s.recover.is_empty());
+    e.idle();
+    assert_eq!(e.read("a.txt"), "precious edit\n");
+    assert_eq!(e.read("a.txt.before-restore"), "someone else's\n");
+    assert_eq!(e.read("a.txt.before-restore-2"), "in the way\n");
+    assert_eq!(std::fs::metadata(e.repo.join("a.txt.before-restore-2")).unwrap().permissions().mode() & 0o7777, 0o600);
+}
+
+// R-160: a pre-commit hook that switches to another branch at the same
+// commit makes the amend rewrite that branch; it is the one backed up.
+#[cfg(unix)]
+#[test]
+fn amend_backs_up_the_branch_a_hook_switched_to() {
+    use std::os::unix::fs::PermissionsExt;
+    let e = setup(Settings::default());
+    e.open();
+    let first = e.git(&["rev-parse", "HEAD"]).trim().to_string();
+    let hook = e.repo.join(".git/hooks/pre-commit");
+    std::fs::write(&hook, "#!/bin/sh\nenv -u GIT_INDEX_FILE git checkout -q -b other\n").unwrap();
+    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    e.write("b.txt", "b\n");
+    e.refresh();
+    e.ctrl.send(Action::Commit { summary: "first amended".into(), description: "".into(), amend: true, co_authors: vec![] });
+    e.wait("amended", |s| s.repo.as_ref().is_some_and(|r| matches!(r.undo, Some(UndoBanner::Rewrite { .. }))));
+    e.idle();
+    let amended = e.git(&["rev-parse", "refs/heads/other"]).trim().to_string();
+    assert_ne!(amended, first);
+    assert_eq!(e.git(&["rev-parse", "refs/heads/main"]).trim(), first, "main was not the branch amended");
+    let Some(UndoBanner::Rewrite { backup_id, .. }) = undo_banner(&e) else { unreachable!() };
+    e.wait("backup listed", |s| s.repo.as_ref().is_some_and(|r| r.backups.iter().any(|b| b.id == backup_id)));
+    let b = backups_with(&e, "Amend").into_iter().find(|b| b.id == backup_id).unwrap();
+    assert_eq!(b.refs.len(), 1);
+    assert_eq!(b.refs[0].name, "refs/heads/other");
+    assert_eq!(b.refs[0].old.as_deref(), Some(first.as_str()));
+    assert_eq!(b.refs[0].new.as_deref(), Some(amended.as_str()));
+}
+
+// R-144: restoring an amend backup fails before moving the branch while
+// another process holds the index lock.
+#[test]
+fn restore_amend_refuses_while_index_is_locked() {
+    let e = setup(Settings::default());
+    e.open();
+    e.write("b.txt", "b\n");
+    e.refresh();
+    e.ctrl.send(Action::Commit { summary: "first amended".into(), description: "".into(), amend: true, co_authors: vec![] });
+    e.wait("amended", |s| s.repo.as_ref().is_some_and(|r| matches!(r.undo, Some(UndoBanner::Rewrite { .. }))));
+    e.idle();
+    let amended = e.git(&["rev-parse", "HEAD"]).trim().to_string();
+    let Some(UndoBanner::Rewrite { backup_id, .. }) = undo_banner(&e) else { unreachable!() };
+    std::fs::write(e.repo.join(".git/index.lock"), b"").unwrap();
+    e.ctrl.send(Action::UndoRewrite(backup_id));
+    e.wait("refused", |s| !s.errors.is_empty());
+    e.idle();
+    std::fs::remove_file(e.repo.join(".git/index.lock")).unwrap();
+    assert_eq!(e.git(&["rev-parse", "HEAD"]).trim(), amended, "the branch moved although the index was locked");
+}
+
+// R-157: "Stash and continue" stashes nothing once HEAD has switched
+// branches since the prompt.
+#[test]
+fn stash_before_operation_refuses_after_a_branch_switch() {
+    let e = setup(Settings::default());
+    e.git(&["branch", "feature"]);
+    e.git(&["branch", "other"]);
+    e.open();
+    e.write("a.txt", "dirty\n");
+    e.refresh();
+    e.wait("dirty", |s| s.repo.as_ref().is_some_and(|r| !r.status.files.is_empty()));
+    e.ctrl.send(Action::MergeBranch { branch: "feature".into(), squash: false });
+    e.wait("stash prompt", |s| matches!(s.prompt, Some(Prompt::StashBeforeOperation { .. })));
+    e.git(&["checkout", "-q", "other"]);
+    e.ctrl.send(Action::ConfirmPrompt { dont_ask_again: false });
+    e.wait("refused", |s| s.errors.iter().any(|x| x.message.contains("nothing was stashed")));
+    e.idle();
+    assert_eq!(e.git(&["stash", "list"]).trim(), "", "something was stashed");
+    assert_eq!(e.read("a.txt"), "dirty\n");
 }

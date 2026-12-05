@@ -41,7 +41,27 @@ async fn point_branch_at_pull_head(ctx: &OpCtx, n: u64, local: &str, fetched: &s
     let wd = ctx.wd();
     let fetched = fetched.to_string();
     let refname = format!("refs/heads/{local}");
+    // R-150: before the branch is created or moved. A linked worktree can
+    // have `pr/<n>` checked out while it's still unborn; creating the ref
+    // would give that worktree a HEAD its index knows nothing about.
+    if let Some(wt) = ops::checked_out_elsewhere(&ctx.runner, wd, &refname).await? {
+        return Err(GitError::new(
+            GitErrorKind::InvalidArgument,
+            format!("{local} is checked out in another worktree ({}), so it wasn't updated.", wt.display()),
+        ));
+    }
+    let is_current = commit::head_symref(&ctx.runner, wd).await?.as_deref() == Some(refname.as_str());
     let Some(cur) = commit::rev_parse_opt(&ctx.runner, wd, &refname).await? else {
+        // The same in this worktree: HEAD names the unborn branch, so
+        // creating it would show every file as a staged deletion.
+        if is_current {
+            return Err(GitError::new(
+                GitErrorKind::InvalidArgument,
+                format!(
+                    "{local} is checked out here but has no commits yet, so it wasn't created. Switch to another branch, then open pull request #{n} again."
+                ),
+            ));
+        }
         return ops::update_refs(&ctx.runner, wd, &[ops::RefUpdate { name: refname, new: Some(fetched), old: None }]).await;
     };
     if cur == fetched {
@@ -56,13 +76,6 @@ async fn point_branch_at_pull_head(ctx: &OpCtx, n: u64, local: &str, fetched: &s
             ),
         ));
     }
-    if let Some(wt) = ops::checked_out_elsewhere(&ctx.runner, wd, &refname).await? {
-        return Err(GitError::new(
-            GitErrorKind::InvalidArgument,
-            format!("{local} is checked out in another worktree ({}), so it wasn't updated.", wt.display()),
-        ));
-    }
-    let is_current = commit::head_symref(&ctx.runner, wd).await?.as_deref() == Some(refname.as_str());
     with_backup(ctx, "Update pull request branch", vec![refname.clone()], || async {
         if is_current {
             ctx.runner.cmd(wd).args(["merge", "--ff-only", "-q", &fetched]).run().await?;
@@ -493,5 +506,57 @@ mod tests {
         assert_eq!(store.backups(repo_id).unwrap().len(), 1);
         assert_eq!(git(&wd, &["for-each-ref", ops::TEMP_FETCH_PREFIX]), "", "temporary fetch refs must be removed");
         assert!(!wd.join(".git/FETCH_HEAD").exists(), "FETCH_HEAD must not be used");
+    }
+
+    fn test_runner() -> gh_rustop_git::GitRunner {
+        gh_rustop_git::GitRunner::new("git")
+            .with_env("GIT_CONFIG_NOSYSTEM", "1")
+            .with_env("GIT_CONFIG_GLOBAL", "/dev/null")
+            .with_env("GIT_AUTHOR_NAME", "T")
+            .with_env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .with_env("GIT_COMMITTER_NAME", "T")
+            .with_env("GIT_COMMITTER_EMAIL", "t@example.com")
+    }
+
+    // R-150: `pr/<n>` checked out unborn in a linked worktree, or in this
+    // one, is never created underneath it.
+    #[tokio::test]
+    async fn pull_branch_not_created_under_an_unborn_checkout() {
+        let tmp = tempfile::tempdir().unwrap();
+        let wd = tmp.path().join("repo");
+        std::fs::create_dir_all(&wd).unwrap();
+        git(&wd, &["init", "-q", "-b", "main"]);
+        let head = commit(&wd, "a.txt", "base");
+        let wt = tmp.path().join("wt");
+        git(&wd, &["worktree", "add", "-q", "--detach", wt.to_str().unwrap()]);
+        git(&wt, &["checkout", "-q", "--orphan", "pr/7"]);
+        let store = std::sync::Arc::new(gh_rustop_store::Store::open_in_memory().unwrap());
+        let repo_id = store.add_repo(&wd, "repo", None, &[]).unwrap();
+        let paths = gh_rustop_git::repo::open(&wd).unwrap();
+        let ctx = OpCtx { runner: test_runner(), paths, store, repo_id, exe: PathBuf::from("gh-rustop") };
+
+        let err = point_branch_at_pull_head(&ctx, 7, "pr/7", &head).await.unwrap_err();
+        assert!(err.message.contains("checked out in another worktree"), "{}", err.message);
+        let exists = |name: &str| {
+            std::process::Command::new("git")
+                .current_dir(&wd)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .args(["rev-parse", "--verify", "-q", name])
+                .output()
+                .unwrap()
+                .status
+                .success()
+        };
+        assert!(!exists("refs/heads/pr/7"), "pr/7 was created under the linked worktree");
+
+        // The same in this worktree.
+        git(&wd, &["checkout", "-q", "--orphan", "pr/8"]);
+        let err = point_branch_at_pull_head(&ctx, 8, "pr/8", &head).await.unwrap_err();
+        assert!(err.message.contains("checked out here"), "{}", err.message);
+        assert!(!exists("refs/heads/pr/8"));
+        // Elsewhere it's still created as before.
+        point_branch_at_pull_head(&ctx, 9, "pr/9", &head).await.unwrap();
+        assert!(exists("refs/heads/pr/9"));
     }
 }

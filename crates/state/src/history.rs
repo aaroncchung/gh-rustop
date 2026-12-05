@@ -592,6 +592,12 @@ impl Engine {
     // --------------------------------------------------------------- compare
 
     pub fn compare(&mut self, branch: Option<String>) {
+        self.compare_kind(branch, None);
+    }
+
+    /// [`Self::compare`], with `is_remote` (when known) picking between a
+    /// local and a remote-tracking branch of the same name (R-162).
+    pub(crate) fn compare_kind(&mut self, branch: Option<String>, is_remote: Option<bool>) {
         self.compare_gen += 1;
         let compare_gen = self.compare_gen;
         let Some(r) = self.repo_mut() else { return };
@@ -599,10 +605,16 @@ impl Engine {
             r.compare = None;
             return;
         };
-        let Some(head) = r.head.as_ref().and_then(|h| h.oid()).and_then(oid) else { return };
-        let Some(other_b) = r.branches.iter().find(|b| b.name == branch).cloned() else { return };
+        let Some(head_oid) = r.head.as_ref().and_then(|h| h.oid()).map(String::from) else { return };
+        let Some(head) = oid(&head_oid) else { return };
+        let Some(other_b) = r.branches.iter().find(|b| b.name == branch && is_remote.is_none_or(|x| b.is_remote == x)).cloned() else {
+            r.compare = None;
+            return;
+        };
         let Some(other_id) = oid(&other_b.oid) else { return };
-        r.compare = Some(CompareState { branch: branch.clone(), ..Default::default() });
+        // R-162: the counts and the merge preview are both for this pair.
+        r.compare =
+            Some(CompareState { branch: branch.clone(), other_is_remote: other_b.is_remote, head_oid, other_oid: other_b.oid.clone(), ..Default::default() });
         let paths = r.paths.clone();
         let id = r.id;
         self.spawn_blocking(
@@ -623,16 +635,16 @@ impl Engine {
         );
     }
 
+    /// The merge preview for the comparison open on `branch`, for the exact
+    /// commits its ahead/behind counts were computed for (R-162).
     pub fn preview_merge(&mut self, branch: String, compare_gen: u64) {
         let Some(r) = self.repo() else { return };
-        if r.compare.as_ref().is_none_or(|c| c.branch != branch) {
-            return;
-        }
+        let Some(c) = r.compare.as_ref().filter(|c| c.branch == branch) else { return };
+        let (head_oid, other_oid) = (c.head_oid.clone(), c.other_oid.clone());
         let runner = self.runner.clone();
         let wd = r.paths.workdir.clone();
         let id = r.id;
-        let b2 = branch.clone();
-        self.spawn(async move { ops::merge_preview(&runner, &wd, &b2).await }, move |e, res| {
+        self.spawn(async move { ops::merge_preview_commits(&runner, &wd, &head_oid, &other_oid).await }, move |e, res| {
             if e.compare_gen != compare_gen {
                 return;
             }

@@ -179,6 +179,10 @@ pub struct ConflictState {
     pub op: OperationKind,
     pub files: Vec<ConflictFile>,
     pub sides: SideNames,
+    /// Which instance of `op` this is ([`gh_rustop_git::conflict::operation_fingerprint`]),
+    /// read with the status. Continue/Skip/Abort refuse once it changed, and
+    /// files marked resolved are only remembered within one instance (R-153).
+    pub fingerprint: Option<String>,
 }
 
 impl ConflictState {
@@ -190,6 +194,14 @@ impl ConflictState {
 #[derive(Debug, Clone, Default)]
 pub struct CompareState {
     pub branch: String,
+    /// Whether `branch` is a remote-tracking branch: a local branch can be
+    /// named like one (`origin/topic`), and deleting it must not silently
+    /// retarget the comparison to the remote one (R-162).
+    pub other_is_remote: bool,
+    /// HEAD and the compared branch's tip the counts and the merge preview
+    /// were computed for, so both describe the same pair (R-162).
+    pub head_oid: String,
+    pub other_oid: String,
     pub ahead: Arc<Vec<ObjectId>>,
     pub behind: Arc<Vec<ObjectId>>,
     pub preview: Option<MergePreview>,
@@ -313,6 +325,24 @@ pub struct ForcePushTarget {
     pub remote: String,
     pub remote_branch: String,
     pub upstream_oid: String,
+    /// Where pushes to `remote` went when the confirmation was built
+    /// (`git remote get-url --push --all`), re-checked before pushing; more
+    /// than one is refused (R-148).
+    pub push_urls: Vec<String>,
+}
+
+/// What a confirmed `git branch -D` deletes, pinned when `-d` refused
+/// (R-149): the exact local tip and, when the remote branch goes too, the
+/// upstream and where pushes to its remote went.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ForceDeleteTarget {
+    pub name: String,
+    pub expected_oid: String,
+    pub delete_remote: bool,
+    /// `(remote, branch)` from `branch.<name>.remote`/`.merge`.
+    pub expected_upstream: Option<(String, String)>,
+    /// Where pushes to that remote went (`git remote get-url --push --all`).
+    pub push_urls: Vec<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -324,9 +354,19 @@ pub enum Prompt {
     /// Force push confirmation with the commits that will be overwritten.
     /// `branch`, `local_oid` and the upstream (`remote`, `remote_branch`)
     /// pin exactly what the confirmation was built for (R-30).
-    ForcePush { branch: String, local_oid: String, remote: String, remote_branch: String, upstream_oid: String, overwritten: Vec<(String, String)> },
+    /// `push_urls` pins where the push goes (R-148).
+    ForcePush {
+        branch: String,
+        local_oid: String,
+        remote: String,
+        remote_branch: String,
+        upstream_oid: String,
+        push_urls: Vec<String>,
+        overwritten: Vec<(String, String)>,
+    },
     /// `git branch -d` refused an unmerged branch: force delete it? (R-90)
-    ForceDeleteBranch { name: String, delete_remote: bool },
+    /// Pinned to the branch tip and upstream `-d` saw (R-149).
+    ForceDeleteBranch(ForceDeleteTarget),
     /// `openRepo` for a repo found on disk but not in the list.
     AddFoundRepo { path: PathBuf, request: OpenRepoRequest },
     /// `openRepo` for a repo not on disk: fill the Clone dialog.
@@ -414,6 +454,9 @@ pub struct AppState {
     pub errors: Vec<ErrorBanner>,
     pub notices: Vec<Notice>,
     pub prompt: Option<Prompt>,
+    /// Changes whenever `prompt` is shown, replaced or cleared, so an answer
+    /// meant for one prompt never reaches the next (R-159).
+    pub prompt_id: u64,
     pub clone: Option<CloneState>,
     pub focused: bool,
     pub update_available: Option<(String, String)>,
@@ -441,6 +484,7 @@ impl AppState {
             errors: Vec::new(),
             notices: Vec::new(),
             prompt: None,
+            prompt_id: 0,
             clone: None,
             focused: true,
             update_available: None,

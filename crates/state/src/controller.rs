@@ -25,6 +25,8 @@ use crate::model::*;
 
 pub(crate) type Apply = Box<dyn FnOnce(&mut Engine) + Send>;
 pub(crate) type OnRepoOpen = Box<dyn FnOnce(&mut Engine, RepoId) + Send>;
+/// A step [`Engine::run_op`] runs first, inside the same queued job (R-157).
+pub(crate) type PreOp = Box<dyn FnOnce(OpCtx) -> Pin<Box<dyn Future<Output = Result<(), GitError>> + Send>> + Send>;
 
 /// A queued write: runs to completion, then hands back its result handler.
 type Job = Pin<Box<dyn Future<Output = Apply> + Send>>;
@@ -169,6 +171,10 @@ impl Controller {
             confirmed: false,
             os_integration: cfg.os_integration,
             followup_attempts: HashMap::new(),
+            repo_list_gen: 0,
+            removing_paths: Arc::default(),
+            removed_ids: HashSet::new(),
+            pre_op: None,
             dirty: false,
         };
         runtime.spawn(engine.run(rx));
@@ -278,6 +284,19 @@ pub(crate) struct Engine {
     pub confirmed: bool,
     pub os_integration: bool,
     pub followup_attempts: HashMap<i64, u32>,
+    /// Bumped by every change to the repo list, so a list read that started
+    /// before one can't put back what it removed (R-155).
+    pub repo_list_gen: u64,
+    /// Folders of repos whose removal is still queued (R-155), keyed by
+    /// [`crate::repos::canonical_or_raw`]. Shared with the add-repo workers,
+    /// which hold the lock across their check and their database write.
+    pub removing_paths: Arc<parking_lot::Mutex<HashSet<PathBuf>>>,
+    /// Repos removed in this session (R-155): an add that read one of these
+    /// rows before it was deleted is dropped. Ids are never reused.
+    pub removed_ids: HashSet<RepoId>,
+    /// Consumed by the next [`Engine::run_op`]: runs before its job, in the
+    /// same queued write and on the same repo (R-157).
+    pub pre_op: Option<PreOp>,
     dirty: bool,
 }
 
@@ -485,6 +504,7 @@ impl Engine {
         F: FnOnce(OpCtx) -> Fut + Send + 'static,
         Fut: Future<Output = Result<T, GitError>> + Send + 'static,
     {
+        let pre = self.pre_op.take();
         let Some(mut ctx) = self.op_ctx() else { return };
         let refresh_runner = self.runner.clone();
         let wd = ctx.paths.workdir.clone();
@@ -500,7 +520,13 @@ impl Engine {
             Some(repo_id),
             Some(&label),
             async move {
-                let r = f(ctx).await;
+                let r = match pre {
+                    Some(pre) => match pre(ctx.clone()).await {
+                        Ok(()) => f(ctx).await,
+                        Err(e) => Err(e),
+                    },
+                    None => f(ctx).await,
+                };
                 drop(guard);
                 // Inside the queue, so it can't race the next write's index.lock.
                 gh_rustop_git::commit::refresh_index(&refresh_runner, &wd).await;
@@ -771,12 +797,12 @@ impl Engine {
                 self.pull(Some(rebase))
             }
             Push => self.push(),
-            ForcePush { branch, local_oid, remote, remote_branch, upstream_oid } => {
+            ForcePush { branch, local_oid, remote, remote_branch, upstream_oid, push_urls } => {
                 if self.discard_stale_prompt() {
                     return;
                 }
                 self.clear_prompt_if(|p| matches!(p, Prompt::ForcePush { .. }));
-                self.force_push(ForcePushTarget { branch, local_oid, remote, remote_branch, upstream_oid })
+                self.force_push(ForcePushTarget { branch, local_oid, remote, remote_branch, upstream_oid, push_urls })
             }
             PublishBranch => self.publish_branch(None),
 
@@ -853,6 +879,22 @@ impl Engine {
 
             LoadDiscards => self.load_discards(),
             RestoreDiscard(id) => self.restore_discard(id),
+
+            ForPrompt { prompt_id, repo_id, action } => {
+                let repo_ok = repo_id.is_none_or(|id| self.state.selected == Some(id) && self.is_current(id));
+                if self.state.prompt_id == prompt_id && repo_ok {
+                    self.handle(*action);
+                } else {
+                    tracing::info!(prompt_id, "dropped an answer to a prompt that is no longer shown");
+                }
+            }
+            ForRepo { repo_id, action } => {
+                if self.state.selected == Some(repo_id) && self.repo().map(|r| r.id) == Some(repo_id) {
+                    self.handle(*action);
+                } else {
+                    tracing::info!(repo_id, "dropped an action for a repo that is no longer selected");
+                }
+            }
         }
     }
 
@@ -872,6 +914,7 @@ impl Engine {
         let current_helper = self.state.prompt.as_ref().is_some_and(Self::is_helper_prompt);
         if current_helper {
             self.prompt_queue.push_back((prompt, repo_id));
+            return;
         } else if incoming_helper {
             if let Some(prev) = self.state.prompt.take() {
                 let prev_repo = self.prompt_repo.take();
@@ -883,6 +926,7 @@ impl Engine {
             self.state.prompt = Some(prompt);
             self.prompt_repo = repo_id;
         }
+        self.state.prompt_id = self.id();
     }
 
     pub fn clear_prompt_if(&mut self, pred: impl FnOnce(&Prompt) -> bool) {
@@ -895,6 +939,8 @@ impl Engine {
         let prompt = self.state.prompt.take()?;
         let repo_id = self.prompt_repo.take();
         self.promote_queued_prompt();
+        // Whatever shows next (or nothing) is a new prompt (R-159).
+        self.state.prompt_id = self.id();
         Some((prompt, repo_id))
     }
 
@@ -1202,6 +1248,140 @@ mod tests {
         assert!(s.repo.as_ref().unwrap().busy.is_none());
     }
 
+    /// Runs `f` on the engine and returns its result.
+    async fn on_engine<T: Send + 'static>(ctrl: &Controller, f: impl FnOnce(&mut Engine) -> T + Send + 'static) -> T {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        assert!(
+            ctrl.tx
+                .send(Msg::Apply(Box::new(move |e| {
+                    let _ = tx.send(f(e));
+                })))
+                .is_ok()
+        );
+        rx.await.expect("engine ran the closure")
+    }
+
+    // R-159: an answer reaches only the prompt it was given for, and only
+    // while its repo is still selected.
+    #[tokio::test]
+    async fn prompt_answers_only_reach_the_prompt_they_were_for() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctrl = controller(dir.path());
+        select_test_repo(&ctrl, dir.path(), Vec::new(), "https://github.com/o/r.git");
+        let first = on_engine(&ctrl, |e| {
+            e.set_prompt(Prompt::PullDiverged, Some(1));
+            e.state.prompt_id
+        })
+        .await;
+        let second = on_engine(&ctrl, |e| {
+            e.take_prompt();
+            e.set_prompt(Prompt::PullDiverged, Some(1));
+            e.state.prompt_id
+        })
+        .await;
+        assert_ne!(first, second);
+        ctrl.send(Action::ForPrompt { prompt_id: first, repo_id: Some(1), action: Box::new(Action::DismissPrompt) });
+        ctrl.send(Action::ForPrompt { prompt_id: second, repo_id: Some(2), action: Box::new(Action::DismissPrompt) });
+        let (shown, id) = on_engine(&ctrl, |e| (e.state.prompt.is_some(), e.state.prompt_id)).await;
+        assert!(shown, "a stale answer dismissed the new prompt");
+        assert_eq!(id, second);
+        ctrl.send(Action::ForPrompt { prompt_id: second, repo_id: Some(1), action: Box::new(Action::DismissPrompt) });
+        let (shown, id) = on_engine(&ctrl, |e| (e.state.prompt.is_some(), e.state.prompt_id)).await;
+        assert!(!shown);
+        assert_ne!(id, second, "clearing the prompt changes its id");
+    }
+
+    // R-153: files marked resolved are remembered only within the same
+    // operation instance.
+    #[tokio::test]
+    async fn marked_resolved_is_kept_only_within_one_operation_instance() {
+        use gh_rustop_git::conflict::{OperationKind, Resolution, SideNames};
+        let dir = tempfile::tempdir().unwrap();
+        let ctrl = controller(dir.path());
+        select_test_repo(&ctrl, dir.path(), Vec::new(), "https://github.com/o/r.git");
+        let marks = on_engine(&ctrl, |e| {
+            let op = OperationKind::Merge { merge_head: "a".repeat(40) };
+            let scans = vec![("f".to_string(), Resolution::Unresolved, false)];
+            let marked = |e: &Engine| e.repo().and_then(|r| r.conflicts.as_ref()).map(|c| c.files[0].marked_resolved);
+            e.repo_mut().unwrap().conflicts = Some(ConflictState {
+                op: op.clone(),
+                files: vec![ConflictFile { path: "f".into(), resolution: Resolution::Unresolved, marked_resolved: true, delete_modify: false }],
+                sides: SideNames { ours: "main".into(), theirs: "side".into() },
+                fingerprint: Some("merge:a".into()),
+            });
+            e.apply_status(Default::default(), Some((op.clone(), Some("merge:a".into()))), scans.clone(), None, None);
+            let same = marked(e);
+            e.apply_status(Default::default(), Some((op, Some("merge:b".into()))), scans, None, None);
+            (same, marked(e))
+        })
+        .await;
+        assert_eq!(marks, (Some(true), Some(false)));
+    }
+
+    // R-162: deleting a local branch named like a remote one closes the
+    // comparison instead of retargeting it to the remote branch.
+    #[tokio::test]
+    async fn compare_never_retargets_to_a_remote_branch_of_the_same_name() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctrl = controller(dir.path());
+        select_test_repo(&ctrl, dir.path(), Vec::new(), "https://github.com/o/r.git");
+        let still_open = on_engine(&ctrl, |e| {
+            let branch = |is_remote: bool, oid: &str| gh_rustop_git::refs::Branch {
+                name: "origin/topic".into(),
+                full_name: if is_remote { "refs/remotes/origin/topic".into() } else { "refs/heads/origin/topic".into() },
+                oid: oid.into(),
+                is_remote,
+                upstream: None,
+                upstream_remote: None,
+                upstream_branch: None,
+                ahead: 0,
+                behind: 0,
+                tip_time: 0,
+                tip_summary: String::new(),
+            };
+            let r = e.repo_mut().unwrap();
+            r.compare = Some(CompareState { branch: "origin/topic".into(), other_is_remote: false, other_oid: "a".repeat(40), ..Default::default() });
+            r.branches = Arc::new(vec![branch(true, &"b".repeat(40))]);
+            e.refresh_compare_if_moved();
+            e.repo().unwrap().compare.is_some()
+        })
+        .await;
+        assert!(!still_open, "the comparison moved to the remote branch");
+    }
+
+    // R-155: an add that read a row removed meanwhile is dropped.
+    #[tokio::test]
+    async fn add_completing_for_a_removed_repo_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let repo = dir.path().join("r");
+        std::fs::create_dir_all(&repo).unwrap();
+        let out = std::process::Command::new("git")
+            .args(["init", "-q"])
+            .arg(&repo)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", dir.path().join("none"))
+            .output()
+            .unwrap();
+        assert!(out.status.success());
+        let ctrl = controller(dir.path());
+        let repo2 = repo.clone();
+        let id = on_engine(&ctrl, move |e| {
+            let paths = gh_rustop_git::repo::discover(&repo2).unwrap();
+            let id = e.store.add_repo(&paths.workdir, "r", None, &[]).unwrap();
+            // Removed after the add's read (the row is still there for it).
+            e.removed_ids.insert(id);
+            e.add_local_repo(repo2, true);
+            id
+        })
+        .await;
+        ctrl.flush().await;
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        ctrl.flush().await;
+        let s = ctrl.snapshot();
+        assert!(!s.repos.iter().any(|r| r.record.id == id), "the removed repo came back");
+        assert_ne!(s.selected, Some(id));
+    }
+
     #[tokio::test]
     async fn add_upstream_remote_rejects_invalid_api_clone_url() {
         let dir = tempfile::tempdir().unwrap();
@@ -1300,5 +1480,159 @@ mod tests {
         assert!(cancel.load(Ordering::Relaxed));
         assert!(tokio::time::timeout(Duration::from_secs(2), refs).await.unwrap().unwrap_err().is_cancelled());
         assert!(tokio::time::timeout(Duration::from_secs(2), search).await.unwrap().unwrap_err().is_cancelled());
+    }
+
+    // R-155: a repo-list read that started before a removal can't put the
+    // removed repo back.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn stale_repo_list_read_cannot_resurrect_removed_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctrl = controller(dir.path());
+        let path = dir.path().join("gone");
+        std::fs::create_dir_all(&path).unwrap();
+        assert!(
+            ctrl.tx
+                .send(Msg::Apply(Box::new(move |e| {
+                    let id = e.store.add_repo(&path, "gone", None, &[]).unwrap();
+                    let record = e.store.repo_by_path(&path).unwrap().unwrap();
+                    e.state.repos = Arc::new(vec![RepoEntry { record, missing: false, summary: Default::default() }]);
+                    e.reload_repo_list();
+                    // Let the read finish (it still sees the row) before removing.
+                    std::thread::sleep(Duration::from_millis(300));
+                    e.remove_repo(id, false);
+                })))
+                .is_ok()
+        );
+        ctrl.flush().await;
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        ctrl.flush().await;
+        assert!(ctrl.snapshot().repos.is_empty(), "a stale list read resurrected the removed repo");
+    }
+
+    fn git_env() -> Vec<(String, String)> {
+        [
+            ("GIT_CONFIG_NOSYSTEM", "1"),
+            ("GIT_CONFIG_GLOBAL", "/dev/null"),
+            ("GIT_AUTHOR_NAME", "T"),
+            ("GIT_AUTHOR_EMAIL", "t@example.com"),
+            ("GIT_COMMITTER_NAME", "T"),
+            ("GIT_COMMITTER_EMAIL", "t@example.com"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect()
+    }
+
+    fn git(dir: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git").current_dir(dir).envs(git_env()).args(args).output().unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    // R-157: a pull request fetched for repo A is still checked out in A
+    // after the user switched to repo B, and B is left alone.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn fetched_pull_request_is_checked_out_in_its_repo_after_switching() {
+        let dir = tempfile::tempdir().unwrap();
+        let dirs = AppDirs { config: dir.path().join("config"), data: dir.path().join("data"), cache: dir.path().join("cache") };
+        let ctrl = Controller::start_on(
+            tokio::runtime::Handle::current(),
+            ControllerConfig {
+                dirs,
+                exe: PathBuf::new(),
+                settings: Settings::default(),
+                settings_error: None,
+                in_memory_db: true,
+                git_env: git_env(),
+                helpers: false,
+                os_integration: false,
+            },
+            Arc::new(|| {}),
+        );
+        let remote = dir.path().join("remote.git");
+        let a = dir.path().join("a");
+        let b = dir.path().join("b");
+        for d in [&a, &b] {
+            std::fs::create_dir_all(d).unwrap();
+            git(d, &["init", "-q", "-b", "main"]);
+            git(d, &["commit", "-q", "--allow-empty", "-m", "first"]);
+        }
+        git(dir.path(), &["init", "-q", "--bare", remote.to_str().unwrap()]);
+        git(&a, &["remote", "add", "origin", remote.to_str().unwrap()]);
+        git(&a, &["checkout", "-q", "-b", "feature"]);
+        git(&a, &["commit", "-q", "--allow-empty", "-m", "pr work"]);
+        let pr_head = git(&a, &["rev-parse", "HEAD"]);
+        git(&a, &["push", "-q", "origin", "feature", "main"]);
+        git(&a, &["checkout", "-q", "main"]);
+        git(&a, &["branch", "-q", "-D", "feature"]);
+        let b_head = git(&b, &["rev-parse", "HEAD"]);
+        let pr = gh_rustop_github::PullRequest {
+            number: 1,
+            title: "PR".into(),
+            url: "https://github.com/o/r/pull/1".into(),
+            is_draft: false,
+            author: None,
+            author_avatar: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+            review_decision: None,
+            head_ref: "feature".into(),
+            base_ref: "main".into(),
+            head_repo: Some("o/r".into()),
+            head_repo_clone_url: None,
+            head_repo_ssh_url: None,
+            head_owner: Some("o".into()),
+            is_cross_repository: false,
+            maintainer_can_modify: false,
+            head_oid: None,
+            checks_state: None,
+            checks: Vec::new(),
+        };
+        let (a2, b2, remote2) = (a.clone(), b.clone(), remote.clone());
+        assert!(
+            ctrl.tx
+                .send(Msg::Apply(Box::new(move |e| {
+                    let mut entries = Vec::new();
+                    let mut states = Vec::new();
+                    for (p, name) in [(&a2, "a"), (&b2, "b")] {
+                        let id = e.store.add_repo(p, name, None, &[]).unwrap();
+                        entries.push(RepoEntry { record: e.store.repo_by_path(p).unwrap().unwrap(), missing: false, summary: Default::default() });
+                        states.push(RepoState::new(id, gh_rustop_git::repo::open(p).unwrap(), name.into()));
+                    }
+                    e.state.repos = Arc::new(entries);
+                    let mut rb = states.pop().unwrap();
+                    let mut ra = states.pop().unwrap();
+                    ra.prs.list = Arc::new(vec![pr]);
+                    ra.prs.base_remote = Some("origin".into());
+                    ra.remotes = Arc::new(vec![gh_rustop_git::refs::Remote {
+                        name: "origin".into(),
+                        fetch_url: Some(remote2.to_string_lossy().into()),
+                        push_url: None,
+                    }]);
+                    rb.status_loaded = true;
+                    e.state.selected = Some(ra.id);
+                    e.state.repo = Some(Box::new(ra));
+                    e.checkout_pr(1, None);
+                    // The user switches to B while the fetch is queued.
+                    e.state.selected = Some(rb.id);
+                    e.state.repo = Some(Box::new(rb));
+                })))
+                .is_ok()
+        );
+        let start = Instant::now();
+        while start.elapsed() < Duration::from_secs(15) {
+            let out = std::process::Command::new("git").current_dir(&a).envs(git_env()).args(["symbolic-ref", "-q", "HEAD"]).output().unwrap();
+            if String::from_utf8_lossy(&out.stdout).trim() == "refs/heads/feature" {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        let errors: Vec<_> = ctrl.snapshot().errors.iter().map(|x| x.message.clone()).collect();
+        assert_eq!(git(&a, &["symbolic-ref", "HEAD"]), "refs/heads/feature", "errors: {errors:?}");
+        assert_eq!(git(&a, &["rev-parse", "HEAD"]), pr_head);
+        assert_eq!(git(&b, &["rev-parse", "HEAD"]), b_head);
+        assert_eq!(git(&b, &["symbolic-ref", "HEAD"]), "refs/heads/main");
+        ctrl.flush().await;
+        assert!(ctrl.wait_for(Duration::from_secs(2), |s| s.toasts.iter().any(|(_, t)| t.contains("Checked out pull request #1 in a"))).await);
     }
 }

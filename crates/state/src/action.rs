@@ -205,6 +205,8 @@ pub enum Action {
         remote_branch: String,
         /// The lease: the remote branch's expected tip.
         upstream_oid: String,
+        /// Where pushes to `remote` went when confirming (R-148).
+        push_urls: Vec<String>,
     },
     PublishBranch,
 
@@ -283,6 +285,24 @@ pub enum Action {
     // ------------------------------------------------------- recover
     LoadDiscards,
     RestoreDiscard(String),
+
+    /// The answer to a prompt: `action`, only while the prompt the user saw
+    /// (`AppState::prompt_id`) is still the one shown and, when `repo_id` is
+    /// set, that repo is still selected (R-159). The prompt dialog wraps
+    /// every button in this.
+    ForPrompt {
+        prompt_id: u64,
+        repo_id: Option<RepoId>,
+        action: Box<Action>,
+    },
+    /// `action`, only while `repo_id` is still the selected repo (R-159).
+    /// Dialogs the UI handles itself wrap their actions in this, so a repo
+    /// switch while one is open (a deep link, say) can't make them act on
+    /// the newly selected repo.
+    ForRepo {
+        repo_id: RepoId,
+        action: Box<Action>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
