@@ -1,8 +1,11 @@
 //! The Changes tab (F2, F3, F5): changed files with checkboxes, conflict
 //! controls, the commit box, and the diff.
 
-use gh_rustop_state::git::status::{ChangeKind, FileChange};
-use gh_rustop_state::{Action, Tab};
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use gh_rustop_state::git::status::{ChangeKind, FileChange, WorkingStatus};
+use gh_rustop_state::{Action, FileSel, Tab};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::button::{Button, ButtonVariants};
@@ -10,7 +13,7 @@ use gpui_component::checkbox::Checkbox;
 use gpui_component::input::{Enter as InputEnter, Input};
 use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
 use gpui_component::resizable::{h_resizable, resizable_panel};
-use gpui_component::{ActiveTheme, Disableable, Sizable, h_flex, v_flex};
+use gpui_component::{Disableable, Sizable, h_flex, v_flex};
 
 use crate::app_view::{AppView, on_menu};
 use crate::dialogs::Modal;
@@ -20,7 +23,7 @@ use crate::util;
 
 /// Tri-state checkbox: Some(true) checked, Some(false) empty, None partial.
 pub fn tri_box(state: Option<bool>, cx: &App) -> Div {
-    let t = cx.theme().clone();
+    let t = crate::kit::palette(cx);
     let filled = state != Some(false);
     div()
         .size(px(14.))
@@ -30,9 +33,9 @@ pub fn tri_box(state: Option<bool>, cx: &App) -> Div {
         .justify_center()
         .rounded(px(3.))
         .border_1()
-        .border_color(if filled { t.primary } else { t.input })
-        .when(filled, |el| el.bg(t.primary))
-        .text_color(t.primary_foreground)
+        .border_color(if filled { t.accent } else { t.border_strong })
+        .when(filled, |el| el.bg(t.accent))
+        .text_color(t.accent_fg)
         .text_size(px(10.))
         .child(match state {
             Some(true) => "✓",
@@ -41,7 +44,59 @@ pub fn tri_box(state: Option<bool>, cx: &App) -> Div {
         })
 }
 
+/// Tick-box state over the files that can be committed: `all` drives the
+/// header checkbox, `any` the commit button.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct CheckSummary {
+    /// Some(true) all ticked, Some(false) none (or nothing to tick), None mixed.
+    pub all: Option<bool>,
+    pub any: bool,
+}
+
+pub fn check_summary(files: &[FileChange], selection: &HashMap<String, FileSel>) -> CheckSummary {
+    let (mut ticked, mut empty, mut total) = (0usize, 0usize, 0usize);
+    for f in files.iter().filter(|f| f.kind != ChangeKind::IndexOnly && f.kind != ChangeKind::Conflicted) {
+        total += 1;
+        match selection.get(&f.path).map_or(Some(true), FileSel::is_checked) {
+            Some(true) => ticked += 1,
+            Some(false) => empty += 1,
+            None => {}
+        }
+    }
+    let all = if total == 0 || empty == total {
+        Some(false)
+    } else if ticked == total {
+        Some(true)
+    } else {
+        None
+    };
+    CheckSummary { all, any: empty < total }
+}
+
+/// [`check_summary`] for the snapshot it was worked out from. Holding the
+/// `Arc`s keeps their addresses from being reused by a later snapshot.
+pub struct CheckCache {
+    status: Arc<WorkingStatus>,
+    selection: Arc<HashMap<String, FileSel>>,
+    summary: CheckSummary,
+}
+
 impl AppView {
+    /// Worked out once per status and selection, not on every frame: the
+    /// list re-renders while it scrolls, and status can hold 10k+ files.
+    pub fn check_summary(&mut self) -> CheckSummary {
+        let state = self.state.clone();
+        let Some(r) = state.repo.as_deref() else { return CheckSummary { all: Some(false), any: false } };
+        if let Some(c) = &self.check_cache {
+            if Arc::ptr_eq(&c.status, &r.status) && Arc::ptr_eq(&c.selection, &r.selection) {
+                return c.summary;
+            }
+        }
+        let summary = check_summary(&r.status.files, &r.selection);
+        self.check_cache = Some(CheckCache { status: r.status.clone(), selection: r.selection.clone(), summary });
+        summary
+    }
+
     pub fn move_changes_selection(&mut self, delta: i64) {
         let Some(r) = self.repo() else { return };
         let files = &r.status.files;
@@ -82,12 +137,12 @@ impl AppView {
         let right: AnyElement = if has_files { self.render_diff(DiffSource::Changes, window, cx) } else { self.render_no_changes(cx).into_any_element() };
         h_resizable("changes-split")
             .child(resizable_panel().size(px(320.)).size_range(px(220.)..px(640.)).child(left))
-            .child(resizable_panel().child(div().size_full().border_l_1().border_color(cx.theme().border).child(right)))
+            .child(resizable_panel().child(div().size_full().border_l_1().border_color(crate::kit::palette(cx).border).child(right)))
     }
 
     fn render_no_changes(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let r = self.repo();
-        let t = cx.theme().clone();
+        let t = crate::kit::palette(cx);
         let ahead = r.and_then(|r| r.current_branch_info()).map(|b| b.ahead).unwrap_or(0);
         let no_upstream = r.and_then(|r| r.current_branch_info()).map(|b| b.upstream.is_none()).unwrap_or(false);
         let has_pr = r.and_then(|r| r.pr_for_current_branch()).is_some();
@@ -106,7 +161,7 @@ impl AppView {
                     v_flex()
                         .flex_1()
                         .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).child(title))
-                        .child(div().text_xs().text_color(t.muted_foreground).child(detail)),
+                        .child(div().text_xs().text_color(t.muted).child(detail)),
                 )
                 .child(button)
         };
@@ -116,9 +171,7 @@ impl AppView {
             .justify_center()
             .gap_3()
             .child(div().text_lg().font_weight(FontWeight::SEMIBOLD).child("No local changes"))
-            .when(stash, |el| {
-                el.child(div().text_sm().text_color(t.muted_foreground).child("You have stashed changes on this branch — restore them from the left."))
-            })
+            .when(stash, |el| el.child(div().text_sm().text_color(t.muted).child("You have stashed changes on this branch — restore them from the left.")))
             .when(no_upstream, |el| {
                 el.child(card(
                     "c-publish",
@@ -158,32 +211,20 @@ impl AppView {
     }
 
     fn render_file_list(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let all_state = self.check_summary().all;
         let Some(r) = self.repo() else { return div().into_any_element() };
-        let t = cx.theme().clone();
-        let files = r.status.files.clone();
-        let n = files.len();
-        let checkable: Vec<&FileChange> = files.iter().filter(|f| f.kind != ChangeKind::IndexOnly && f.kind != ChangeKind::Conflicted).collect();
-        let all_state = if checkable.is_empty() {
-            Some(false)
-        } else {
-            let states: Vec<Option<bool>> = checkable.iter().map(|f| r.file_sel(&f.path).is_checked()).collect();
-            if states.iter().all(|s| *s == Some(true)) {
-                Some(true)
-            } else if states.iter().all(|s| *s == Some(false)) {
-                Some(false)
-            } else {
-                None
-            }
-        };
+        let t = crate::kit::palette(cx);
+        let n = r.status.files.len();
         let stash = r.branch_stash().cloned();
         let busy = r.busy.is_some();
         let list = uniform_list(
             "changes-list",
             n,
             cx.processor(|this, range: std::ops::Range<usize>, _window, cx| {
-                let Some(r) = this.repo() else { return Vec::new() };
-                let files = r.status.files.clone();
-                range.filter_map(|i| files.get(i).map(|f| this.render_file_row(i, f, cx))).collect()
+                // Hold the snapshot's `Arc`, not a copy of every file: this
+                // runs on every frame while the list scrolls.
+                let Some(status) = this.repo().map(|r| r.status.clone()) else { return Vec::new() };
+                range.filter_map(|i| status.files.get(i).map(|f| this.render_file_row(i, f, cx))).collect()
             }),
         )
         .track_scroll(self.changes_scroll.clone())
@@ -241,7 +282,7 @@ impl AppView {
                         .gap_2()
                         .border_t_1()
                         .border_color(t.border)
-                        .bg(t.secondary)
+                        .bg(t.s2)
                         .text_sm()
                         .child(div().flex_1().child(format!("Stashed changes · {}", util::relative_time(s.time))))
                         .child(
@@ -262,7 +303,7 @@ impl AppView {
 
     fn render_file_row(&self, i: usize, f: &FileChange, cx: &mut Context<Self>) -> AnyElement {
         let Some(r) = self.repo() else { return div().into_any_element() };
-        let t = cx.theme().clone();
+        let t = crate::kit::palette(cx);
         let selected = r.selected_file.as_deref() == Some(f.path.as_str());
         let (letter, kind_name) = util::kind_letter(f.kind);
         let color = util::kind_color(f.kind, cx);
@@ -287,8 +328,8 @@ impl AppView {
             .gap_2()
             .text_sm()
             .cursor_pointer()
-            .when(selected, |el| el.bg(t.list_active))
-            .when(!selected, |el| el.hover(|s| s.bg(t.list_hover)))
+            .when(selected, |el| el.bg(t.sel))
+            .when(!selected, |el| el.hover(|s| s.bg(t.s2)))
             .on_click(cx.listener(move |this, ev: &ClickEvent, window, _| {
                 this.list_focus.focus(window);
                 if ev.click_count() >= 2 {
@@ -309,10 +350,10 @@ impl AppView {
             } else {
                 div().size(px(14.)).flex_none().into_any_element()
             })
-            .child(div().flex_1().min_w_0().truncate().child(div().flex().child(div().text_color(t.muted_foreground).child(dir)).child(name)))
+            .child(div().flex_1().min_w_0().truncate().child(div().flex().child(div().text_color(t.muted).child(dir)).child(name)))
             .when_some(conflict.clone(), |el, c| {
                 let unresolved = !c.marked_resolved && c.resolution != gh_rustop_state::git::conflict::Resolution::MarkersGone;
-                el.child(div().text_xs().text_color(if unresolved { t.warning } else { t.success }).child(if unresolved { "conflict" } else { "resolved" }))
+                el.child(div().text_xs().text_color(if unresolved { t.warn } else { t.ok }).child(if unresolved { "conflict" } else { "resolved" }))
             })
             .child(div().w(px(14.)).flex_none().text_xs().font_weight(FontWeight::BOLD).text_color(color).child(letter))
             .tooltip({
@@ -384,14 +425,10 @@ impl AppView {
     }
 
     fn render_commit_box(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let any_checked = self.check_summary().any;
         let Some(r) = self.repo() else { return div().into_any_element() };
-        let t = cx.theme().clone();
+        let t = crate::kit::palette(cx);
         let branch = r.current_branch().unwrap_or("HEAD").to_string();
-        let any_checked = r
-            .status
-            .files
-            .iter()
-            .any(|f| f.kind != ChangeKind::IndexOnly && f.kind != ChangeKind::Conflicted && r.file_sel(&f.path).is_checked() != Some(false));
         let summary_empty = self.summary.read(cx).value().trim().is_empty();
         let conflicts = r.conflicts.is_some();
         let busy = r.busy.is_some();
@@ -426,18 +463,13 @@ impl AppView {
             .child(Input::new(&self.summary))
             .child(Input::new(&self.description))
             .when(!co.is_empty(), |el| {
-                el.child(
-                    div()
-                        .text_xs()
-                        .text_color(t.muted_foreground)
-                        .child(format!("Co-authored by {}", co.iter().map(|c| c.0.clone()).collect::<Vec<_>>().join(", "))),
-                )
+                el.child(div().text_xs().text_color(t.muted).child(format!("Co-authored by {}", co.iter().map(|c| c.0.clone()).collect::<Vec<_>>().join(", "))))
             })
             .when(protected, |el| {
                 el.child(
                     div()
                         .text_xs()
-                        .text_color(t.warning)
+                        .text_color(t.warn)
                         .child(format!("{branch} is protected on GitHub. You may not be able to push to it — consider a new branch.")),
                 )
             })
@@ -481,5 +513,28 @@ impl AppView {
         let head = r.head.as_ref()?.oid()?.to_string();
         let d = r.history.as_ref()?.detail.as_ref()?;
         (d.info.id == head).then(|| (d.info.summary.clone(), d.info.body.clone()))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    // Not `super::*`: gpui's `test` attribute would shadow the built-in one.
+    use super::{ChangeKind, CheckSummary, FileChange, FileSel, HashMap, check_summary};
+
+    fn file(path: &str, kind: ChangeKind) -> FileChange {
+        FileChange { path: path.into(), old_path: None, kind, conflict: None, staged: false, submodule: false, mode_head: None, mode_worktree: None }
+    }
+
+    #[test]
+    fn check_summary_matches_the_ticks() {
+        let files = vec![file("a", ChangeKind::Modified), file("b", ChangeKind::Added), file("c", ChangeKind::Conflicted)];
+        let mut sel = HashMap::new();
+        // Untouched files count as ticked; conflicts never count.
+        assert_eq!(check_summary(&files, &sel), CheckSummary { all: Some(true), any: true });
+        sel.insert("a".to_string(), FileSel::None);
+        assert_eq!(check_summary(&files, &sel), CheckSummary { all: None, any: true });
+        sel.insert("b".to_string(), FileSel::None);
+        assert_eq!(check_summary(&files, &sel), CheckSummary { all: Some(false), any: false });
+        assert_eq!(check_summary(&files[2..], &HashMap::new()), CheckSummary { all: Some(false), any: false });
     }
 }

@@ -895,7 +895,7 @@ impl AppView {
             }
             Overlay::Modal => self.render_modal(window, cx)?,
         };
-        let t = cx.theme().clone();
+        let t = crate::kit::palette(cx);
         Some(
             div()
                 .id("modal-overlay")
@@ -915,7 +915,7 @@ impl AppView {
                         .track_focus(&self.modal_focus)
                         .w(px(if wide { 640. } else { 520. }))
                         .max_h(px(620.))
-                        .bg(t.popover)
+                        .bg(t.s1)
                         .border_1()
                         .border_color(t.border)
                         .rounded(t.radius_lg)
@@ -968,7 +968,7 @@ impl AppView {
     fn render_list(&self, cx: &mut Context<Self>) -> AnyElement {
         let items = self.modal_items(cx);
         let sel = self.modal_index.min(items.len().saturating_sub(1));
-        let t = cx.theme().clone();
+        let t = crate::kit::palette(cx);
         let co: Vec<(String, String)> = self.co_authors.clone();
         let is_co = matches!(self.modal, Modal::CoAuthors);
         v_flex()
@@ -989,8 +989,8 @@ impl AppView {
                             .rounded(t.radius)
                             .text_sm()
                             .cursor_pointer()
-                            .when(row == sel, |el| el.bg(t.list_active))
-                            .hover(|s| s.bg(t.list_hover))
+                            .when(row == sel, |el| el.bg(t.sel))
+                            .hover(|s| s.bg(t.s2))
                             .on_click(cx.listener(move |this, _, window, cx| {
                                 this.modal_index = row;
                                 this.last_confirm = None;
@@ -998,9 +998,9 @@ impl AppView {
                             }))
                             .when(is_co, |el| el.child(if checked { "☑" } else { "☐" }))
                             .child(div().flex_1().min_w_0().truncate().child(label.clone()))
-                            .child(div().text_xs().text_color(t.muted_foreground).child(detail.clone()))
+                            .child(div().text_xs().text_color(t.muted).child(detail.clone()))
                     }))
-                    .when(items.is_empty(), |el| el.child(div().p_2().text_sm().text_color(t.muted_foreground).child("Nothing matches"))),
+                    .when(items.is_empty(), |el| el.child(div().p_2().text_sm().text_color(t.muted).child("Nothing matches"))),
             )
             .into_any_element()
     }
@@ -1011,7 +1011,7 @@ impl AppView {
 
     fn render_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<(SharedString, AnyElement, AnyElement, bool)> {
         let modal = self.modal.clone();
-        let muted = cx.theme().muted_foreground;
+        let muted = crate::kit::palette(cx).muted;
         let note = |s: String| div().text_sm().text_color(muted).child(s);
         Some(match modal {
             Modal::None | Modal::Clone => return None,
@@ -1319,16 +1319,16 @@ impl AppView {
 
     fn render_sign_in(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let acc = self.state.account.clone();
-        let t = cx.theme().clone();
+        let t = crate::kit::palette(cx);
         let has_oauth = gh_rustop_state::gh::oauth_client_id().is_some();
         v_flex()
             .gap_3()
-            .when_some(acc.error.clone(), |el, e| el.child(div().text_sm().text_color(t.danger).child(e)))
+            .when_some(acc.error.clone(), |el, e| el.child(div().text_sm().text_color(t.bad).child(e)))
             .child(match acc.device_code.clone() {
                 Some(dc) => v_flex()
                     .gap_2()
                     .child(format!("Paste this code at {} (it's already copied):", dc.verification_uri))
-                    .child(div().text_2xl().font_family(t.mono_font_family.clone()).font_weight(FontWeight::BOLD).child(dc.user_code.clone()))
+                    .child(div().text_2xl().font_family(cx.theme().mono_font_family.clone()).font_weight(FontWeight::BOLD).child(dc.user_code.clone()))
                     .child(
                         h_flex()
                             .gap_2()
@@ -1357,27 +1357,27 @@ impl AppView {
                     .into_any_element(),
                 None => div()
                     .text_sm()
-                    .text_color(t.muted_foreground)
+                    .text_color(t.muted)
                     .child("Browser sign-in requires a GitHub OAuth App client ID (GH_RUSTOP_OAUTH_CLIENT_ID). Until one is configured, sign in with a personal access token below.")
                     .into_any_element(),
             })
-            .child(div().text_sm().text_color(t.muted_foreground).child("Or paste a classic token with the repo, read:org and workflow scopes:"))
+            .child(div().text_sm().text_color(t.muted).child("Or paste a classic token with the repo, read:org and workflow scopes:"))
             .child(
                 h_flex().child(
                     Button::new("pat-create").small().label("Create token on GitHub").on_click(|_, _, cx| crate::util::open_safe_url(cx, NEW_PAT_URL)),
                 ),
             )
             .child(Input::new(&self.field_a).mask_toggle().disabled(acc.sign_in_busy).w_full())
-            .when_some(acc.sign_in_error.clone(), |el, e| el.child(div().text_sm().text_color(t.danger).child(e)))
+            .when_some(acc.sign_in_error.clone(), |el, e| el.child(div().text_sm().text_color(t.bad).child(e)))
             .into_any_element()
     }
 
     fn render_recover(&self, cx: &mut Context<Self>) -> AnyElement {
         let list = self.state.recover.clone();
-        let t = cx.theme().clone();
+        let t = crate::kit::palette(cx);
         v_flex()
             .gap_1()
-            .when(list.is_empty(), |el| el.child(div().text_sm().text_color(t.muted_foreground).child("Nothing discarded in the last 14 days.")))
+            .when(list.is_empty(), |el| el.child(div().text_sm().text_color(t.muted).child("Nothing discarded in the last 14 days.")))
             .children(list.iter().enumerate().map(|(i, d)| {
                 let id = d.id.clone();
                 let repo = self.state.repo_entry(d.repo_id).map(|e| e.record.name.clone()).unwrap_or_else(|| "(removed repository)".into());
@@ -1392,7 +1392,7 @@ impl AppView {
                             .flex_1()
                             .min_w_0()
                             .child(div().text_sm().truncate().child(format!("{repo}: {}", d.files.join(", "))))
-                            .child(div().text_xs().text_color(t.muted_foreground).child(util::relative_time(d.created_at))),
+                            .child(div().text_xs().text_color(t.muted).child(util::relative_time(d.created_at))),
                     )
                     .child(
                         Button::new(("rec-show", i))
@@ -1414,13 +1414,13 @@ impl AppView {
     fn render_backups(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(r) = self.repo() else { return div().into_any_element() };
         let list = r.backups.clone();
-        let t = cx.theme().clone();
+        let t = crate::kit::palette(cx);
         v_flex()
             .gap_1()
             .child(
                 div()
                     .text_sm()
-                    .text_color(t.muted_foreground)
+                    .text_color(t.muted)
                     .child("Branches and stashes are backed up before history rewrites, deletes and force pushes. Backups are kept for 30 days."),
             )
             .when(list.is_empty(), |el| el.child(div().py_2().text_sm().child("No backups yet.")))
@@ -1437,7 +1437,7 @@ impl AppView {
                             .flex_1()
                             .min_w_0()
                             .child(div().text_sm().child(format!("{} · {}", b.action, refs.join(", "))))
-                            .child(div().text_xs().text_color(t.muted_foreground).child(util::relative_time(b.created_at))),
+                            .child(div().text_xs().text_color(t.muted).child(util::relative_time(b.created_at))),
                     )
                     .child(
                         Button::new(("bk-restore", i))
@@ -1453,10 +1453,10 @@ impl AppView {
     fn render_stashes(&self, cx: &mut Context<Self>) -> AnyElement {
         let Some(r) = self.repo() else { return div().into_any_element() };
         let list = r.stashes.clone();
-        let t = cx.theme().clone();
+        let t = crate::kit::palette(cx);
         v_flex()
             .gap_1()
-            .when(list.is_empty(), |el| el.child(div().text_sm().text_color(t.muted_foreground).child("No stashes.")))
+            .when(list.is_empty(), |el| el.child(div().text_sm().text_color(t.muted).child("No stashes.")))
             .children(list.iter().enumerate().map(|(i, s)| {
                 let (o1, o2, o3) = (s.oid.clone(), s.oid.clone(), s.oid.clone());
                 let label = match &s.branch_marker {
@@ -1470,11 +1470,11 @@ impl AppView {
                     .border_b_1()
                     .border_color(t.border)
                     .child(
-                        v_flex()
-                            .flex_1()
-                            .min_w_0()
-                            .child(div().text_sm().truncate().child(label))
-                            .child(div().text_xs().text_color(t.muted_foreground).child(format!("{} · {}", s.name, util::relative_time(s.time)))),
+                        v_flex().flex_1().min_w_0().child(div().text_sm().truncate().child(label)).child(div().text_xs().text_color(t.muted).child(format!(
+                            "{} · {}",
+                            s.name,
+                            util::relative_time(s.time)
+                        ))),
                     )
                     .child(
                         Button::new(("st-apply", i))
@@ -1501,11 +1501,11 @@ impl AppView {
         let Some(pr) = self.repo().and_then(|r| r.prs.list.iter().find(|p| p.number == number).cloned()) else {
             return div().child("This pull request is no longer listed.").into_any_element();
         };
-        let t = cx.theme().clone();
+        let t = crate::kit::palette(cx);
         v_flex()
             .gap_1()
             .child(div().text_sm().child(pr.title.clone()))
-            .when(pr.checks.is_empty(), |el| el.child(div().text_sm().text_color(t.muted_foreground).child("No checks reported.")))
+            .when(pr.checks.is_empty(), |el| el.child(div().text_sm().text_color(t.muted).child("No checks reported.")))
             .children(pr.checks.iter().enumerate().map(|(i, c)| {
                 let (glyph, color) = crate::prs::check_glyph(c.state, cx);
                 let url = c.details_url.clone();
@@ -1514,7 +1514,7 @@ impl AppView {
                     .py_1()
                     .child(div().text_color(color).child(glyph))
                     .child(div().flex_1().text_sm().child(c.name.clone()))
-                    .when_some(c.app.clone(), |el, a| el.child(div().text_xs().text_color(t.muted_foreground).child(a)))
+                    .when_some(c.app.clone(), |el, a| el.child(div().text_xs().text_color(t.muted).child(a)))
                     .when_some(url, |el, u| {
                         el.child(Button::new(("check-open", i)).xsmall().ghost().label("Details").on_click(move |_, _, cx| crate::util::open_safe_url(cx, &u)))
                     })
@@ -1544,7 +1544,7 @@ impl AppView {
     }
 
     fn render_clone(&mut self, c: &CloneState, _window: &mut Window, cx: &mut Context<Self>) -> (SharedString, AnyElement, AnyElement) {
-        let t = cx.theme().clone();
+        let t = crate::kit::palette(cx);
         let acc = self.state.account.clone();
         let q = self.text(&self.modal_filter, cx);
         let repos: Vec<_> = acc.repos.iter().cloned().collect();
@@ -1553,9 +1553,7 @@ impl AppView {
         let body = v_flex()
             .gap_3()
             .when(c.followup.is_some(), |el| {
-                el.child(
-                    div().text_sm().text_color(t.muted_foreground).child("A link asked to open this repository. It isn't on this computer yet — clone it?"),
-                )
+                el.child(div().text_sm().text_color(t.muted).child("A link asked to open this repository. It isn't on this computer yet — clone it?"))
             })
             .when(acc.user.is_some() && c.followup.is_none(), |el| {
                 el.child(
@@ -1564,7 +1562,7 @@ impl AppView {
                             .id("clone-repos")
                             .max_h(px(200.))
                             .overflow_y_scroll()
-                            .when(acc.repos_loading, |el| el.child(div().text_sm().text_color(t.muted_foreground).child("Loading…")))
+                            .when(acc.repos_loading, |el| el.child(div().text_sm().text_color(t.muted).child("Loading…")))
                             .children(idx.into_iter().take(200).map(|i| {
                                 let r = &repos[i];
                                 let url = r.clone_url.clone();
@@ -1576,11 +1574,11 @@ impl AppView {
                                     .rounded(t.radius)
                                     .text_sm()
                                     .cursor_pointer()
-                                    .when(url == c.url, |el| el.bg(t.list_active))
-                                    .hover(|s| s.bg(t.list_hover))
+                                    .when(url == c.url, |el| el.bg(t.sel))
+                                    .hover(|s| s.bg(t.s2))
                                     .child(div().flex_1().child(r.full_name.clone()))
-                                    .when(r.private, |el| el.child(div().text_xs().text_color(t.muted_foreground).child("private")))
-                                    .when(r.fork, |el| el.child(div().text_xs().text_color(t.muted_foreground).child("fork")))
+                                    .when(r.private, |el| el.child(div().text_xs().text_color(t.muted).child("private")))
+                                    .when(r.fork, |el| el.child(div().text_xs().text_color(t.muted).child("fork")))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         let u = url.clone();
                                         this.field_a.update(cx, |s, cx| s.set_value(u.clone(), window, cx));
@@ -1607,7 +1605,7 @@ impl AppView {
                     })),
                 ),
             ))
-            .when_some(c.error.clone(), |el, e| el.child(div().text_sm().text_color(t.danger).child(e)))
+            .when_some(c.error.clone(), |el, e| el.child(div().text_sm().text_color(t.bad).child(e)))
             .when(running, |el| {
                 let p = c.progress.clone();
                 let pct = p.as_ref().and_then(|p| p.overall.or(p.percent)).unwrap_or(0) as f32;
@@ -1615,7 +1613,7 @@ impl AppView {
                     v_flex()
                         .gap_1()
                         .child(div().text_sm().child(p.as_ref().map(|p| p.phase.clone()).unwrap_or_else(|| "Cloning…".into())))
-                        .child(div().h(px(6.)).w_full().rounded_full().bg(t.muted).child(div().h_full().rounded_full().bg(t.primary).w(relative(pct / 100.)))),
+                        .child(div().h(px(6.)).w_full().rounded_full().bg(t.s2).child(div().h_full().rounded_full().bg(t.accent).w(relative(pct / 100.)))),
                 )
             })
             .into_any_element();
@@ -1637,7 +1635,7 @@ impl AppView {
     }
 
     fn render_prompt(&mut self, p: &Prompt, _window: &mut Window, cx: &mut Context<Self>) -> (SharedString, AnyElement, AnyElement) {
-        let muted = cx.theme().muted_foreground;
+        let muted = crate::kit::palette(cx).muted;
         let note = move |s: String| div().text_sm().text_color(muted).child(s);
         let cancel = Button::new("prompt-cancel").label("Cancel").on_click(cx.listener(|this, _, w, cx| {
             this.send_prompt(Action::DismissPrompt);
@@ -1705,7 +1703,7 @@ impl AppView {
                 ]),
             ),
             Prompt::ForcePush { branch, remote, remote_branch, overwritten, .. } => {
-                let t = cx.theme().clone();
+                let t = crate::kit::palette(cx);
                 let body = v_flex()
                     .gap_2()
                     .child(note(format!(
@@ -1715,7 +1713,7 @@ impl AppView {
                         h_flex()
                             .gap_2()
                             .text_sm()
-                            .child(div().font_family(t.mono_font_family.clone()).text_color(t.muted_foreground).child(util::short(o).to_string()))
+                            .child(div().font_family(cx.theme().mono_font_family.clone()).text_color(t.muted).child(util::short(o).to_string()))
                             .child(s.clone())
                     })))
                     .into_any_element();
@@ -1813,7 +1811,7 @@ impl AppView {
 
     fn render_settings(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let sec = self.settings_section.min(SETTINGS_SECTIONS.len() - 1);
-        let t = cx.theme().clone();
+        let t = crate::kit::palette(cx);
         let nav = v_flex().w(px(130.)).flex_none().gap_0p5().children(SETTINGS_SECTIONS.iter().enumerate().map(|(i, name)| {
             div()
                 .id(("settings-nav", i))
@@ -1822,8 +1820,8 @@ impl AppView {
                 .rounded(t.radius)
                 .text_sm()
                 .cursor_pointer()
-                .when(i == sec, |el| el.bg(t.list_active))
-                .hover(|s| s.bg(t.list_hover))
+                .when(i == sec, |el| el.bg(t.sel))
+                .hover(|s| s.bg(t.s2))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.settings_section = i;
                     cx.notify()
@@ -1889,7 +1887,7 @@ impl AppView {
 
     fn settings_accounts(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let acc = self.state.account.clone();
-        let muted = cx.theme().muted_foreground;
+        let muted = crate::kit::palette(cx).muted;
         match acc.user {
             Some(u) => v_flex()
                 .gap_2()
@@ -1912,7 +1910,7 @@ impl AppView {
     fn settings_git(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let s = self.state.settings.clone();
         let id = self.state.identity.clone().unwrap_or_default();
-        let muted = cx.theme().muted_foreground;
+        let muted = crate::kit::palette(cx).muted;
         let has_repo = self.repo().is_some();
         v_flex()
             .gap_3()
@@ -2000,7 +1998,7 @@ impl AppView {
         let s = self.state.settings.clone();
         let editors = self.state.editors.clone();
         let terminals = self.state.terminals.clone();
-        let muted = cx.theme().muted_foreground;
+        let muted = crate::kit::palette(cx).muted;
         let pick = |id: &'static str, tools: &[gh_rustop_state::platform::launch::Tool], current: Option<String>, editor: bool, cx: &mut Context<Self>| {
             h_flex()
                 .gap_1()

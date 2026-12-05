@@ -10,7 +10,7 @@ use gpui::*;
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::Input;
 use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
-use gpui_component::{ActiveTheme, Sizable, h_flex, v_flex};
+use gpui_component::{Sizable, h_flex, v_flex};
 
 use crate::app_view::{AppView, on_menu};
 use crate::dialogs::Modal;
@@ -46,7 +46,7 @@ impl AppView {
     }
 
     pub fn render_sidebar(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = cx.theme().clone();
+        let t = crate::kit::palette(cx);
         let rows = self.sidebar_rows(cx);
         let selected = self.state.selected;
         v_flex()
@@ -55,7 +55,7 @@ impl AppView {
             .h_full()
             .border_r_1()
             .border_color(t.border)
-            .bg(t.sidebar)
+            .bg(t.s1)
             .child(
                 h_flex().p_2().gap_1().child(div().flex_1().child(Input::new(&self.repo_filter).small())).child(
                     Button::new("sidebar-add")
@@ -75,66 +75,67 @@ impl AppView {
                     .pb_2()
                     .children(rows.into_iter().enumerate().map(|(ri, row)| match row {
                         Row::Group(g) => {
-                            div().px_3().pt_2().pb_0p5().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(t.muted_foreground).child(g).into_any_element()
+                            div().px_3().pt_2().pb_0p5().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(t.muted).child(g).into_any_element()
                         }
                         Row::Repo(i) => self.render_sidebar_repo(ri, &self.state.repos[i], selected, cx),
                     }))
                     .when(self.state.repos.is_empty() && self.state.ready, |el| {
-                        el.child(div().p_3().text_sm().text_color(t.muted_foreground).child("No repositories yet."))
+                        el.child(div().p_3().text_sm().text_color(t.muted).child("No repositories yet."))
                     }),
             )
     }
 
     fn render_sidebar_repo(&self, ri: usize, e: &RepoEntry, selected: Option<i64>, cx: &mut Context<Self>) -> AnyElement {
-        let t = cx.theme().clone();
+        let t = crate::kit::palette(cx);
         let id = e.record.id;
         let is_sel = selected == Some(id);
         let s = &e.summary;
         let mut badges: Vec<(String, Hsla)> = Vec::new();
         if e.missing {
-            badges.push(("missing".into(), t.danger));
+            badges.push(("missing".into(), t.bad));
         } else {
             if s.conflicted {
-                badges.push(("!".into(), t.warning));
+                badges.push(("!".into(), t.warn));
             }
             if s.changed_files > 0 {
-                badges.push((format!("●{}", s.changed_files), t.muted_foreground));
+                badges.push((format!("●{}", s.changed_files), t.muted));
             }
             if s.behind > 0 {
-                badges.push((format!("↓{}", s.behind), t.muted_foreground));
+                badges.push((format!("↓{}", s.behind), t.muted));
             }
             if s.ahead > 0 {
-                badges.push((format!("↑{}", s.ahead), t.muted_foreground));
+                badges.push((format!("↑{}", s.ahead), t.muted));
             }
         }
         let path = e.record.path.clone();
-        let el =
-            h_flex()
-                .id(("repo", ri))
-                .mx_1()
-                .px_2()
-                .h(px(28.))
-                .gap_2()
-                .rounded(t.radius)
-                .text_sm()
-                .cursor_pointer()
-                .when(is_sel, |el| el.bg(t.sidebar_accent).text_color(t.sidebar_accent_foreground))
-                .when(!is_sel, |el| el.hover(|s| s.bg(t.sidebar_accent.opacity(0.6))))
-                .on_click(cx.listener(move |this, _, _, _| {
-                    if this.state.selected != Some(id) {
-                        this.send(Action::SelectRepo(id));
-                    }
-                }))
-                .child(
-                    v_flex().flex_1().min_w_0().child(div().truncate().child(e.record.name.clone())).when(is_sel, |el| {
-                        el.when_some(s.branch.clone(), |el, b| el.child(div().text_xs().truncate().text_color(t.muted_foreground).child(b)))
-                    }),
-                )
-                .children(badges.into_iter().map(|(b, c)| div().text_xs().text_color(c).child(b)))
-                .tooltip({
-                    let p = SharedString::from(path.display().to_string());
-                    move |window, cx| gpui_component::tooltip::Tooltip::new(p.clone()).build(window, cx)
-                });
+        let el = h_flex()
+            .id(("repo", ri))
+            .mx_1()
+            .px_2()
+            .h(px(28.))
+            .gap_2()
+            .rounded(t.radius)
+            .text_sm()
+            .cursor_pointer()
+            .when(is_sel, |el| el.bg(t.sel).text_color(t.fg))
+            .when(!is_sel, |el| el.hover(|s| s.bg(t.sel.opacity(0.6))))
+            .on_click(cx.listener(move |this, _, _, _| {
+                if this.state.selected != Some(id) {
+                    this.send(Action::SelectRepo(id));
+                }
+            }))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w_0()
+                    .child(div().truncate().child(e.record.name.clone()))
+                    .when(is_sel, |el| el.when_some(s.branch.clone(), |el, b| el.child(div().text_xs().truncate().text_color(t.muted).child(b)))),
+            )
+            .children(badges.into_iter().map(|(b, c)| div().text_xs().text_color(c).child(b)))
+            .tooltip({
+                let p = SharedString::from(path.display().to_string());
+                move |window, cx| gpui_component::tooltip::Tooltip::new(p.clone()).build(window, cx)
+            });
         let view = cx.entity().downgrade();
         let p = path.to_string_lossy().to_string();
         el.context_menu(move |menu, _, _| {

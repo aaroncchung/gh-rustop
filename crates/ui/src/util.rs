@@ -1,23 +1,9 @@
-//! Small shared helpers: theme, colours, time formatting.
+//! Small shared helpers: colours, time formatting.
 
 use gh_rustop_state::git::status::ChangeKind;
-use gh_rustop_state::store::settings::Theme;
 use gpui::*;
-use gpui_component::{ActiveTheme, ThemeMode};
 
-pub fn apply_theme(theme: Theme, window: &mut Window, cx: &mut App) {
-    match theme {
-        Theme::Light => gpui_component::Theme::change(ThemeMode::Light, Some(window), cx),
-        Theme::Dark => gpui_component::Theme::change(ThemeMode::Dark, Some(window), cx),
-        Theme::System => gpui_component::Theme::sync_system_appearance(Some(window), cx),
-    }
-}
-
-pub fn is_dark(cx: &App) -> bool {
-    cx.theme().mode.is_dark()
-}
-
-/// Diff colours that work on both themes.
+/// Diff colours from the palette.
 pub struct DiffColors {
     pub add_bg: Hsla,
     pub add_word: Hsla,
@@ -29,26 +15,15 @@ pub struct DiffColors {
 }
 
 pub fn diff_colors(cx: &App) -> DiffColors {
-    if is_dark(cx) {
-        DiffColors {
-            add_bg: hsla(140. / 360., 0.45, 0.20, 0.55),
-            add_word: hsla(140. / 360., 0.55, 0.32, 0.9),
-            del_bg: hsla(0., 0.50, 0.24, 0.55),
-            del_word: hsla(0., 0.60, 0.38, 0.9),
-            hunk_bg: hsla(210. / 360., 0.30, 0.22, 0.7),
-            gutter: hsla(0., 0., 0.5, 0.15),
-            selected_gutter: hsla(210. / 360., 0.75, 0.55, 0.9),
-        }
-    } else {
-        DiffColors {
-            add_bg: hsla(140. / 360., 0.60, 0.92, 1.0),
-            add_word: hsla(140. / 360., 0.60, 0.78, 1.0),
-            del_bg: hsla(0., 0.80, 0.95, 1.0),
-            del_word: hsla(0., 0.75, 0.85, 1.0),
-            hunk_bg: hsla(210. / 360., 0.60, 0.95, 1.0),
-            gutter: hsla(0., 0., 0.5, 0.10),
-            selected_gutter: hsla(210. / 360., 0.85, 0.55, 1.0),
-        }
+    let p = crate::kit::palette(cx);
+    DiffColors {
+        add_bg: p.diff_add_bg,
+        add_word: p.diff_add_word,
+        del_bg: p.diff_del_bg,
+        del_word: p.diff_del_word,
+        hunk_bg: p.diff_hunk_bg,
+        gutter: hsla(0., 0., 0.5, if p.dark { 0.15 } else { 0.10 }),
+        selected_gutter: p.accent,
     }
 }
 
@@ -65,13 +40,13 @@ pub fn kind_letter(k: ChangeKind) -> (&'static str, &'static str) {
 }
 
 pub fn kind_color(k: ChangeKind, cx: &App) -> Hsla {
-    let t = cx.theme().clone();
+    let t = crate::kit::palette(cx);
     match k {
-        ChangeKind::Added | ChangeKind::Untracked => t.success,
-        ChangeKind::Deleted => t.danger,
-        ChangeKind::Conflicted => t.warning,
-        ChangeKind::Renamed | ChangeKind::Copied => t.info,
-        _ => t.muted_foreground,
+        ChangeKind::Added | ChangeKind::Untracked => t.ok,
+        ChangeKind::Deleted => t.bad,
+        ChangeKind::Conflicted => t.warn,
+        ChangeKind::Renamed | ChangeKind::Copied => t.accent,
+        _ => t.muted,
     }
 }
 

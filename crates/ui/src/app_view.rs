@@ -46,6 +46,8 @@ pub struct AppView {
     pub co_authors: Vec<(String, String)>,
     pub diff_split: bool,
     pub changes_scroll: UniformListScrollHandle,
+    /// Header and commit-button tick state for the current snapshot.
+    pub(crate) check_cache: Option<crate::changes::CheckCache>,
     pub history_scroll: UniformListScrollHandle,
     /// R-118: `End` was pressed for this history generation; `true` once
     /// the walk is done and the last row's page was requested.
@@ -150,7 +152,7 @@ impl AppView {
         }));
         subs.push(cx.observe_window_appearance(window, |this: &mut Self, window, cx| {
             if this.state.settings.appearance.theme == store::settings::Theme::System {
-                util::apply_theme(store::settings::Theme::System, window, cx);
+                crate::kit::apply_theme(store::settings::Theme::System, window, cx);
             }
         }));
 
@@ -210,6 +212,7 @@ impl AppView {
             co_authors: Vec::new(),
             diff_split,
             changes_scroll: UniformListScrollHandle::new(),
+            check_cache: None,
             history_scroll: UniformListScrollHandle::new(),
             history_end_pending: None,
             diff_scroll: UniformListScrollHandle::new(),
@@ -303,7 +306,7 @@ impl AppView {
             self.diff_split = self.state.settings.diffs.layout == DiffLayout::Split;
         }
         if old.settings.appearance.theme != self.state.settings.appearance.theme {
-            util::apply_theme(self.state.settings.appearance.theme, window, cx);
+            crate::kit::apply_theme(self.state.settings.appearance.theme, window, cx);
         }
         if let Some(r) = self.state.repo.as_ref() {
             // Load the branch's draft when the branch (or repo) changes.
@@ -537,7 +540,7 @@ impl AppView {
             .gap_2()
             .pr_2()
             .child(div().pl_2().text_sm().font_weight(FontWeight::SEMIBOLD).child("gh-rustop"))
-            .child(div().text_xs().text_color(cx.theme().muted_foreground).child(concat!("v", env!("CARGO_PKG_VERSION"))))
+            .child(div().text_xs().text_color(crate::kit::palette(cx).muted).child(concat!("v", env!("CARGO_PKG_VERSION"))))
             .child(
                 Button::new("repo-button")
                     .ghost()
@@ -577,7 +580,7 @@ impl AppView {
                     h_flex()
                         .gap_1()
                         .text_xs()
-                        .text_color(cx.theme().muted_foreground)
+                        .text_color(crate::kit::palette(cx).muted)
                         .when(b.started.elapsed() > Duration::from_millis(300), |el| el.child(Spinner::new().xsmall()))
                         .child(format!("{}{}{}", b.label, phase, pct)),
                 )
@@ -640,7 +643,7 @@ impl AppView {
     }
 
     fn render_banners(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = cx.theme().clone();
+        let t = crate::kit::palette(cx);
         let mut col = v_flex().w_full();
         let banner = |id: SharedString, bg: Hsla| h_flex().id(id).w_full().px_3().py_1p5().gap_2().bg(bg).text_sm().items_center();
         let s = self.state.clone();
@@ -650,22 +653,21 @@ impl AppView {
                 None => "Git wasn't found. Install Git, or set its path in Settings › Git.".to_string(),
             };
             col = col.child(
-                banner("git-missing".into(), t.danger.opacity(0.15))
+                banner("git-missing".into(), t.bad.opacity(0.15))
                     .child(div().flex_1().child(msg))
                     .child(Button::new("recheck-git").xsmall().label("Check again").on_click(cx.listener(|this, _, _, _| this.send(Action::RecheckGit)))),
             );
         }
         if let Some(e) = &s.db_error {
             // R-35: persistent (no dismiss): nothing from this session is kept.
-            col = col.child(banner("db-error".into(), t.danger.opacity(0.18)).child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child(e.clone())));
+            col = col.child(banner("db-error".into(), t.bad.opacity(0.18)).child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child(e.clone())));
         }
         if let Some(e) = &s.settings_error {
-            col =
-                col.child(banner("settings-error".into(), t.warning.opacity(0.15)).child(format!("settings.toml couldn't be read, so defaults are used: {e}")));
+            col = col.child(banner("settings-error".into(), t.warn.opacity(0.15)).child(format!("settings.toml couldn't be read, so defaults are used: {e}")));
         }
         if s.links_disabled_notice {
             col = col.child(
-                banner("links-off".into(), t.info.opacity(0.12))
+                banner("links-off".into(), t.accent.opacity(0.12))
                     .child(div().flex_1().child("\"Open in Desktop\" links are turned off."))
                     .child(Button::new("links-on").xsmall().label("Turn on").on_click(cx.listener(|this, _, _, _| this.send(Action::EnableLinks)))),
             );
@@ -680,7 +682,7 @@ impl AppView {
                     .px_3()
                     .py_1p5()
                     .gap_1()
-                    .bg(t.danger.opacity(0.12))
+                    .bg(t.bad.opacity(0.12))
                     .text_sm()
                     .child(
                         h_flex()
@@ -704,7 +706,7 @@ impl AppView {
                                 .overflow_y_scroll()
                                 .font_family(cx.theme().mono_font_family.clone())
                                 .text_xs()
-                                .text_color(cx.theme().muted_foreground)
+                                .text_color(crate::kit::palette(cx).muted)
                                 .child(out),
                         )
                     }),
@@ -712,7 +714,7 @@ impl AppView {
         }
         for n in &s.notices {
             let id = n.id;
-            let mut row = banner(SharedString::from(format!("notice-{id}")), t.info.opacity(0.10)).child(div().flex_1().child(n.text.clone()));
+            let mut row = banner(SharedString::from(format!("notice-{id}")), t.accent.opacity(0.10)).child(div().flex_1().child(n.text.clone()));
             for (i, (label, action)) in n.actions.iter().enumerate() {
                 let a = action.clone();
                 row = row.child(Button::new(("notice-act", id as usize * 16 + i)).xsmall().label(label.clone()).on_click(cx.listener(move |this, _, _, _| {
@@ -731,7 +733,7 @@ impl AppView {
         }
         if let Some(r) = s.repo.as_deref() {
             if let Some(p) = &r.format_problem {
-                col = col.child(banner("format".into(), t.warning.opacity(0.15)).child(p.clone()));
+                col = col.child(banner("format".into(), t.warn.opacity(0.15)).child(p.clone()));
             }
             if let Some(c) = &r.conflicts {
                 col = col.child(self.render_conflict_banner(c, cx));
@@ -760,7 +762,7 @@ impl AppView {
                     None => undo_btn.on_click(cx.listener(move |this, _, _, _| this.send(action.clone()))),
                 };
                 col = col.child(
-                    banner("undo".into(), t.secondary)
+                    banner("undo".into(), t.s2)
                         .child(div().flex_1().child(text))
                         .child(undo_btn)
                         .child(Button::new("undo-dismiss").ghost().xsmall().label("✕").on_click(cx.listener(|this, _, _, _| this.send(Action::DismissUndo)))),
@@ -768,7 +770,7 @@ impl AppView {
             }
             if r.status.branch.head.is_none() && r.head.as_ref().map(|h| h.branch().is_none()).unwrap_or(false) && r.conflicts.is_none() {
                 col = col.child(
-                    banner("detached".into(), t.warning.opacity(0.12))
+                    banner("detached".into(), t.warn.opacity(0.12))
                         .child(div().flex_1().child("You're not on a branch (detached HEAD). New commits won't belong to any branch."))
                         .child(
                             Button::new("detached-new")
@@ -814,7 +816,7 @@ impl AppView {
     }
 
     fn render_conflict_banner(&self, c: &ConflictState, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = cx.theme().clone();
+        let t = crate::kit::palette(cx);
         let unresolved = c.unresolved();
         let step = match &c.op {
             OperationKind::Rebase { step: Some(s), total: Some(n), .. } => format!(" (step {s} of {n})"),
@@ -831,7 +833,7 @@ impl AppView {
             .px_3()
             .py_1p5()
             .gap_2()
-            .bg(t.warning.opacity(0.15))
+            .bg(t.warn.opacity(0.15))
             .text_sm()
             .child(div().flex_1().child(text))
             .when(c.op.supports_skip(), |el| {
@@ -880,14 +882,14 @@ impl AppView {
     }
 
     fn render_toasts(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = cx.theme().clone();
+        let t = crate::kit::palette(cx);
         v_flex().absolute().bottom_3().right_3().gap_1().children(self.state.toasts.iter().map(|(id, text)| {
             div()
                 .id(("toast", *id as usize))
                 .px_3()
                 .py_2()
                 .rounded(t.radius)
-                .bg(t.popover)
+                .bg(t.s1)
                 .border_1()
                 .border_color(t.border)
                 .shadow_md()
@@ -903,7 +905,7 @@ impl AppView {
             .justify_center()
             .gap_3()
             .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child("Let's get started"))
-            .child(div().text_sm().text_color(cx.theme().muted_foreground).child("Add a repository you already have, clone one, or create a new one."))
+            .child(div().text_sm().text_color(crate::kit::palette(cx).muted).child("Add a repository you already have, clone one, or create a new one."))
             .child(
                 h_flex()
                     .gap_2()
@@ -921,7 +923,7 @@ impl AppView {
                             .on_click(cx.listener(|this, _, window, cx| this.open_modal(Modal::CreateRepo, window, cx))),
                     ),
             )
-            .child(div().text_xs().text_color(cx.theme().muted_foreground).child("Tip: drop a folder onto this window to add it."))
+            .child(div().text_xs().text_color(crate::kit::palette(cx).muted).child("Tip: drop a folder onto this window to add it."))
     }
 }
 
@@ -988,7 +990,7 @@ impl Render for AppView {
             .id("app")
             .key_context(CTX_APP)
             .size_full()
-            .bg(cx.theme().background)
+            .bg(crate::kit::palette(cx).s0)
             .on_action(cx.listener(Self::on_show_changes))
             .on_action(cx.listener(Self::on_show_history))
             .on_action(cx.listener(Self::on_show_prs))

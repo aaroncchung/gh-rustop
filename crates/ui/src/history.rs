@@ -125,7 +125,7 @@ impl AppView {
         if self.repo().is_some_and(|r| r.history.is_none() && r.format_problem.is_none()) {
             self.send(Action::LoadHistoryPage(0));
         }
-        let t = cx.theme().clone();
+        let t = crate::kit::palette(cx);
         let compare = self.repo().and_then(|r| r.compare.clone());
         let left = v_flex()
             .size_full()
@@ -143,11 +143,11 @@ impl AppView {
         let right = self.render_commit_detail(window, cx);
         h_resizable("history-split")
             .child(resizable_panel().size(px(360.)).size_range(px(240.)..px(720.)).child(left))
-            .child(resizable_panel().child(div().size_full().border_l_1().border_color(cx.theme().border).child(right)))
+            .child(resizable_panel().child(div().size_full().border_l_1().border_color(crate::kit::palette(cx).border).child(right)))
     }
 
     fn render_compare(&self, c: &CompareState, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = cx.theme().clone();
+        let t = crate::kit::palette(cx);
         let branch = c.branch.clone();
         let b2 = branch.clone();
         let cur = self.repo().and_then(|r| r.current_branch()).unwrap_or("current").to_string();
@@ -160,7 +160,7 @@ impl AppView {
             .gap_1()
             .border_b_1()
             .border_color(t.border)
-            .bg(t.secondary)
+            .bg(t.s2)
             .text_sm()
             .child(
                 h_flex()
@@ -168,7 +168,7 @@ impl AppView {
                     .child(div().flex_1().child(format!("{cur} vs {branch}")))
                     .child(Button::new("compare-close").ghost().xsmall().label("✕").on_click(cx.listener(|this, _, _, _| this.send(Action::Compare(None))))),
             )
-            .child(div().text_xs().text_color(t.muted_foreground).child(format!("{} behind · {} ahead · {}", c.behind.len(), c.ahead.len(), preview)))
+            .child(div().text_xs().text_color(t.muted).child(format!("{} behind · {} ahead · {}", c.behind.len(), c.ahead.len(), preview)))
             .child(
                 h_flex()
                     .gap_2()
@@ -208,7 +208,7 @@ impl AppView {
                                 .flex()
                                 .items_center()
                                 .text_sm()
-                                .text_color(cx.theme().muted_foreground)
+                                .text_color(crate::kit::palette(cx).muted)
                                 .child(if searching { "Searching…" } else { "Loading…" })
                                 .into_any_element();
                         }
@@ -232,16 +232,16 @@ impl AppView {
             .flex_1()
             .min_h_0()
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, _| this.list_focus.focus(window)))
-            .when_some(err, |el, e| el.child(div().p_2().text_sm().text_color(cx.theme().danger).child(e)))
+            .when_some(err, |el, e| el.child(div().p_2().text_sm().text_color(crate::kit::palette(cx).bad).child(e)))
             .when(n == 0 && !more, |el| {
-                el.child(div().p_3().text_sm().text_color(cx.theme().muted_foreground).child(if searching { "No commits match." } else { "No commits yet." }))
+                el.child(div().p_3().text_sm().text_color(crate::kit::palette(cx).muted).child(if searching { "No commits match." } else { "No commits yet." }))
             })
             .child(list)
     }
 
     fn render_commit_row(&self, i: usize, row: RowData, cx: &mut Context<Self>) -> AnyElement {
         let Some(h) = self.repo().and_then(|r| r.history.as_ref()) else { return div().into_any_element() };
-        let t = cx.theme().clone();
+        let t = crate::kit::palette(cx);
         let selected = h.selected == Some(row.oid);
         let multi = h.multi.contains(&row.oid);
         let unpushed = h.unpushed.contains(&row.oid);
@@ -258,8 +258,8 @@ impl AppView {
             .border_b_1()
             .border_color(t.border.opacity(0.5))
             .cursor_pointer()
-            .when(selected || multi, |el| el.bg(t.list_active))
-            .when(!(selected || multi), |el| el.hover(|s| s.bg(t.list_hover)))
+            .when(selected || multi, |el| el.bg(t.sel))
+            .when(!(selected || multi), |el| el.hover(|s| s.bg(t.s2)))
             .on_click(cx.listener(move |this, ev: &ClickEvent, window, _| {
                 this.list_focus.focus(window);
                 if ev.modifiers().control || ev.modifiers().platform {
@@ -275,15 +275,15 @@ impl AppView {
                     .child(div().flex_1().min_w_0().truncate().child(row.summary.clone()))
                     .children(labels.iter().take(3).map(|l| {
                         let c = match l.kind {
-                            RefLabelKind::Local => t.primary,
-                            RefLabelKind::Remote => t.info,
-                            RefLabelKind::Tag => t.warning,
+                            RefLabelKind::Local => t.accent,
+                            RefLabelKind::Remote => t.accent,
+                            RefLabelKind::Tag => t.warn,
                         };
                         div().px_1().rounded(px(3.)).border_1().border_color(c).text_color(c).text_xs().child(l.name.clone())
                     }))
-                    .when(unpushed, |el| el.child(div().text_xs().text_color(t.muted_foreground).child("↑"))),
+                    .when(unpushed, |el| el.child(div().text_xs().text_color(t.muted).child("↑"))),
             )
-            .child(div().text_xs().text_color(t.muted_foreground).truncate().child(format!(
+            .child(div().text_xs().text_color(t.muted).truncate().child(format!(
                 "{} · {}{}",
                 row.author,
                 util::relative_time(row.time),
@@ -365,7 +365,7 @@ impl AppView {
 
     fn render_commit_detail(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(h) = self.repo().and_then(|r| r.history.as_ref()) else { return div().into_any_element() };
-        let t = cx.theme().clone();
+        let t = crate::kit::palette(cx);
         if h.multi.len() >= 2 {
             return v_flex()
                 .size_full()
@@ -373,7 +373,7 @@ impl AppView {
                 .justify_center()
                 .gap_2()
                 .child(format!("{} commits selected", h.multi.len()))
-                .child(div().text_sm().text_color(t.muted_foreground).child("Right-click to squash or cherry-pick them."))
+                .child(div().text_sm().text_color(t.muted).child("Right-click to squash or cherry-pick them."))
                 .into_any_element();
         }
         let Some(d) = h.detail.clone() else {
@@ -381,7 +381,7 @@ impl AppView {
                 .size_full()
                 .items_center()
                 .justify_center()
-                .text_color(t.muted_foreground)
+                .text_color(t.muted)
                 .child(if h.selected.is_some() { "Loading…" } else { "Select a commit" })
                 .into_any_element();
         };
@@ -401,10 +401,10 @@ impl AppView {
                 h_flex()
                     .gap_2()
                     .text_xs()
-                    .text_color(t.muted_foreground)
+                    .text_color(t.muted)
                     .child(format!("{} <{}>", info.author.name, info.author.email))
                     .child(util::relative_time(info.author.time))
-                    .child(div().font_family(t.mono_font_family.clone()).child(util::short(&info.id).to_string()))
+                    .child(div().font_family(cx.theme().mono_font_family.clone()).child(util::short(&info.id).to_string()))
                     .when(info.parents.len() > 1, |el| {
                         el.child(format!("merge of {}", info.parents.iter().map(|p| util::short(p).to_string()).collect::<Vec<_>>().join(", ")))
                     }),
@@ -412,11 +412,11 @@ impl AppView {
         let file_list = v_flex().id("commit-files").size_full().overflow_y_scroll().children(files.iter().enumerate().map(|(i, f)| {
             let path = if f.new_path.is_empty() { f.old_path.clone() } else { f.new_path.clone() };
             let (letter, color) = match f.status {
-                gh_rustop_state::git::diff::RawStatus::Added => ("A", t.success),
-                gh_rustop_state::git::diff::RawStatus::Deleted => ("D", t.danger),
-                gh_rustop_state::git::diff::RawStatus::Renamed => ("R", t.info),
-                gh_rustop_state::git::diff::RawStatus::Copied => ("C", t.info),
-                _ => ("M", t.muted_foreground),
+                gh_rustop_state::git::diff::RawStatus::Added => ("A", t.ok),
+                gh_rustop_state::git::diff::RawStatus::Deleted => ("D", t.bad),
+                gh_rustop_state::git::diff::RawStatus::Renamed => ("R", t.accent),
+                gh_rustop_state::git::diff::RawStatus::Copied => ("C", t.accent),
+                _ => ("M", t.muted),
             };
             h_flex()
                 .id(("commit-file", i))
@@ -425,8 +425,8 @@ impl AppView {
                 .gap_2()
                 .text_sm()
                 .cursor_pointer()
-                .when(sel == Some(i), |el| el.bg(t.list_active))
-                .hover(|s| s.bg(t.list_hover))
+                .when(sel == Some(i), |el| el.bg(t.sel))
+                .hover(|s| s.bg(t.s2))
                 .on_click(cx.listener(move |this, _, _, _| this.send(Action::SelectCommitFile(i))))
                 .child(div().flex_1().min_w_0().truncate().child(path))
                 .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(color).child(letter))
@@ -439,7 +439,7 @@ impl AppView {
                 div().flex_1().min_h_0().child(
                     v_resizable("commit-split")
                         .child(resizable_panel().size(px(160.)).size_range(px(60.)..px(480.)).child(file_list))
-                        .child(resizable_panel().child(div().size_full().border_t_1().border_color(cx.theme().border).child(diff))),
+                        .child(resizable_panel().child(div().size_full().border_t_1().border_color(crate::kit::palette(cx).border).child(diff))),
                 ),
             )
             .into_any_element()

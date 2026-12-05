@@ -552,7 +552,7 @@ impl AppView {
                 .size_full()
                 .items_center()
                 .justify_center()
-                .text_color(cx.theme().muted_foreground)
+                .text_color(crate::kit::palette(cx).muted)
                 .child("Select a file to see its changes")
                 .into_any_element();
         };
@@ -602,11 +602,19 @@ impl AppView {
     }
 
     fn diff_message(&self, msg: &str, cx: &mut Context<Self>) -> AnyElement {
-        v_flex().size_full().items_center().justify_center().px_6().text_sm().text_color(cx.theme().muted_foreground).child(msg.to_string()).into_any_element()
+        v_flex()
+            .size_full()
+            .items_center()
+            .justify_center()
+            .px_6()
+            .text_sm()
+            .text_color(crate::kit::palette(cx).muted)
+            .child(msg.to_string())
+            .into_any_element()
     }
 
     fn render_diff_header(&self, ld: &LoadedDiff, src: DiffSource, cx: &mut Context<Self>) -> AnyElement {
-        let t = cx.theme().clone();
+        let t = crate::kit::palette(cx);
         let stats = ld.diff.text().map(|t| format!("+{} −{}", t.added(), t.deleted()));
         let name = match &ld.old_path {
             Some(o) if o != &ld.path => format!("{o} → {}", ld.path),
@@ -622,11 +630,11 @@ impl AppView {
             .border_b_1()
             .border_color(t.border)
             .text_sm()
-            .child(div().flex_1().min_w_0().truncate().font_family(t.mono_font_family.clone()).child(name))
+            .child(div().flex_1().min_w_0().truncate().font_family(cx.theme().mono_font_family.clone()).child(name))
             .when(ld.diff.mode_changed(), |el| {
-                el.child(div().text_xs().text_color(t.warning).child(format!("mode {:o} → {:o}", ld.diff.old_mode, ld.diff.new_mode)))
+                el.child(div().text_xs().text_color(t.warn).child(format!("mode {:o} → {:o}", ld.diff.old_mode, ld.diff.new_mode)))
             })
-            .when_some(stats, |el, s| el.child(div().text_xs().text_color(t.muted_foreground).child(s)))
+            .when_some(stats, |el, s| el.child(div().text_xs().text_color(t.muted).child(s)))
             .when(src == DiffSource::Changes && ld.diff.text().is_some(), |el| {
                 el.child(
                     Button::new("more-context")
@@ -681,11 +689,11 @@ impl AppView {
         // Built in `on_state`, off the render path (R-115).
         let Some(sides) = self.image_previews.sides_for(images) else { return self.diff_message("Loading preview…", cx) };
         let side = |label: &'static str, side: &PreviewSide, cx: &mut Context<Self>| {
-            let t = cx.theme().clone();
+            let t = crate::kit::palette(cx);
             let (info, body): (String, AnyElement) = match side {
-                PreviewSide::Missing => (String::new(), div().text_sm().text_color(t.muted_foreground).child("(none)").into_any_element()),
+                PreviewSide::Missing => (String::new(), div().text_sm().text_color(t.muted).child("(none)").into_any_element()),
                 PreviewSide::TooLarge { width, height } => {
-                    (format!(" · {width}×{height}"), div().text_sm().text_color(t.muted_foreground).child("Too large to preview").into_any_element())
+                    (format!(" · {width}×{height}"), div().text_sm().text_color(t.muted).child("Too large to preview").into_any_element())
                 }
                 PreviewSide::Image { image, dims, bytes } => (
                     format!("{} · {:.1} KB", dims.map(|(w, h)| format!(" · {w}×{h}")).unwrap_or_default(), *bytes as f64 / 1024.0),
@@ -697,7 +705,7 @@ impl AppView {
                         .into_any_element(),
                 ),
             };
-            v_flex().flex_1().min_w_0().gap_1().items_center().child(div().text_xs().text_color(t.muted_foreground).child(format!("{label}{info}"))).child(body)
+            v_flex().flex_1().min_w_0().gap_1().items_center().child(div().text_xs().text_color(t.muted).child(format!("{label}{info}"))).child(body)
         };
         h_flex()
             .id("image-diff")
@@ -863,7 +871,7 @@ impl AppView {
         };
         let clickable = l.kind != LineKind::Context;
         let is_cursor = self.diff_cursor_line() == Some(i);
-        let ring = cx.theme().ring;
+        let ring = crate::kit::palette(cx).accent;
         div()
             .id(("gutter", i))
             .w(px(14.))
@@ -930,7 +938,7 @@ impl AppView {
     }
 
     fn line_no(n: Option<u32>, cx: &App) -> Div {
-        div().w(px(44.)).flex_none().pr_1().text_right().text_color(cx.theme().muted_foreground).child(n.map(|n| n.to_string()).unwrap_or_default())
+        div().w(px(44.)).flex_none().pr_1().text_right().text_color(crate::kit::palette(cx).muted).child(n.map(|n| n.to_string()).unwrap_or_default())
     }
 
     fn render_unified_row(&self, ld: &LoadedDiff, text: &DiffText, i: usize, sel: Option<&[bool]>, cx: &mut Context<Self>) -> AnyElement {
@@ -942,7 +950,7 @@ impl AppView {
             _ => " ",
         };
         let content: AnyElement = if l.kind == LineKind::HunkHeader {
-            div().text_color(cx.theme().muted_foreground).child(text.line_str(i).to_string()).into_any_element()
+            div().text_color(crate::kit::palette(cx).muted).child(text.line_str(i).to_string()).into_any_element()
         } else {
             self.line_text(ld, text, i, cx).into_any_element()
         };
@@ -955,9 +963,9 @@ impl AppView {
             .child(self.render_gutter(text, i, DragPoint { pos: i, side: Side::Unified }, sel, cx))
             .child(Self::line_no(l.old_no, cx))
             .child(Self::line_no(l.new_no, cx))
-            .child(div().w(px(14.)).flex_none().text_color(cx.theme().muted_foreground).child(marker))
+            .child(div().w(px(14.)).flex_none().text_color(crate::kit::palette(cx).muted).child(marker))
             .child(content)
-            .when(l.no_newline, |el| el.child(div().pl_2().text_color(cx.theme().muted_foreground).child("⏎̸ no newline at end")))
+            .when(l.no_newline, |el| el.child(div().pl_2().text_color(crate::kit::palette(cx).muted).child("⏎̸ no newline at end")))
             .into_any_element()
     }
 
@@ -981,13 +989,13 @@ impl AppView {
                     .w_full()
                     .bg(util::diff_colors(cx).hunk_bg)
                     .child(self.render_gutter(text, h, DragPoint { pos: ix, side: Side::Old }, sel, cx))
-                    .child(div().pl_2().text_color(cx.theme().muted_foreground).child(text.line_str(h).to_string()))
+                    .child(div().pl_2().text_color(crate::kit::palette(cx).muted).child(text.line_str(h).to_string()))
                     .into_any_element();
             }
         }
         let side = |this: &Self, i: Option<usize>, new_side: bool, cx: &mut Context<Self>| -> AnyElement {
             match i {
-                None => div().flex_1().h_full().bg(cx.theme().muted.opacity(0.4)).into_any_element(),
+                None => div().flex_1().h_full().bg(crate::kit::palette(cx).s2.opacity(0.4)).into_any_element(),
                 Some(i) => {
                     let l = text.lines[i];
                     let bg = if l.kind == LineKind::Context { None } else { this.line_bg(l.kind, cx) };
@@ -1017,7 +1025,7 @@ impl AppView {
             .w_full()
             .whitespace_nowrap()
             .child(left)
-            .child(div().w(px(1.)).h_full().bg(cx.theme().border))
+            .child(div().w(px(1.)).h_full().bg(crate::kit::palette(cx).border))
             .child(right)
             .into_any_element()
     }

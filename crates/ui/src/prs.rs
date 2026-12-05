@@ -7,29 +7,29 @@ use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::menu::{DropdownMenu, PopupMenuItem};
-use gpui_component::{ActiveTheme, Disableable, Sizable, h_flex, v_flex};
+use gpui_component::{Disableable, Sizable, h_flex, v_flex};
 
 use crate::app_view::{AppView, on_menu};
 use crate::dialogs::Modal;
 
 pub fn check_glyph(s: CheckState, cx: &App) -> (&'static str, Hsla) {
-    let t = cx.theme().clone();
+    let t = crate::kit::palette(cx);
     match s {
-        CheckState::Success => ("✓", t.success),
-        CheckState::Failure | CheckState::Error => ("✕", t.danger),
-        CheckState::Pending => ("●", t.warning),
-        CheckState::Neutral | CheckState::Skipped => ("–", t.muted_foreground),
-        CheckState::Unknown => ("?", t.muted_foreground),
+        CheckState::Success => ("✓", t.ok),
+        CheckState::Failure | CheckState::Error => ("✕", t.bad),
+        CheckState::Pending => ("●", t.warn),
+        CheckState::Neutral | CheckState::Skipped => ("–", t.muted),
+        CheckState::Unknown => ("?", t.muted),
     }
 }
 
 /// Summary badge for a PR's checks.
 pub fn checks_badge(pr: &PullRequest, cx: &App) -> (String, Hsla) {
-    let t = cx.theme().clone();
+    let t = crate::kit::palette(cx);
     match pr.checks_state {
-        None => (String::new(), t.muted_foreground),
+        None => (String::new(), t.muted),
         // R-113: the token could not read this PR's checks.
-        Some(CheckState::Unknown) => ("? checks unavailable".into(), t.muted_foreground),
+        Some(CheckState::Unknown) => ("? checks unavailable".into(), t.muted),
         Some(s) => {
             let (g, c) = check_glyph(s, cx);
             let failed = pr.checks.iter().filter(|c| matches!(c.state, CheckState::Failure | CheckState::Error)).count();
@@ -42,7 +42,7 @@ pub fn checks_badge(pr: &PullRequest, cx: &App) -> (String, Hsla) {
 impl AppView {
     pub fn render_prs_tab(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let Some(r) = self.repo() else { return div().into_any_element() };
-        let t = cx.theme().clone();
+        let t = crate::kit::palette(cx);
         let prs = r.prs.clone();
         let signed_in = self.state.account.user.is_some();
         let current_pr = r.pr_for_current_branch().map(|p| p.number);
@@ -80,11 +80,7 @@ impl AppView {
             }))
             .when_some(prs.fetched_at, |el, f| {
                 let s = f.elapsed().as_secs();
-                el.child(div().text_xs().text_color(t.muted_foreground).child(if s < 60 {
-                    "updated just now".to_string()
-                } else {
-                    format!("updated {}m ago", s / 60)
-                }))
+                el.child(div().text_xs().text_color(t.muted).child(if s < 60 { "updated just now".to_string() } else { format!("updated {}m ago", s / 60) }))
             })
             .children(base_picker)
             .child(
@@ -127,19 +123,19 @@ impl AppView {
     }
 
     fn pr_message(&self, m: &str, cx: &mut Context<Self>) -> AnyElement {
-        v_flex().size_full().items_center().justify_center().text_sm().text_color(cx.theme().muted_foreground).child(m.to_string()).into_any_element()
+        v_flex().size_full().items_center().justify_center().text_sm().text_color(crate::kit::palette(cx).muted).child(m.to_string()).into_any_element()
     }
 
     fn render_pr_row(&self, pr: &PullRequest, current: bool, cx: &mut Context<Self>) -> AnyElement {
-        let t = cx.theme().clone();
+        let t = crate::kit::palette(cx);
         let n = pr.number;
         let (badge, badge_color) = checks_badge(pr, cx);
         let busy = self.repo().is_some_and(|r| r.busy.is_some());
         let url = pr.url.clone();
         let review = match pr.review_decision.as_deref() {
-            Some("APPROVED") => Some(("approved", t.success)),
-            Some("CHANGES_REQUESTED") => Some(("changes requested", t.danger)),
-            Some("REVIEW_REQUIRED") => Some(("review required", t.muted_foreground)),
+            Some("APPROVED") => Some(("approved", t.ok)),
+            Some("CHANGES_REQUESTED") => Some(("changes requested", t.bad)),
+            Some("REVIEW_REQUIRED") => Some(("review required", t.muted)),
             _ => None,
         };
         h_flex()
@@ -149,7 +145,7 @@ impl AppView {
             .gap_3()
             .border_b_1()
             .border_color(t.border.opacity(0.5))
-            .when(current, |el| el.bg(t.list_active))
+            .when(current, |el| el.bg(t.sel))
             .child(
                 v_flex()
                     .flex_1()
@@ -159,15 +155,15 @@ impl AppView {
                         h_flex()
                             .gap_2()
                             .text_sm()
-                            .child(div().text_color(t.muted_foreground).child(format!("#{n}")))
+                            .child(div().text_color(t.muted).child(format!("#{n}")))
                             .child(div().flex_1().min_w_0().truncate().font_weight(FontWeight::MEDIUM).child(pr.title.clone()))
-                            .when(pr.is_draft, |el| el.child(div().text_xs().text_color(t.muted_foreground).child("draft"))),
+                            .when(pr.is_draft, |el| el.child(div().text_xs().text_color(t.muted).child("draft"))),
                     )
                     .child(
                         h_flex()
                             .gap_2()
                             .text_xs()
-                            .text_color(t.muted_foreground)
+                            .text_color(t.muted)
                             .child(format!(
                                 "{} · {} → {}{}",
                                 pr.author.clone().unwrap_or_default(),

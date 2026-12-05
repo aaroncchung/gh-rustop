@@ -12,6 +12,7 @@ mod diff;
 mod fuzzy;
 mod history;
 mod keymap;
+mod kit;
 mod prs;
 mod sidebar;
 mod syntax;
@@ -88,7 +89,7 @@ pub fn run(opts: UiOptions) {
         let ready_signal = opts.ready_signal;
         let window = cx
             .open_window(window_opts, |window, cx| {
-                util::apply_theme(theme, window, cx);
+                crate::kit::apply_theme(theme, window, cx);
                 #[cfg(feature = "bench")]
                 let view = cx.new(|cx| app_view::AppView::new(controller.clone(), rx, forwarded, ready_signal, bench_rx, window, cx));
                 #[cfg(not(feature = "bench"))]
