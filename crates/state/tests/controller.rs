@@ -84,7 +84,7 @@ fn setup_with(mut settings: Settings, helpers: bool, configure: impl FnOnce(&mut
         ControllerConfig { dirs, exe, settings, settings_error: None, in_memory_db: true, git_env: env.clone(), helpers, os_integration: false },
         Arc::new(|| {}),
     );
-    Env { _home: home, repo: std::fs::canonicalize(&repo).unwrap(), env, ctrl, _rt: rt }
+    Env { _home: home, repo: git::repo::dunce_canonicalize(&repo), env, ctrl, _rt: rt }
 }
 
 impl Env {
@@ -108,10 +108,7 @@ impl Env {
     fn idle(&self) {
         self._rt.block_on(self.ctrl.flush());
         self.wait("idle", |s| s.repo.as_ref().map(|r| r.busy.is_none()).unwrap_or(false));
-        // Let the refresh after the op land.
-        std::thread::sleep(Duration::from_millis(150));
-        self._rt.block_on(self.ctrl.flush());
-        std::thread::sleep(Duration::from_millis(150));
+        assert!(self._rt.block_on(self.ctrl.wait_reads(T)), "timed out waiting for reads after op");
     }
     fn open(&self) {
         self.ctrl.send(Action::Startup);
@@ -120,8 +117,7 @@ impl Env {
     }
     fn refresh(&self) {
         self.ctrl.send(Action::RefreshStatus);
-        std::thread::sleep(Duration::from_millis(200));
-        self._rt.block_on(self.ctrl.flush());
+        assert!(self._rt.block_on(self.ctrl.wait_reads(T)), "timed out waiting for status refresh");
     }
 }
 
@@ -399,12 +395,12 @@ impl Env {
         }
         git(&self.env, &other, &["add", "-A"]);
         git(&self.env, &other, &["commit", "-q", "--allow-empty", "-m", "other first"]);
-        std::fs::canonicalize(&other).unwrap()
+        git::repo::dunce_canonicalize(&other)
     }
     #[cfg(unix)]
     fn select_path(&self, p: &Path) {
         let s = self.ctrl.snapshot();
-        let id = s.repos.iter().find(|r| std::fs::canonicalize(&r.record.path).ok().as_deref() == Some(p)).expect("repo listed").record.id;
+        let id = s.repos.iter().find(|r| git::repo::dunce_canonicalize(&r.record.path) == p).expect("repo listed").record.id;
         self.ctrl.send(Action::SelectRepo(id));
         let p2 = p.to_path_buf();
         self.wait("repo selected", move |s| s.repo.as_ref().map(|r| r.paths.workdir == p2 && r.status_loaded).unwrap_or(false));
@@ -764,6 +760,7 @@ fn discard_prompt_does_not_follow_repo_switch() {
 // ------------------------------------------------------------------
 // Phase 1A: per-repo FIFO write queue.
 
+#[cfg(unix)]
 impl Env {
     fn busy_label(&self) -> Option<String> {
         self._rt.block_on(self.ctrl.flush());
@@ -1691,6 +1688,7 @@ fn external_abort_reconciles_pending_backup() {
 // ------------------------------------------------------------------
 // Phase 3.5: state and UI fixes from the fix review.
 
+#[cfg(unix)]
 fn errors_of(e: &Env) -> Vec<String> {
     e.ctrl.snapshot().errors.iter().map(|x| format!("{}: {}", x.title, x.message)).collect()
 }
@@ -1896,6 +1894,10 @@ fn external_rebase_after_abort_never_reuses_pending_metadata() {
     assert!(!prepared_rebase_dirs(&e.repo).is_empty());
 
     // Outside gh-rustop: abort, then start a different rebase that pauses.
+    // Unfocus first so the file watcher doesn't observe the brief state
+    // between aborting the first rebase and starting the second.
+    e.ctrl.send(Action::WindowFocus(false));
+    e._rt.block_on(e.ctrl.flush());
     e.git(&["rebase", "--abort"]);
     e.git(&["checkout", "-q", "base"]);
     e.write("a.txt", "X\n");
@@ -2003,7 +2005,7 @@ fn removed_repo_id_is_never_reused() {
     std::fs::create_dir_all(&third).unwrap();
     git(&e.env, &third, &["init", "-q", "-b", "main"]);
     git(&e.env, &third, &["commit", "-q", "--allow-empty", "-m", "third"]);
-    let third = std::fs::canonicalize(&third).unwrap();
+    let third = git::repo::dunce_canonicalize(&third);
     e.add_and_select(&third);
     let id = selected_id(&e);
     assert!(id != removed && id != first, "ID {id} reused (removed {removed})");
@@ -2111,6 +2113,10 @@ fn compare_follows_branch_moves_and_deletion() {
     let c = e.ctrl.snapshot().repo.as_ref().unwrap().compare.clone().unwrap();
     assert_eq!((c.head_oid.as_str(), c.other_oid.as_str()), (head.as_str(), f1.as_str()));
 
+    // Unfocus while moving `feature` externally so the file watcher doesn't
+    // observe the temporary checkout to `feature` and close the comparison.
+    e.ctrl.send(Action::WindowFocus(false));
+    e._rt.block_on(e.ctrl.flush());
     e.git(&["checkout", "-q", "feature"]);
     e.write("f.txt", "2\n");
     e.git(&["commit", "-q", "-am", "f2"]);
@@ -2472,6 +2478,7 @@ fn staged_edit_reverted_in_worktree_is_index_only() {
         s.diffs.hide_whitespace = hide;
         e.ctrl.send(Action::UpdateSettings(Box::new(s)));
         e.ctrl.send(Action::SelectFile(None));
+        e._rt.block_on(e.ctrl.flush());
         open_diff(&e, "a.txt");
         let s = e.ctrl.snapshot();
         let r = s.repo.as_ref().unwrap();
@@ -2489,6 +2496,7 @@ fn staged_edit_reverted_in_worktree_is_index_only() {
     e.ctrl.send(Action::UpdateSettings(Box::new(s)));
     e.refresh();
     e.ctrl.send(Action::SelectFile(None));
+    e._rt.block_on(e.ctrl.flush());
     open_diff(&e, "a.txt");
     let s = e.ctrl.snapshot();
     let r = s.repo.as_ref().unwrap();

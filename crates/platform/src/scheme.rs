@@ -454,14 +454,17 @@ mod tests {
 
     #[test]
     fn xdg_dirs_ignore_empty_and_relative_values() {
-        let home = || Ok(PathBuf::from("/home/me"));
-        assert_eq!(xdg_dir(None, home, ".local/share").unwrap(), Path::new("/home/me/.local/share"));
-        assert_eq!(xdg_dir(Some("".into()), home, ".local/share").unwrap(), Path::new("/home/me/.local/share"));
-        assert_eq!(xdg_dir(Some("rel/data".into()), home, ".config").unwrap(), Path::new("/home/me/.config"));
-        assert_eq!(xdg_dir(Some("/xdg/data".into()), home, ".local/share").unwrap(), Path::new("/xdg/data"));
+        let home_dir = if cfg!(windows) { PathBuf::from(r"C:\home\me") } else { PathBuf::from("/home/me") };
+        let xdg_data = if cfg!(windows) { PathBuf::from(r"C:\xdg\data") } else { PathBuf::from("/xdg/data") };
+        let xdg_config = if cfg!(windows) { PathBuf::from(r"C:\xdg\config") } else { PathBuf::from("/xdg/config") };
+        let home = || Ok(home_dir.clone());
+        assert_eq!(xdg_dir(None, home, ".local/share").unwrap(), home_dir.join(".local/share"));
+        assert_eq!(xdg_dir(Some("".into()), home, ".local/share").unwrap(), home_dir.join(".local/share"));
+        assert_eq!(xdg_dir(Some("rel/data".into()), home, ".config").unwrap(), home_dir.join(".config"));
+        assert_eq!(xdg_dir(Some(xdg_data.as_os_str().to_owned()), home, ".local/share").unwrap(), xdg_data);
         let no_home = || Err(io::Error::new(io::ErrorKind::NotFound, "no home"));
         assert_eq!(xdg_dir(Some("".into()), no_home, ".config").unwrap_err().kind(), io::ErrorKind::NotFound);
-        assert_eq!(xdg_dir(Some("/xdg/config".into()), no_home, ".config").unwrap(), Path::new("/xdg/config"));
+        assert_eq!(xdg_dir(Some(xdg_config.as_os_str().to_owned()), no_home, ".config").unwrap(), xdg_config);
     }
 
     /// A program we can't look at may still exist: never taken over.

@@ -294,10 +294,46 @@ impl Controller {
     /// (tests).
     pub async fn flush(&self) {
         let (tx, rx) = tokio::sync::oneshot::channel();
-        let _ = self.tx.send(Msg::Apply(Box::new(move |_| {
+        let _ = self.tx.send(Msg::Apply(Box::new(move |e: &mut Engine| {
+            if e.dirty {
+                e.publish();
+            }
             let _ = tx.send(());
         })));
         let _ = rx.await;
+    }
+
+    /// Waits until in-flight status, ref, and diff reads have finished and
+    /// applied their results to the published state (tests).
+    pub async fn wait_reads(&self, timeout: Duration) -> bool {
+        let start = Instant::now();
+        loop {
+            self.flush().await;
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            let _ = self.tx.send(Msg::Apply(Box::new(move |e: &mut Engine| {
+                let done = e.status_task.as_ref().is_none_or(|t| t.is_finished())
+                    && e.refs_task.as_ref().is_none_or(|t| t.is_finished())
+                    && e.diff_task.as_ref().is_none_or(|t| t.is_finished());
+                let _ = tx.send(done);
+            })));
+            if rx.await.unwrap_or(false) {
+                self.flush().await;
+                let (tx2, rx2) = tokio::sync::oneshot::channel();
+                let _ = self.tx.send(Msg::Apply(Box::new(move |e: &mut Engine| {
+                    let still_done = e.status_task.as_ref().is_none_or(|t| t.is_finished())
+                        && e.refs_task.as_ref().is_none_or(|t| t.is_finished())
+                        && e.diff_task.as_ref().is_none_or(|t| t.is_finished());
+                    let _ = tx2.send(still_done);
+                })));
+                if rx2.await.unwrap_or(false) {
+                    return true;
+                }
+            }
+            if start.elapsed() >= timeout {
+                return false;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 
     /// Waits until `pred` holds for the published state (tests).
