@@ -193,6 +193,9 @@ pub enum Action {
         rebase: bool,
         remember: bool,
     },
+    /// Pull with `--rebase=merges` (from `pull.rebase=merges`), replayed
+    /// after "Stash and continue" (R-34).
+    PullRebaseMerges,
     Push,
     /// R-30: everything pinned when the confirmation was built.
     ForcePush {

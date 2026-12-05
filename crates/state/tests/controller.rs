@@ -2331,3 +2331,193 @@ fn stash_before_operation_refuses_after_a_branch_switch() {
     assert_eq!(e.git(&["stash", "list"]).trim(), "", "something was stashed");
     assert_eq!(e.read("a.txt"), "dirty\n");
 }
+
+// ------------------------------------------------------------------
+// Phase 4A: commit pipeline.
+
+fn open_diff(e: &Env, path: &str) {
+    e.ctrl.send(Action::SelectFile(Some(path.into())));
+    e.wait("diff loaded", |s| s.repo.as_ref().and_then(|r| r.diff.as_ref()).is_some_and(|d| d.path == path));
+}
+
+// R-12: lines picked on a file that's no longer open, then changed on disk,
+// are not committed from the old diff.
+#[test]
+fn stale_line_selection_on_closed_file_is_not_committed() {
+    let e = setup(Settings::default());
+    e.open();
+    e.write("a.txt", "ONE\n2_buggy\nthree\n");
+    e.write("b.txt", "b\n");
+    e.refresh();
+    open_diff(&e, "a.txt");
+    let s = e.ctrl.snapshot();
+    let text = s.repo.as_ref().unwrap().diff.as_ref().unwrap().diff.text().unwrap().clone();
+    // Keep only the `two` → `2_buggy` change.
+    let lines: Vec<usize> = (0..text.lines.len()).filter(|&i| text.is_change(i) && matches!(&*text.line_str(i), "one" | "ONE")).collect();
+    assert_eq!(lines.len(), 2);
+    e.ctrl.send(Action::SetLinesSelected { path: "a.txt".into(), lines, on: false });
+    e.wait("lines picked", |s| s.repo.as_ref().is_some_and(|r| matches!(r.selection.get("a.txt"), Some(FileSel::Lines { .. }))));
+    open_diff(&e, "b.txt");
+    // The file is fixed on disk while another file's diff is open.
+    e.write("a.txt", "ONE\n2_fixed\nthree\n");
+    e.refresh();
+    e.wait("selection reset", |s| s.repo.as_ref().is_some_and(|r| matches!(r.selection.get("a.txt"), Some(FileSel::All))));
+    e.ctrl.send(Action::Commit { summary: "fix".into(), description: "".into(), amend: false, co_authors: vec![] });
+    e.wait("committed", |s| s.repo.as_ref().is_some_and(|r| matches!(r.undo, Some(UndoBanner::Commit { .. }))));
+    e.idle();
+    let committed = e.git(&["show", "HEAD:a.txt"]);
+    assert!(!committed.contains("2_buggy"), "the stale line was committed: {committed}");
+    assert_eq!(committed, "ONE\n2_fixed\nthree\n");
+}
+
+// R-21: files whose diff is empty (pure rename, deleted empty file,
+// whitespace-only edit with hidden whitespace) stay checkable and commit.
+#[test]
+fn empty_diff_files_stay_committable() {
+    let mut settings = Settings::default();
+    settings.diffs.hide_whitespace = true;
+    let e = setup(settings);
+    e.write("old.txt", "same\n");
+    e.write("empty.txt", "");
+    e.write("ws.txt", "a b\n");
+    e.git(&["add", "-A"]);
+    e.git(&["commit", "-q", "-m", "more"]);
+    e.git(&["mv", "old.txt", "new.txt"]);
+    std::fs::remove_file(e.repo.join("empty.txt")).unwrap();
+    e.write("ws.txt", "a  b\n");
+    e.open();
+    e.refresh();
+    for path in ["new.txt", "empty.txt", "ws.txt"] {
+        open_diff(&e, path);
+        let s = e.ctrl.snapshot();
+        let r = s.repo.as_ref().unwrap();
+        assert!(!r.diff.as_ref().unwrap().index_only, "{path} was treated as index-only");
+        assert!(!matches!(r.selection.get(path), Some(FileSel::None)), "{path} was unchecked");
+    }
+    e.ctrl.send(Action::Commit { summary: "all".into(), description: "".into(), amend: false, co_authors: vec![] });
+    e.wait("committed", |s| s.repo.as_ref().is_some_and(|r| matches!(r.undo, Some(UndoBanner::Commit { .. }))));
+    e.idle();
+    let tree = e.git(&["ls-tree", "--name-only", "HEAD"]);
+    assert_eq!(tree.lines().collect::<Vec<_>>(), vec!["a.txt", "new.txt", "ws.txt"]);
+    assert_eq!(e.git(&["show", "HEAD:ws.txt"]), "a  b\n");
+    assert_eq!(e.git(&["status", "--porcelain"]).trim(), "");
+}
+
+// R-71: Discard Lines is refused while whitespace is hidden.
+#[test]
+fn discard_lines_refused_with_hidden_whitespace() {
+    let mut settings = Settings::default();
+    settings.diffs.hide_whitespace = true;
+    let e = setup(settings);
+    e.open();
+    e.write("a.txt", "one\nTWO\nthree\n");
+    e.refresh();
+    open_diff(&e, "a.txt");
+    let s = e.ctrl.snapshot();
+    let text = s.repo.as_ref().unwrap().diff.as_ref().unwrap().diff.text().unwrap().clone();
+    let lines: Vec<usize> = (0..text.lines.len()).filter(|&i| text.is_change(i)).collect();
+    e.ctrl.send(Action::DiscardSelectedLines { path: "a.txt".into(), lines });
+    e.wait("refused", |s| s.toasts.iter().any(|(_, t)| t.contains("Hide whitespace")));
+    e.idle();
+    assert_eq!(e.read("a.txt"), "one\nTWO\nthree\n");
+}
+
+// R-66: a pending index sync is retried on refresh, and dropping it is
+// never silent.
+#[cfg(unix)]
+#[test]
+fn pending_sync_is_retried_on_refresh_and_drop_is_announced() {
+    let e = setup(Settings::default());
+    e.open();
+    // The sync after the commit fails: something holds index.lock.
+    write_executable(&e.repo.join(".git/hooks/post-commit"), "#!/bin/sh\n: > \"$(git rev-parse --git-dir)/index.lock\"\n");
+    e.write("a.txt", "changed\n");
+    e.refresh();
+    e.ctrl.send(Action::Commit { summary: "c".into(), description: "".into(), amend: false, co_authors: vec![] });
+    e.wait("sync failed", |s| s.errors.iter().any(|x| x.fix == Some(ErrorFix::RetrySync)));
+    e.idle();
+    std::fs::remove_file(e.repo.join(".git/hooks/post-commit")).unwrap();
+    std::fs::remove_file(e.repo.join(".git/index.lock")).unwrap();
+    // Staged elsewhere meanwhile: the retry must not wipe it.
+    e.write("a.txt", "staged elsewhere\n");
+    e.git(&["add", "a.txt"]);
+    let start = std::time::Instant::now();
+    while start.elapsed() < T && !e.ctrl.snapshot().notices.iter().any(|n| n.text.contains("staging area wasn't updated")) {
+        e.refresh();
+        std::thread::sleep(Duration::from_millis(300));
+    }
+    let s = e.ctrl.snapshot();
+    assert!(s.notices.iter().any(|n| n.text.contains("staging area wasn't updated")), "the dropped sync wasn't announced");
+    assert!(!s.errors.iter().any(|x| x.fix == Some(ErrorFix::RetrySync)));
+    assert_eq!(e.git(&["show", ":a.txt"]), "staged elsewhere\n");
+}
+
+// R-21: a staged edit whose worktree went back to HEAD (`MM`, index-only)
+// can't be checked, with or without hidden whitespace; a whitespace-only
+// edit hidden by -w still can.
+#[test]
+fn staged_edit_reverted_in_worktree_is_index_only() {
+    let mut settings = Settings::default();
+    settings.diffs.hide_whitespace = true;
+    let e = setup(settings);
+    e.write("a.txt", "one\nSTAGED\nthree\n");
+    e.git(&["add", "a.txt"]);
+    e.write("a.txt", "one\ntwo\nthree\n");
+    e.open();
+    e.refresh();
+    let row = |s: &AppState| s.repo.as_ref().unwrap().status.files.iter().find(|f| f.path == "a.txt").map(|f| (f.kind, f.staged));
+    assert_eq!(row(&e.ctrl.snapshot()), Some((git::status::ChangeKind::Modified, true)));
+    for hide in [true, false] {
+        let mut s = (*e.ctrl.snapshot().settings).clone();
+        s.diffs.hide_whitespace = hide;
+        e.ctrl.send(Action::UpdateSettings(Box::new(s)));
+        e.ctrl.send(Action::SelectFile(None));
+        open_diff(&e, "a.txt");
+        let s = e.ctrl.snapshot();
+        let r = s.repo.as_ref().unwrap();
+        assert!(r.diff.as_ref().unwrap().index_only, "hide_whitespace={hide}: not index-only");
+        assert!(matches!(r.selection.get("a.txt"), Some(FileSel::None)), "hide_whitespace={hide}: still checked");
+        e.ctrl.send(Action::SetFileChecked { path: "a.txt".into(), checked: true });
+        e.ctrl.send(Action::SetAllChecked(true));
+        e.idle();
+        assert!(matches!(e.ctrl.snapshot().repo.as_ref().unwrap().selection.get("a.txt"), Some(FileSel::None)), "hide_whitespace={hide}: re-checked");
+    }
+    // Whitespace-only in the worktree on top: hidden by -w but a real change.
+    e.write("a.txt", "one \ntwo\nthree\n");
+    let mut s = (*e.ctrl.snapshot().settings).clone();
+    s.diffs.hide_whitespace = true;
+    e.ctrl.send(Action::UpdateSettings(Box::new(s)));
+    e.refresh();
+    e.ctrl.send(Action::SelectFile(None));
+    open_diff(&e, "a.txt");
+    let s = e.ctrl.snapshot();
+    let r = s.repo.as_ref().unwrap();
+    assert!(!r.diff.as_ref().unwrap().index_only, "whitespace-only edit treated as index-only");
+}
+
+// R-71: with Hide Whitespace just turned off but the -w diff still loaded
+// (its reload in flight), lines can't be discarded or picked from it.
+#[test]
+fn stale_whitespace_hidden_diff_refuses_line_actions() {
+    let mut settings = Settings::default();
+    settings.diffs.hide_whitespace = true;
+    let e = setup(settings);
+    e.open();
+    e.write("a.txt", "one  \nTWO\nthree\n");
+    e.refresh();
+    open_diff(&e, "a.txt");
+    let s = e.ctrl.snapshot();
+    let ld = s.repo.as_ref().unwrap().diff.as_ref().unwrap().clone();
+    assert!(ld.ignore_whitespace);
+    let text = ld.diff.text().unwrap().clone();
+    let lines: Vec<usize> = (0..text.lines.len()).filter(|&i| text.is_change(i)).collect();
+    // Turned off without a refresh: the loaded diff is still the -w one.
+    let mut settings = (*s.settings).clone();
+    settings.diffs.hide_whitespace = false;
+    e.ctrl.send(Action::UpdateSettings(Box::new(settings)));
+    e.ctrl.send(Action::DiscardSelectedLines { path: "a.txt".into(), lines: lines.clone() });
+    e.ctrl.send(Action::SetLinesSelected { path: "a.txt".into(), lines: lines[..1].to_vec(), on: false });
+    e.idle();
+    assert_eq!(e.read("a.txt"), "one  \nTWO\nthree\n");
+    assert!(!matches!(e.ctrl.snapshot().repo.as_ref().unwrap().selection.get("a.txt"), Some(FileSel::Lines { .. })));
+}

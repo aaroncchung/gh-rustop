@@ -9,7 +9,7 @@ use std::sync::Arc;
 use gh_rustop_git::backup::{self, Backup};
 use gh_rustop_git::commit::{self, CommitRequest, FileSelection, PendingSync, RetryOutcome, Selection};
 use gh_rustop_git::conflict::{self, OperationKind};
-use gh_rustop_git::diff::{self, DiffContent, DiffOptions, DiffText, FileDiff, LineKind};
+use gh_rustop_git::diff::{self, DiffContent, DiffOptions, DiffText, FileDiff, LineKind, RawStatus};
 use gh_rustop_git::errors::{GitError, GitErrorKind};
 use gh_rustop_git::status::{ChangeKind, FileChange};
 use gh_rustop_git::{ops, patch};
@@ -22,6 +22,10 @@ use crate::controller::{Engine, OpCtx, now, other};
 use crate::model::*;
 
 pub const DISCARD_BACKUP_LIMIT: u64 = 100 * 1024 * 1024;
+/// A pending index sync is retried at most this often on refreshes (R-66),
+/// so a lock that never goes away doesn't make every refresh retry it.
+const PENDING_SYNC_RETRY_SECS: i64 = 5;
+const PENDING_SYNC_RETRY_KEY: &str = "pending_sync_last_retry";
 const IMAGE_EXTS: &[&str] = &["png", "jpg", "jpeg", "gif", "webp", "bmp", "ico", "svg"];
 
 /// A fingerprint of a diff's changed lines that doesn't depend on context
@@ -419,29 +423,46 @@ impl Engine {
                         d.content = DiffContent::TooLarge { bytes: t.buf.len(), lines: t.lines.len() };
                     }
                 }
+                // R-21: a staged edit whose worktree went back to HEAD has no
+                // worktree diff at all (no raw entry, so no modes). Without
+                // -w that's conclusive; with -w a whitespace-only edit looks
+                // the same, so ask Git without -w.
+                let index_only = fc.kind == ChangeKind::IndexOnly
+                    || (fc.staged
+                        && matches!(fc.kind, ChangeKind::Modified | ChangeKind::TypeChanged)
+                        && matches!(d.content, DiffContent::Empty)
+                        && d.old_mode == 0
+                        && d.new_mode == 0
+                        && match head.as_deref() {
+                            Some(h) if opts.ignore_whitespace => diff::worktree_matches_head(&runner, &wd, h, &fc.path).await?,
+                            Some(_) => true,
+                            None => false,
+                        });
                 let images = load_images(&runner, &wd, head.as_deref(), &fc).await;
-                Ok::<_, GitError>((fc, d, images))
+                Ok::<_, GitError>((fc, d, images, index_only, opts.ignore_whitespace))
             },
             move |e, res| {
                 if !e.is_current(repo_id) || e.diff_gen != generation {
                     return;
                 }
                 match res {
-                    Ok((fc, d, images)) => e.apply_diff(fc, d, images),
+                    Ok((fc, d, images, index_only, ignore_whitespace)) => e.apply_diff(fc, d, images, index_only, ignore_whitespace),
                     Err(err) => tracing::warn!(error = %err.message, "diff failed"),
                 }
             },
         ));
     }
 
-    fn apply_diff(&mut self, fc: FileChange, d: FileDiff, images: Option<ImagePair>) {
+    fn apply_diff(&mut self, fc: FileChange, d: FileDiff, images: Option<ImagePair>, index_only: bool, ignore_whitespace: bool) {
         let Some(r) = self.state.repo.as_deref_mut() else { return };
         if r.selected_file.as_deref() != Some(fc.path.as_str()) {
             return;
         }
         let fp = d.text().map(|t| change_fingerprint(t)).unwrap_or(0);
-        let index_only = fc.kind == ChangeKind::IndexOnly
-            || (matches!(d.content, DiffContent::Empty) && !d.mode_changed() && fc.kind != ChangeKind::Untracked && fc.kind != ChangeKind::Added);
+        // R-21: index-only per status, or a staged edit whose worktree is
+        // back to HEAD (see load_diff). Any other empty diff isn't: a pure
+        // rename, a deleted empty file, or a whitespace-only edit with
+        // hidden whitespace is still committed as a whole.
         let diff = Arc::new(d);
         // Keep a line selection only while the file's changes are the same.
         if let Some(FileSel::Lines { text, selected, fingerprint, .. }) = r.selection.get(&fc.path).cloned() {
@@ -455,7 +476,15 @@ impl Engine {
         if index_only {
             r.selection.insert(fc.path.clone(), FileSel::None);
         }
-        r.diff = Some(LoadedDiff { path: fc.path.clone(), old_path: fc.old_path.clone(), diff, fingerprint: fp, images: images.map(Arc::new), index_only });
+        r.diff = Some(LoadedDiff {
+            path: fc.path.clone(),
+            old_path: fc.old_path.clone(),
+            diff,
+            fingerprint: fp,
+            images: images.map(Arc::new),
+            index_only,
+            ignore_whitespace,
+        });
     }
 
     pub fn load_large_diff(&mut self) {
@@ -487,7 +516,14 @@ impl Engine {
 
     pub fn set_all_checked(&mut self, checked: bool) {
         let Some(r) = self.repo_mut() else { return };
-        let paths: Vec<String> = r.status.files.iter().filter(|f| f.conflict.is_none() && f.kind != ChangeKind::IndexOnly).map(|f| f.path.clone()).collect();
+        let open_index_only = r.diff.as_ref().filter(|d| d.index_only).map(|d| d.path.clone());
+        let paths: Vec<String> = r
+            .status
+            .files
+            .iter()
+            .filter(|f| f.conflict.is_none() && f.kind != ChangeKind::IndexOnly && open_index_only.as_deref() != Some(f.path.as_str()))
+            .map(|f| f.path.clone())
+            .collect();
         for p in paths {
             r.selection.insert(p, if checked { FileSel::All } else { FileSel::None });
         }
@@ -498,8 +534,13 @@ impl Engine {
             self.toast("Turn off \"Hide whitespace changes\" to pick lines");
             return;
         }
+        if self.repo().and_then(|r| r.diff.as_ref()).is_some_and(|d| d.path == path && d.diff.status == RawStatus::TypeChanged) {
+            self.toast("This file changed between a file and a link, so it can only be committed as a whole");
+            return;
+        }
         let Some(r) = self.repo_mut() else { return };
-        let Some(ld) = r.diff.as_ref().filter(|d| d.path == path) else { return };
+        // R-71: the loaded diff may still be the -w one while it reloads.
+        let Some(ld) = r.diff.as_ref().filter(|d| d.path == path && !d.ignore_whitespace) else { return };
         let Some(text) = ld.diff.text().cloned() else { return };
         let n = text.lines.len();
         let mut sel: Vec<bool> = match r.selection.get(path) {
@@ -569,8 +610,20 @@ impl Engine {
     }
 
     pub fn discard_lines(&mut self, path: String, lines: Vec<usize>) {
+        // R-71: a diff with hidden whitespace isn't the working tree's real
+        // diff, so a patch built from it may not apply or may undo the wrong
+        // bytes. Same rule as picking lines.
+        if self.state.settings.diffs.hide_whitespace {
+            self.toast("Turn off \"Hide whitespace changes\" to discard lines");
+            return;
+        }
         let Some(r) = self.repo() else { return };
-        let Some(ld) = r.diff.as_ref().filter(|d| d.path == path).cloned() else { return };
+        // R-71: the loaded diff may still be the -w one while it reloads.
+        let Some(ld) = r.diff.as_ref().filter(|d| d.path == path && !d.ignore_whitespace).cloned() else { return };
+        if ld.diff.status == RawStatus::TypeChanged {
+            self.toast("This file changed between a file and a link, so it can only be discarded as a whole");
+            return;
+        }
         let Some(text) = ld.diff.text().cloned() else { return };
         let set: HashSet<usize> = lines.into_iter().collect();
         let Some(patch) = patch::build_reverse_patch(&ld.diff, &text, &|i| set.contains(&i)) else { return };
@@ -620,14 +673,14 @@ impl Engine {
             if f.conflict.is_some() || f.kind == ChangeKind::IndexOnly {
                 continue;
             }
+            // R-11: only a rename carries its old path; a copy's source is
+            // its own row.
             match r.file_sel(&f.path) {
                 FileSel::None => {}
-                FileSel::All => files.push(FileSelection { path: f.path.clone(), old_path: f.old_path.clone(), selection: Selection::All }),
-                FileSel::Lines { diff, text, selected, .. } => files.push(FileSelection {
-                    path: f.path.clone(),
-                    old_path: f.old_path.clone(),
-                    selection: Selection::Lines { diff: (*diff).clone(), text, selected },
-                }),
+                FileSel::All => files.push(FileSelection::for_change(f, Selection::All)),
+                FileSel::Lines { diff, text, selected, .. } => {
+                    files.push(FileSelection::for_change(f, Selection::Lines { diff: (*diff).clone(), text, selected }))
+                }
             }
         }
         if files.is_empty() && !amend {
@@ -870,25 +923,126 @@ impl Engine {
         let Some(pending) = self.store.pending_sync::<PendingSync>(id).ok().flatten() else {
             return;
         };
+        if !user {
+            let _ = self.store.set_answer(id, PENDING_SYNC_RETRY_KEY, Some(&now().to_string()));
+        }
         self.run_op(
             "Updating the staging area",
             HelperPermissions::default(),
-            move |ctx| async move { commit::retry_pending_sync(&ctx.runner, ctx.wd(), &pending).await },
+            {
+                let pending = pending.clone();
+                move |ctx| async move { commit::retry_pending_sync(&ctx.runner, &ctx.paths, &pending).await }
+            },
             move |e, repo_id, r| match r {
                 Ok(outcome) => {
-                    let _ = e.store.set_pending_sync::<PendingSync>(repo_id, None);
-                    if e.is_current(repo_id) {
-                        e.state.errors.retain(|x| x.fix != Some(ErrorFix::RetrySync));
+                    // R-66: a newer commit's pending sync (and its Retry
+                    // banner) recorded meanwhile isn't this one's to clear.
+                    if clear_pending_sync_if_same(&e.store, repo_id, &pending) {
+                        let _ = e.store.set_answer(repo_id, PENDING_SYNC_RETRY_KEY, None);
+                        if e.is_current(repo_id) {
+                            e.state.errors.retain(|x| x.fix != Some(ErrorFix::RetrySync));
+                        }
                     }
-                    if outcome == RetryOutcome::Dropped && user {
-                        e.toast("The staging area changed since, so it was left as it is");
+                    // R-66: never drop it silently, retried automatically or not.
+                    if outcome == RetryOutcome::Dropped {
+                        e.notice(
+                            "The staging area wasn't updated after an earlier commit, because it or the branch changed since. It was left as it is; check what's staged before your next commit in another tool.",
+                            vec![],
+                        );
                     }
                 }
                 Err(err) => {
                     if user {
                         e.repo_error(repo_id, "Couldn't update the staging area", &err)
+                    } else if e.is_current(repo_id) && !e.state.errors.iter().any(|x| x.fix == Some(ErrorFix::RetrySync)) {
+                        // R-66: an automatic retry that fails (e.g. after a
+                        // restart) shows the same error with Retry, once.
+                        let eid = e.id();
+                        e.state.errors.push(ErrorBanner {
+                            id: eid,
+                            title: "A commit was made, but the staging area couldn't be updated".into(),
+                            message: gh_rustop_platform::redact::redact(&err.message),
+                            git_output: err.git_output().map(|s| gh_rustop_platform::redact::redact(&s)),
+                            fix: Some(ErrorFix::RetrySync),
+                        });
                     }
                 }
+            },
+        );
+    }
+
+    /// Retries a pending index sync after a refresh (§5.5 "retries on every
+    /// refresh", R-66), at most every [`PENDING_SYNC_RETRY_SECS`] and never
+    /// while a write is queued (the retry's own refresh would loop).
+    pub(crate) fn retry_pending_sync_on_refresh(&mut self, repo_id: gh_rustop_store::RepoId) {
+        if self.store.pending_sync::<PendingSync>(repo_id).ok().flatten().is_none() {
+            return;
+        }
+        let last: i64 = self.store.answer(repo_id, PENDING_SYNC_RETRY_KEY).ok().flatten().and_then(|s| s.parse().ok()).unwrap_or(0);
+        if (now() - last).abs() < PENDING_SYNC_RETRY_SECS {
+            return;
+        }
+        let Some(ctx) = self.op_ctx().filter(|c| c.repo_id == repo_id) else { return };
+        if self.has_queued_write(&crate::controller::QueueKey::Repo(ctx.paths.common_dir.clone())) {
+            return;
+        }
+        self.retry_pending_sync(false);
+    }
+
+    /// R-12: a line selection on a file whose diff isn't being reloaded was
+    /// picked from an older version of it. After a refresh, re-reads those
+    /// files' diffs and puts any whose changes differ back to "all lines"
+    /// (F2), as for the open file. The commit re-checks too.
+    pub(crate) fn revalidate_line_selections(&mut self) {
+        let reloads_open = self.state.tab == Tab::Changes;
+        let Some(r) = self.repo() else { return };
+        let open = if reloads_open { r.selected_file.clone() } else { None };
+        let checks: Vec<(FileChange, u64, Arc<Vec<bool>>)> = r
+            .status
+            .files
+            .iter()
+            .filter(|f| open.as_deref() != Some(f.path.as_str()))
+            .filter_map(|f| match r.selection.get(&f.path) {
+                Some(FileSel::Lines { fingerprint, selected, .. }) => Some((f.clone(), *fingerprint, selected.clone())),
+                _ => None,
+            })
+            .collect();
+        if checks.is_empty() {
+            return;
+        }
+        let head = r.head.as_ref().and_then(|h| h.oid()).map(String::from);
+        let wd = r.paths.workdir.clone();
+        let repo_id = r.id;
+        let runner = self.runner.clone();
+        let generation = self.status_gen;
+        let expected_head = head.clone();
+        self.spawn(
+            async move {
+                // Lines are only picked without hidden whitespace (and the
+                // fingerprint doesn't depend on the context size).
+                let opts = DiffOptions { ignore_whitespace: false, context: 3, force_large: true };
+                let mut stale = Vec::new();
+                for (fc, fp, selected) in checks {
+                    let untracked = fc.kind == ChangeKind::Untracked;
+                    let d = diff::working_tree_diff(&runner, &wd, head.as_deref(), &fc.path, fc.old_path.as_deref(), untracked, opts).await;
+                    let same = d.ok().and_then(|d| d.text().map(|t| change_fingerprint(t))) == Some(fp);
+                    if !same {
+                        stale.push((fc.path, selected));
+                    }
+                }
+                stale
+            },
+            move |e, stale| {
+                // A later refresh revalidates again; this result may predate
+                // edits it would wrongly judge (R-12).
+                if e.status_gen != generation {
+                    return;
+                }
+                let Some(r) = e.repo_mut_if(repo_id) else { return };
+                if r.head.as_ref().and_then(|h| h.oid()) != expected_head.as_deref() {
+                    return;
+                }
+                reset_stale_line_selections(&mut r.selection, stale);
             },
         );
     }
@@ -945,6 +1099,26 @@ impl Engine {
 }
 
 /// Copies discarded worktree and index contents to the backup folder (§9.3).
+/// Clears the stored pending sync if it's still `retried` (R-66). Returns
+/// whether it was cleared.
+fn clear_pending_sync_if_same(store: &gh_rustop_store::Store, repo_id: gh_rustop_store::RepoId, retried: &PendingSync) -> bool {
+    if store.pending_sync::<PendingSync>(repo_id).ok().flatten().as_ref() != Some(retried) {
+        return false;
+    }
+    store.set_pending_sync::<PendingSync>(repo_id, None).is_ok()
+}
+
+/// R-12: puts line selections found stale back to all lines, but only the
+/// exact selection that was checked: lines picked again meanwhile (even the
+/// same ones, after a transient edit) are kept.
+fn reset_stale_line_selections(selection: &mut HashMap<String, FileSel>, stale: Vec<(String, Arc<Vec<bool>>)>) {
+    for (path, checked) in stale {
+        if matches!(selection.get(&path), Some(FileSel::Lines { selected, .. }) if Arc::ptr_eq(selected, &checked)) {
+            selection.insert(path, FileSel::All);
+        }
+    }
+}
+
 async fn backup_files(ctx: &OpCtx, root: &Path, files: &[String], index_paths: &[String]) -> Result<(), GitError> {
     let repo_folder = root.join(ctx.repo_id.to_string());
     let id = backup::new_backup_id(chrono::Utc::now());
@@ -1302,6 +1476,51 @@ mod tests {
         let re = remap_selection(&small, &sel, &big);
         let picked: Vec<String> = (0..big.lines.len()).filter(|i| re[*i]).map(|i| big.line_str(i).into_owned()).collect();
         assert_eq!(picked, vec!["y", "Y"]);
+    }
+
+    #[test]
+    fn stale_revalidation_keeps_lines_picked_again() {
+        // R-12: a late "stale" result for an older selection mustn't reset
+        // lines picked again since, even the very same lines.
+        let text = Arc::new(diff::parse_hunks(b"@@ -1,2 +1,2 @@\n-a\n+A\n-b\n+B\n"));
+        let fd = Arc::new(FileDiff {
+            old_path: "f".into(),
+            new_path: "f".into(),
+            status: RawStatus::Modified,
+            old_mode: 0o100644,
+            new_mode: 0o100644,
+            content: DiffContent::Text(text.clone()),
+        });
+        let fp = change_fingerprint(&text);
+        let lines = |sel: &Arc<Vec<bool>>| FileSel::Lines { diff: fd.clone(), text: text.clone(), selected: sel.clone(), fingerprint: fp };
+        let checked = Arc::new(vec![false, true, true, false, false]);
+        let picked_again = Arc::new((*checked).clone());
+        let mut selection: HashMap<String, FileSel> = HashMap::new();
+        selection.insert("f".into(), lines(&picked_again));
+        selection.insert("g".into(), lines(&checked));
+        reset_stale_line_selections(&mut selection, vec![("f".into(), checked.clone()), ("g".into(), checked.clone())]);
+        assert!(matches!(selection.get("f"), Some(FileSel::Lines { selected, .. }) if Arc::ptr_eq(selected, &picked_again)));
+        assert!(matches!(selection.get("g"), Some(FileSel::All)));
+        // Unchecked meanwhile: left alone.
+        selection.insert("f".into(), FileSel::None);
+        reset_stale_line_selections(&mut selection, vec![("f".into(), picked_again)]);
+        assert!(matches!(selection.get("f"), Some(FileSel::None)));
+    }
+
+    #[test]
+    fn retried_pending_sync_only_clears_itself() {
+        // R-66: a stale retry mustn't wipe a newer commit's pending sync.
+        let store = gh_rustop_store::Store::open_in_memory().unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let repo_id = store.add_repo(dir.path(), "repo", None, &[]).unwrap();
+        let older = PendingSync { paths: vec!["a".into()], new_head: "1".repeat(40), index_entries: None };
+        let newer = PendingSync { paths: vec!["b".into()], new_head: "2".repeat(40), index_entries: None };
+        store.set_pending_sync(repo_id, Some(&newer)).unwrap();
+        assert!(!clear_pending_sync_if_same(&store, repo_id, &older));
+        assert_eq!(store.pending_sync::<PendingSync>(repo_id).unwrap(), Some(newer.clone()));
+        assert!(clear_pending_sync_if_same(&store, repo_id, &newer));
+        assert_eq!(store.pending_sync::<PendingSync>(repo_id).unwrap(), None);
+        assert!(!clear_pending_sync_if_same(&store, repo_id, &newer));
     }
 
     fn git(dir: &Path, args: &[&str]) -> String {

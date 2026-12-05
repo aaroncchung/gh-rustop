@@ -1,5 +1,6 @@
 //! `git status --porcelain=v2 -z --branch --untracked-files=all` (§5.4).
 
+use std::collections::HashSet;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -115,6 +116,10 @@ fn parse_mode(s: &str) -> Option<u32> {
 
 pub fn parse_status(bytes: &[u8]) -> WorkingStatus {
     let mut st = WorkingStatus::default();
+    // Paths with a staged deletion and nothing in the worktree per Git (`D.`):
+    // after `git rm --cached` the file is still there and is also listed as
+    // untracked (R-69).
+    let mut staged_deletions: HashSet<String> = HashSet::new();
     let mut fields = bytes.split(|b| *b == 0).map(|f| String::from_utf8_lossy(f).into_owned());
     while let Some(rec) = fields.next() {
         if rec.is_empty() {
@@ -151,7 +156,9 @@ pub fn parse_status(bytes: &[u8]) -> WorkingStatus {
                 let m_wt = parse_mode(parts[5]);
                 let path = parts[n - 1].to_string();
                 let old_path = if kind == b'2' { fields.next() } else { None };
-                let head_exists = x != b'A';
+                // R-69: whether HEAD has the path comes from its HEAD mode,
+                // not from X: an intent-to-add file (`git add -N`) is `.A`.
+                let head_exists = m_head.is_some();
                 let wt_exists = y != b'D' && !(x == b'D' && y == b'.');
                 let ck = if kind == b'2' {
                     if parts[8].starts_with('C') { ChangeKind::Copied } else { ChangeKind::Renamed }
@@ -165,6 +172,9 @@ pub fn parse_status(bytes: &[u8]) -> WorkingStatus {
                         (false, false) => ChangeKind::IndexOnly,
                     }
                 };
+                if kind == b'1' && x == b'D' && y == b'.' {
+                    staged_deletions.insert(path.clone());
+                }
                 st.files.push(FileChange {
                     path,
                     old_path,
@@ -208,7 +218,28 @@ pub fn parse_status(bytes: &[u8]) -> WorkingStatus {
             _ => {}
         }
     }
+    reconcile_unstaged_removals(&mut st, &staged_deletions);
     st
+}
+
+/// `git rm --cached f` with `f` kept in the worktree shows as a staged
+/// deletion plus an untracked `f`. Against HEAD the file is still there, so
+/// it's one row: modified, with the deletion staged. Two rows for one path
+/// would share one selection, and discarding the untracked row would delete
+/// the worktree copy instead of restoring it from HEAD (R-69).
+fn reconcile_unstaged_removals(st: &mut WorkingStatus, staged_deletions: &HashSet<String>) {
+    if staged_deletions.is_empty() {
+        return;
+    }
+    let kept_in_worktree: HashSet<String> =
+        st.files.iter().filter(|f| f.kind == ChangeKind::Untracked && staged_deletions.contains(&f.path)).map(|f| f.path.clone()).collect();
+    if kept_in_worktree.is_empty() {
+        return;
+    }
+    st.files.retain(|f| !(f.kind == ChangeKind::Untracked && kept_in_worktree.contains(&f.path)));
+    for f in st.files.iter_mut().filter(|f| f.kind == ChangeKind::Deleted && kept_in_worktree.contains(&f.path)) {
+        f.kind = ChangeKind::Modified;
+    }
 }
 
 #[cfg(test)]
@@ -255,6 +286,37 @@ mod tests {
         assert!(st.files[1].staged);
         assert_eq!(st.files[5].conflict, Some(ConflictKind::BothModified));
         assert!(st.has_conflicts());
+    }
+
+    #[test]
+    fn intent_to_add_is_added() {
+        // R-69: `git add -N` gives `.A` with no HEAD mode.
+        let raw = "1 .A N... 000000 000000 100644 0000000000000000000000000000000000000000 0000000000000000000000000000000000000000 n.txt\0";
+        let st = parse_status(raw.as_bytes());
+        assert_eq!(st.files.len(), 1);
+        assert_eq!(st.files[0].kind, ChangeKind::Added);
+        assert!(!st.files[0].staged);
+        assert_eq!(st.files[0].mode_head, None);
+    }
+
+    #[test]
+    fn rm_cached_rows_are_reconciled() {
+        // R-69: `git rm --cached kept.txt` (file still on disk) next to a
+        // real staged deletion and an unrelated untracked file.
+        let raw = [
+            "1 D. N... 100644 000000 000000 6e9f0da13f19b444ec3a9c3d6e795ad35c0554a2 0000000000000000000000000000000000000000 kept.txt",
+            "1 D. N... 100644 000000 000000 6e9f0da13f19b444ec3a9c3d6e795ad35c0554a2 0000000000000000000000000000000000000000 gone.txt",
+            "? kept.txt",
+            "? other.txt",
+            "",
+        ]
+        .join("\0");
+        let st = parse_status(raw.as_bytes());
+        let kinds: Vec<_> = st.files.iter().map(|f| (f.path.as_str(), f.kind, f.staged)).collect();
+        assert_eq!(
+            kinds,
+            vec![("kept.txt", ChangeKind::Modified, true), ("gone.txt", ChangeKind::Deleted, true), ("other.txt", ChangeKind::Untracked, false),]
+        );
     }
 
     #[test]

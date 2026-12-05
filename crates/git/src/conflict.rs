@@ -1,10 +1,11 @@
 //! Detecting in-progress operations and scanning conflict markers (F5).
 
+use std::io::ErrorKind;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::errors::GitError;
+use crate::errors::{GitError, GitErrorKind};
 use crate::repo::RepoPaths;
 use crate::runner::GitRunner;
 
@@ -197,29 +198,18 @@ pub async fn marker_size(runner: &GitRunner, wd: &Path, path: &str) -> usize {
 /// True if the content still contains conflict markers. Only lines that
 /// start with a marker count (F5).
 pub fn has_conflict_markers(content: &[u8], size: usize) -> bool {
-    let open = vec![b'<'; size];
-    let mid = vec![b'='; size];
-    let close = vec![b'>'; size];
-    let is_marker = |line: &[u8], m: &[u8], needs_space: bool| {
-        line.starts_with(m)
-            && match line.get(m.len()) {
-                None => true,
-                Some(b' ') | Some(b'\r') => true,
-                Some(_) => !needs_space && false,
-            }
-    };
-    let mut saw_open = false;
-    let mut saw_mid = false;
-    for line in content.split(|b| *b == b'\n') {
-        if is_marker(line, &open, true) {
-            saw_open = true;
-        } else if saw_open && is_marker(line, &mid, false) {
-            saw_mid = true;
-        } else if saw_mid && is_marker(line, &close, true) {
-            return true;
-        }
-    }
-    saw_open
+    let size = if size == 0 { 7 } else { size };
+    content.split(|b| *b == b'\n').any(|line| {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        let Some((marker, suffix)) = line.split_at_checked(size) else { return false };
+        let byte = marker[0];
+        let valid_suffix = match byte {
+            b'=' => suffix.is_empty(),
+            b'<' | b'>' | b'|' => suffix.is_empty() || suffix.starts_with(b" "),
+            _ => false,
+        };
+        valid_suffix && marker.iter().all(|b| *b == byte)
+    })
 }
 
 pub fn looks_binary(content: &[u8]) -> bool {
@@ -232,15 +222,32 @@ pub enum Resolution {
     Unresolved,
     /// No markers left (text files only).
     MarkersGone,
-    /// The file is binary or not text: the user must pick a side.
+    /// The entry is a symlink, binary file or other non-text entry.
     NeedsSide,
     /// The file was deleted from the working tree.
     Deleted,
 }
 
 pub async fn scan_conflicted_file(runner: &GitRunner, wd: &Path, path: &str) -> Result<Resolution, GitError> {
-    let full = wd.join(path);
-    let Ok(content) = std::fs::read(&full) else { return Ok(Resolution::Deleted) };
+    let full = crate::ops::join_lexical_inside(wd, path)
+        .ok_or_else(|| GitError::new(GitErrorKind::InvalidArgument, "Couldn't safely scan the conflicted path. Check its parent folders."))?;
+    match std::fs::symlink_metadata(&full) {
+        Ok(meta) if !meta.file_type().is_file() => return Ok(Resolution::NeedsSide),
+        Ok(_) => {}
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Resolution::Deleted),
+        Err(err) => return Err(err.into()),
+    }
+    // With `core.symlinks=false` (the Git for Windows default) a conflicted
+    // symlink is a plain file holding its target, so the index decides
+    // (R-33). Submodule stages need a side too.
+    if has_special_stage(runner, wd, path).await? {
+        return Ok(Resolution::NeedsSide);
+    }
+    let content = match std::fs::read(&full) {
+        Ok(content) => content,
+        Err(err) if err.kind() == ErrorKind::NotFound => return Ok(Resolution::Deleted),
+        Err(err) => return Err(err.into()),
+    };
     if looks_binary(&content) {
         return Ok(Resolution::NeedsSide);
     }
@@ -254,6 +261,17 @@ pub async fn scan_conflicted_file(runner: &GitRunner, wd: &Path, path: &str) -> 
     }
     let size = marker_size(runner, wd, path).await;
     Ok(if has_conflict_markers(&content, size) { Resolution::Unresolved } else { Resolution::MarkersGone })
+}
+
+/// True when any unmerged stage of `path` is a symlink (`120000`) or a
+/// submodule (`160000`).
+async fn has_special_stage(runner: &GitRunner, wd: &Path, path: &str) -> Result<bool, GitError> {
+    let out = runner.cmd(wd).args(["ls-files", "-u", "-z", "--"]).arg(crate::runner::literal_pathspec(path)).run().await?;
+    Ok(out.stdout.split(|b| *b == 0).any(|entry| {
+        let Some(tab) = entry.iter().position(|b| *b == b'\t') else { return false };
+        let (meta, name) = (&entry[..tab], &entry[tab + 1..]);
+        name == path.as_bytes() && (meta.starts_with(b"120000 ") || meta.starts_with(b"160000 "))
+    }))
 }
 
 /// The two sides' display names (F5 table), never "ours"/"theirs".
@@ -357,8 +375,20 @@ mod tests {
         assert!(has_conflict_markers(c, 7));
         assert!(!has_conflict_markers(b"a\n  <<<<<<< not at start\n", 7));
         assert!(!has_conflict_markers(b"========\nunderline\n", 7));
-        assert!(has_conflict_markers(b"<<<<<<<<<<\nx\n==========\ny\n>>>>>>>>>> b\n", 10));
+        assert!(has_conflict_markers(b"<<<<<<<<<< a\nx\n==========\ny\n>>>>>>>>>> b\n", 10));
         assert!(!has_conflict_markers(b"resolved\n", 7));
+    }
+
+    #[test]
+    fn each_conflict_marker_is_unresolved_on_its_own() {
+        for line in [b"<<<<<<< HEAD".as_slice(), b"<<<<<<<", b"=======", b"=======\r\n", b">>>>>>> feature\r\n", b">>>>>>>\r\n", b"||||||| base", b"|||||||"] {
+            assert!(has_conflict_markers(line, 7), "{line:?}");
+        }
+        for line in [b"======= heading".as_slice(), b"=======\rtext", b"x >>>>>>> feature", b">>>>>>>> feature", b"|||||| base"] {
+            assert!(!has_conflict_markers(line, 7), "{line:?}");
+        }
+        assert!(has_conflict_markers(b">>>>> feature", 5));
+        assert!(!has_conflict_markers(b">>>>> feature", 7));
     }
 
     #[test]

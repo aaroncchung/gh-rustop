@@ -4,22 +4,23 @@
 //! index is untouched unless the commit succeeds. After the commit, the real
 //! index is synced for exactly the committed paths.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rand::RngExt;
 
-use crate::diff::{DiffText, FileDiff, RawStatus, empty_tree};
+use crate::diff::{DiffOptions, DiffText, FileDiff, RawStatus, empty_tree, working_tree_diff};
 use crate::errors::{GitError, GitErrorKind};
 use crate::patch::{build_forward_patch, expected_content};
 use crate::repo::RepoPaths;
 use crate::runner::{GitRunner, literal_pathspec};
+use crate::status::{ChangeKind, FileChange};
 
 /// What the user checked for one file.
 #[derive(Debug, Clone)]
 pub enum Selection {
-    /// The whole file (also deletions, and both sides of a rename).
+    /// The whole file (also deletions, and the removal of a rename's old path).
     All,
     /// Only some lines; `selected[i]` refers to `text.lines[i]`.
     Lines { diff: FileDiff, text: Arc<DiffText>, selected: Arc<Vec<bool>> },
@@ -28,9 +29,21 @@ pub enum Selection {
 #[derive(Debug, Clone)]
 pub struct FileSelection {
     pub path: String,
-    /// The old path of a rename.
+    /// The old path of a rename, which the commit removes. Whatever is at
+    /// that path now is never added unless it's selected as its own file
+    /// (R-11). Never set for a copy: a copy leaves its source alone. Use
+    /// [`FileSelection::for_change`] to get this right.
     pub old_path: Option<String>,
     pub selection: Selection,
+}
+
+impl FileSelection {
+    /// The selection for a row of the Changes list: only a rename carries
+    /// its old path (R-11).
+    pub fn for_change(fc: &FileChange, selection: Selection) -> Self {
+        let old_path = if fc.kind == ChangeKind::Renamed { fc.old_path.clone() } else { None };
+        Self { path: fc.path.clone(), old_path, selection }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -50,8 +63,11 @@ pub struct CommitRequest {
 pub struct PendingSync {
     pub paths: Vec<String>,
     pub new_head: String,
-    /// `git ls-files -s` lines for those paths at the time of the failure.
-    pub index_entries: String,
+    /// `git ls-files -s -z` records for those paths at the time of the
+    /// failure. None when they couldn't be read: the retry can then never
+    /// prove the index is unchanged, so it's dropped (R-67).
+    #[serde(default)]
+    pub index_entries: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -240,8 +256,10 @@ async fn blob_at(runner: &GitRunner, workdir: &Path, spec: &str, index: Option<&
 }
 
 /// `git diff --name-only --no-renames -z` between two trees (or the index).
+/// Submodules are never ignored, whatever `diff.ignoreSubmodules` says, or
+/// a committed gitlink would be missed (R-24).
 async fn changed_paths(runner: &GitRunner, workdir: &Path, base: &str, target: Option<&str>, index: Option<&Path>) -> Result<BTreeSet<String>, GitError> {
-    let mut cmd = runner.cmd(workdir).args(["diff", "--name-only", "--no-renames", "-z", "--no-relative"]);
+    let mut cmd = runner.cmd(workdir).args(["diff", "--name-only", "--no-renames", "-z", "--no-relative", "--no-ext-diff", "--ignore-submodules=none"]);
     match target {
         Some(t) => cmd = cmd.arg(base).arg(t),
         None => cmd = cmd.arg("--cached").arg(base),
@@ -273,34 +291,61 @@ pub async fn create_commit(runner: &GitRunner, paths: &RepoPaths, req: &CommitRe
         None => runner.cmd(wd).args(["read-tree", "--empty"]).index_file(idx).run().await?,
     };
 
-    // 2. Fully selected files (deletions and both sides of renames included).
+    // 2. Sort out fully selected files (deletions included). A rename's old
+    // path is never added: the file there now may be something else entirely (R-11).
     let mut full: Vec<String> = Vec::new();
     let mut expected_paths: BTreeSet<String> = BTreeSet::new();
+    let selected_paths: HashSet<&str> = req.files.iter().map(|f| f.path.as_str()).collect();
+    // Old paths of renames whose current file isn't selected itself: the
+    // commit only removes them.
+    let mut removed_old_paths: Vec<String> = Vec::new();
     for f in &req.files {
+        if let Some(op) = &f.old_path {
+            expected_paths.insert(op.clone());
+            if !selected_paths.contains(op.as_str()) && !removed_old_paths.contains(op) {
+                removed_old_paths.push(op.clone());
+            }
+        }
         if let Selection::All = f.selection {
             full.push(f.path.clone());
             expected_paths.insert(f.path.clone());
-            if let Some(op) = &f.old_path {
-                full.push(op.clone());
-                expected_paths.insert(op.clone());
-            }
         }
     }
-    if !full.is_empty() {
-        runner.cmd(wd).args(["add", "--all"]).pathspecs_stdin(&full).index_file(idx).run().await?;
-    }
 
-    // 3. Partly selected files: one patch applied to the temporary index.
+    // 3. Partly selected files: one patch applied to the temporary index
+    // first, while it still equals HEAD, so a partial rename's patch finds
+    // its old path (R-11).
     let mut patch = Vec::new();
-    let mut partial_checks: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut partial_checks: Vec<(String, Vec<u8>, u32)> = Vec::new();
     let empty = empty_tree(runner, wd).await?;
     let base = head.clone().unwrap_or_else(|| empty.clone());
     for f in &req.files {
         if let Selection::Lines { diff, text, selected } = &f.selection {
+            if diff.status == RawStatus::TypeChanged {
+                return Err(GitError::new(
+                    GitErrorKind::InvalidArgument,
+                    format!("'{}' changed between a file and a link, so it can only be committed as a whole.", f.path),
+                ));
+            }
+            // R-12: the lines were picked from a diff read earlier; the file
+            // (or HEAD) may have changed since. Only commit them while the
+            // live diff still makes exactly those changes.
+            if !lines_still_current(runner, wd, head.as_deref(), f, diff, text).await? {
+                return Err(GitError::new(
+                    GitErrorKind::SelectionMismatch,
+                    format!(
+                        "{} ('{}' changed after its lines were picked; check them again)",
+                        crate::errors::friendly_message(GitErrorKind::SelectionMismatch),
+                        f.path
+                    ),
+                ));
+            }
             let sel = |i: usize| selected.get(i).copied().unwrap_or(false);
             let Some(p) = build_forward_patch(diff, text, &sel) else { continue };
             patch.extend_from_slice(&p);
-            let old_spec_path = f.old_path.as_deref().unwrap_or(&f.path);
+            // The patch's old side: the rename source for a renamed diff,
+            // the path itself otherwise.
+            let old_spec_path = if diff.status == RawStatus::Renamed { diff.old_path.as_str() } else { diff.new_path.as_str() };
             let old = if diff.status == RawStatus::Added || head.is_none() {
                 Vec::new()
             } else {
@@ -308,14 +353,24 @@ pub async fn create_commit(runner: &GitRunner, paths: &RepoPaths, req: &CommitRe
             };
             let expected = expected_content(&old, text, &sel);
             expected_paths.insert(f.path.clone());
-            if let Some(op) = &f.old_path {
-                expected_paths.insert(op.clone());
-            }
-            partial_checks.push((f.path.clone(), expected));
+            partial_checks.push((f.path.clone(), expected, diff.new_mode));
         }
     }
     if !patch.is_empty() {
         runner.cmd(wd).args(["apply", "--cached", "--unidiff-zero", "--whitespace=nowarn", "-"]).stdin(patch).index_file(idx).run().await?;
+    }
+    // A rename removes its old path (a renamed patch already did). Before
+    // the fully selected files are added: with `core.ignoreCase`, `git add F`
+    // for a case-only rename `f` -> `F` updates the entry `f`, which a later
+    // removal of `f` would then delete (R-11).
+    if !removed_old_paths.is_empty() {
+        runner.cmd(wd).args(["rm", "--cached", "-q", "-f", "--ignore-unmatch"]).pathspecs_stdin(&removed_old_paths).index_file(idx).run().await?;
+    }
+    // Fully selected files (deletions included) last, so a recreated old
+    // path selected as its own file is added after a partial rename's patch
+    // removed it (R-11).
+    if !full.is_empty() {
+        runner.cmd(wd).args(["add", "--all"]).pathspecs_stdin(&full).index_file(idx).run().await?;
     }
 
     // 4. Check the temporary index holds exactly the selection.
@@ -326,13 +381,41 @@ pub async fn create_commit(runner: &GitRunner, paths: &RepoPaths, req: &CommitRe
             format!("{} ('{extra}' was staged but not selected)", crate::errors::friendly_message(GitErrorKind::SelectionMismatch)),
         ));
     }
-    for (path, expected) in &partial_checks {
-        let actual = blob_at(runner, wd, &format!(":0:{path}"), Some(idx)).await.unwrap_or_default();
-        if &actual != expected {
+    // A rename's old path that isn't selected itself must be gone (R-11).
+    if !removed_old_paths.is_empty() {
+        let left = ls_files_stage_in(runner, wd, &removed_old_paths, Some(idx), false).await?;
+        if let Some(rec) = left.split('\0').find(|r| !r.is_empty()) {
+            let path = rec.split_once('\t').map(|(_, p)| p).unwrap_or(rec);
             return Err(GitError::new(
                 GitErrorKind::SelectionMismatch,
-                format!("{} ('{path}' differs)", crate::errors::friendly_message(GitErrorKind::SelectionMismatch)),
+                format!("{} ('{path}' was staged but not selected)", crate::errors::friendly_message(GitErrorKind::SelectionMismatch)),
             ));
+        }
+    }
+    // Every selected file still on disk must be in the commit, with the
+    // picked lines and mode (R-11/R-12).
+    let check_paths: Vec<String> = full.iter().cloned().chain(partial_checks.iter().map(|(p, ..)| p.clone())).collect();
+    let staged_modes: std::collections::HashMap<String, String> = ls_files_stage_in(runner, wd, &check_paths, Some(idx), false)
+        .await?
+        .split('\0')
+        .filter_map(|rec| {
+            let (meta, path) = rec.split_once('\t')?;
+            Some((path.to_string(), meta.split(' ').next()?.to_string()))
+        })
+        .collect();
+    let differs = |path: &str| {
+        GitError::new(GitErrorKind::SelectionMismatch, format!("{} ('{path}' differs)", crate::errors::friendly_message(GitErrorKind::SelectionMismatch)))
+    };
+    for path in &full {
+        let on_disk = std::fs::symlink_metadata(wd.join(path)).is_ok_and(|m| m.file_type().is_file() || m.file_type().is_symlink());
+        if on_disk && !staged_modes.contains_key(path) {
+            return Err(differs(path));
+        }
+    }
+    for (path, expected, mode) in &partial_checks {
+        let actual = blob_at(runner, wd, &format!(":0:{path}"), Some(idx)).await.unwrap_or_default();
+        if &actual != expected || (*mode != 0 && staged_modes.get(path) != Some(&format!("{mode:o}"))) {
+            return Err(differs(path));
         }
     }
     if staged.is_empty() && !req.amend {
@@ -412,7 +495,16 @@ pub async fn create_commit(runner: &GitRunner, paths: &RepoPaths, req: &CommitRe
     let pending_sync = match synced {
         Ok(()) => None,
         Err(e) => {
-            let entries = ls_files_stage(runner, wd, &committed).await.unwrap_or_default();
+            // R-67: if the entries can't be read, the retry can never prove
+            // the index is unchanged, so it will be dropped (with a notice)
+            // rather than match an empty record.
+            let entries = match pending_sync_entries(runner, wd, &committed).await {
+                Ok(s) => Some(s),
+                Err(le) => {
+                    tracing::warn!(error = %le.message, "couldn't record the index entries for the pending sync");
+                    None
+                }
+            };
             Some((PendingSync { paths: committed.clone(), new_head: new_head.clone(), index_entries: entries }, e))
         }
     };
@@ -561,26 +653,123 @@ async fn index_differs_from(runner: &GitRunner, workdir: &Path, tree: &str) -> R
     Ok(set)
 }
 
+/// `git ls-files -s -z` records (each NUL-terminated) of the real index for
+/// exactly `paths`.
 pub async fn ls_files_stage(runner: &GitRunner, workdir: &Path, paths: &[String]) -> Result<String, GitError> {
-    let mut cmd = runner.cmd(workdir).args(["ls-files", "-s", "-z", "--"]);
-    for p in paths {
-        cmd = cmd.arg(literal_pathspec(p));
-    }
-    Ok(cmd.run().await?.stdout_str())
+    ls_files_stage_in(runner, workdir, paths, None, false).await
 }
 
-/// Retries a pending index sync, but only while it's still safe (§5.5).
-pub async fn retry_pending_sync(runner: &GitRunner, workdir: &Path, pending: &PendingSync) -> Result<RetryOutcome, GitError> {
+/// The index records a pending sync of `paths` is checked against: those of
+/// `paths` themselves plus any entry below or above one of them. `git reset
+/// -- a` also drops a staged `a/child` (or `a` for `a/child`) when the commit
+/// has no `a`, so staging there since must make the retry drop (R-49/R-67).
+pub async fn pending_sync_entries(runner: &GitRunner, workdir: &Path, paths: &[String]) -> Result<String, GitError> {
+    ls_files_stage_in(runner, workdir, paths, None, true).await
+}
+
+/// Paths of one `ls-files` call, in bytes. `ls-files` has no
+/// `--pathspec-from-file`, so paths go on the command line, in batches well
+/// under Windows' 32K-character limit (R-67).
+const LS_FILES_BATCH_BYTES: usize = 8 * 1024;
+
+/// Records sorted by path (then stage), each once. `related` also keeps
+/// entries below or above a wanted path (see [`pending_sync_entries`]).
+async fn ls_files_stage_in(runner: &GitRunner, workdir: &Path, paths: &[String], index: Option<&Path>, related: bool) -> Result<String, GitError> {
+    let wanted: HashSet<&str> = paths.iter().map(String::as_str).collect();
+    // Folders above a wanted path. A pathspec for a path never matches an
+    // entry above it, so they're asked for too.
+    let ancestors: BTreeSet<String> = if related {
+        paths.iter().flat_map(|p| p.match_indices('/').map(move |(i, _)| p[..i].to_string())).filter(|a| !wanted.contains(a.as_str())).collect()
+    } else {
+        BTreeSet::new()
+    };
+    let keep = |p: &str| wanted.contains(p) || (related && (ancestors.contains(p) || p.match_indices('/').any(|(i, _)| wanted.contains(&p[..i]))));
+    let specs: Vec<&String> = paths.iter().chain(ancestors.iter()).collect();
+    let mut records: BTreeSet<(String, String)> = BTreeSet::new();
+    let mut rest = specs.as_slice();
+    while !rest.is_empty() {
+        let mut cmd = runner.cmd(workdir).args(["ls-files", "-s", "-z", "--"]);
+        if let Some(i) = index {
+            cmd = cmd.index_file(i);
+        }
+        let mut bytes = 0;
+        let mut n = 0;
+        while n < rest.len() && (n == 0 || bytes + rest[n].len() < LS_FILES_BATCH_BYTES) {
+            bytes += rest[n].len() + 16;
+            cmd = cmd.arg(literal_pathspec(rest[n]));
+            n += 1;
+        }
+        rest = &rest[n..];
+        let stdout = cmd.run().await?.stdout;
+        // A pathspec also matches entries below a folder of that name; keep
+        // only the paths asked for.
+        for rec in stdout.split(|b| *b == 0).filter(|r| !r.is_empty()) {
+            let rec = String::from_utf8_lossy(rec);
+            if let Some((_, p)) = rec.split_once('\t') {
+                if keep(p) {
+                    records.insert((p.to_string(), rec.to_string()));
+                }
+            }
+        }
+    }
+    let mut out = String::new();
+    for (_, rec) in records {
+        out.push_str(&rec);
+        out.push('\0');
+    }
+    Ok(out)
+}
+
+/// Retries a pending index sync, but only while it's still safe (§5.5):
+/// HEAD is still the commit made, nothing holds `index.lock`, and the index
+/// entries of those paths are exactly as recorded when the sync failed.
+/// The reset then syncs to that commit, not to whatever HEAD is by then.
+///
+/// R-49: Git can't hold `index.lock` across the check and the reset, so
+/// staging by another tool in the few milliseconds between them can still
+/// be overwritten. The checks keep that window as short as Git allows.
+pub async fn retry_pending_sync(runner: &GitRunner, paths: &RepoPaths, pending: &PendingSync) -> Result<RetryOutcome, GitError> {
+    let workdir = &paths.workdir;
+    let Some(recorded) = &pending.index_entries else { return Ok(RetryOutcome::Dropped) };
+    if !crate::ops::is_full_hex_oid(&pending.new_head) {
+        return Ok(RetryOutcome::Dropped);
+    }
     let head = rev_parse_opt(runner, workdir, "HEAD").await?;
     if head.as_deref() != Some(pending.new_head.as_str()) {
         return Ok(RetryOutcome::Dropped);
     }
-    let now = ls_files_stage(runner, workdir, &pending.paths).await?;
-    if now != pending.index_entries {
+    // Another Git command is writing the index; try again later.
+    if paths.git_dir.join("index.lock").exists() {
+        return Err(GitError::new(GitErrorKind::IndexLocked, crate::errors::friendly_message(GitErrorKind::IndexLocked)));
+    }
+    let now = pending_sync_entries(runner, workdir, &pending.paths).await?;
+    if now != *recorded {
         return Ok(RetryOutcome::Dropped);
     }
-    sync_index(runner, workdir, &pending.paths).await?;
+    if !pending.paths.is_empty() {
+        runner.cmd(workdir).args(["reset", "-q", pending.new_head.as_str()]).pathspecs_stdin(&pending.paths).run().await?;
+    }
     Ok(RetryOutcome::Synced)
+}
+
+/// True while the working-tree diff of `f` still makes exactly the changes
+/// of `diff`/`text`, the diff its lines were picked from (R-12).
+async fn lines_still_current(runner: &GitRunner, wd: &Path, head: Option<&str>, f: &FileSelection, diff: &FileDiff, text: &DiffText) -> Result<bool, GitError> {
+    // Same as the Changes tab, without hidden whitespace (lines can't be
+    // picked then) and without the large-diff cut-off.
+    let opts = DiffOptions { ignore_whitespace: false, context: 3, force_large: true };
+    let old_path = (diff.status == RawStatus::Renamed).then_some(diff.old_path.as_str()).or(f.old_path.as_deref());
+    let mut live = working_tree_diff(runner, wd, head, &f.path, old_path, false, opts).await?;
+    if diff.status == RawStatus::Added && live.text().is_none() {
+        // An untracked file isn't in `git diff HEAD`.
+        live = working_tree_diff(runner, wd, head, &f.path, None, true, opts).await?;
+    }
+    Ok(live.status == diff.status
+        && live.old_path == diff.old_path
+        && live.new_path == diff.new_path
+        && live.old_mode == diff.old_mode
+        && live.new_mode == diff.new_mode
+        && live.text().is_some_and(|t| t.same_changes(text)))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

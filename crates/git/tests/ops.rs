@@ -10,6 +10,7 @@ use gh_rustop_git::{backup, ops, refs, status};
 async fn merge_preview_and_abort() {
     let f = Fixture::new().await;
     f.write("a.txt", "base\n");
+    f.write(".gitattributes", "a.txt conflict-marker-size=10\n");
     f.commit_all("init").await;
     f.git(&["checkout", "-q", "-b", "feature"]).await;
     f.write("a.txt", "feature\n");
@@ -27,9 +28,87 @@ async fn merge_preview_and_abort() {
     let op = conflict::detect_operation(&f.paths, st.has_conflicts(), None).unwrap();
     assert!(matches!(op, OperationKind::Merge { .. }));
     assert_eq!(conflict::scan_conflicted_file(&f.runner, f.wd(), "a.txt").await.unwrap(), Resolution::Unresolved);
+    let contents = String::from_utf8(f.read("a.txt")).unwrap();
+    let (opening, rest) = contents.split_once('\n').unwrap();
+    assert!(opening.starts_with("<<<<<<<<<< "));
+    f.write("a.txt", rest);
+    assert_eq!(conflict::scan_conflicted_file(&f.runner, f.wd(), "a.txt").await.unwrap(), Resolution::Unresolved);
     conflict::abort_operation(&f.runner, f.wd(), &op).await.unwrap();
     assert_eq!(f.head().await, before);
     assert!(status::status(&f.runner, f.wd()).await.unwrap().files.is_empty());
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn conflicted_symlink_needs_a_side_without_reading_its_target() {
+    use std::os::unix::fs::symlink;
+
+    let f = Fixture::new().await;
+    f.git(&["config", "core.symlinks", "true"]).await;
+    for name in ["base.txt", "ours.txt", "theirs.txt"] {
+        f.write(name, "plain text\n");
+    }
+    let link = f.wd().join("link");
+    symlink("base.txt", &link).unwrap();
+    f.commit_all("base").await;
+    f.git(&["switch", "-q", "-c", "feature"]).await;
+    std::fs::remove_file(&link).unwrap();
+    symlink("theirs.txt", &link).unwrap();
+    f.commit_all("retarget theirs").await;
+    f.git(&["switch", "-q", "main"]).await;
+    std::fs::remove_file(&link).unwrap();
+    symlink("ours.txt", &link).unwrap();
+    f.commit_all("retarget ours").await;
+
+    ops::merge(&f.runner, f.wd(), "feature", false).await.unwrap_err();
+    assert!(status::status(&f.runner, f.wd()).await.unwrap().has_conflicts());
+    assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+    assert_eq!(f.read("link"), b"plain text\n");
+    assert_eq!(conflict::scan_conflicted_file(&f.runner, f.wd(), "link").await.unwrap(), Resolution::NeedsSide);
+}
+
+// R-33: with `core.symlinks=false` a conflicted symlink is a regular file
+// holding its target; the index stage modes still say it's a link.
+#[tokio::test]
+async fn conflicted_symlink_without_symlink_support_needs_a_side() {
+    let f = Fixture::new().await;
+    f.git(&["config", "core.symlinks", "false"]).await;
+    let f = &f;
+    let link_blob = |target: &'static str| async move { f.git_stdin(&["hash-object", "-w", "--stdin"], target.as_bytes()).await.trim().to_string() };
+    let base = link_blob("base.txt").await;
+    f.git(&["update-index", "--add", "--cacheinfo", &format!("120000,{base},link")]).await;
+    f.git(&["checkout", "--", "link"]).await;
+    f.git(&["commit", "-q", "-m", "base"]).await;
+    f.git(&["switch", "-q", "-c", "feature"]).await;
+    let theirs = link_blob("theirs.txt").await;
+    f.git(&["update-index", "--cacheinfo", &format!("120000,{theirs},link")]).await;
+    f.git(&["checkout", "--", "link"]).await;
+    f.git(&["commit", "-q", "-m", "retarget theirs"]).await;
+    f.git(&["switch", "-q", "main"]).await;
+    let ours = link_blob("ours.txt").await;
+    f.git(&["update-index", "--cacheinfo", &format!("120000,{ours},link")]).await;
+    f.git(&["checkout", "--", "link"]).await;
+    f.git(&["commit", "-q", "-m", "retarget ours"]).await;
+
+    ops::merge(&f.runner, f.wd(), "feature", false).await.unwrap_err();
+    assert!(status::status(&f.runner, f.wd()).await.unwrap().has_conflicts());
+    assert!(std::fs::symlink_metadata(f.wd().join("link")).unwrap().file_type().is_file());
+    assert_eq!(conflict::scan_conflicted_file(&f.runner, f.wd(), "link").await.unwrap(), Resolution::NeedsSide);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn conflict_scan_rejects_linked_parent_and_parent_traversal() {
+    use std::os::unix::fs::symlink;
+
+    let f = Fixture::new().await;
+    let other = tempfile::tempdir().unwrap();
+    std::fs::write(other.path().join("file"), b"plain text\n").unwrap();
+    symlink(other.path(), f.wd().join("linked")).unwrap();
+    for path in ["linked/file", "../file"] {
+        let err = conflict::scan_conflicted_file(&f.runner, f.wd(), path).await.unwrap_err();
+        assert_eq!(err.kind, gh_rustop_git::GitErrorKind::InvalidArgument);
+    }
 }
 
 #[tokio::test]
@@ -431,6 +510,35 @@ async fn isolated_fetch_ignores_configured_refmap() {
     assert_eq!(f.git(&["for-each-ref", ops::TEMP_FETCH_PREFIX]).await.trim(), "");
 }
 
+// R-34: `pull.rebase=merges` keeps local merge commits.
+#[tokio::test]
+async fn pull_rebase_merges_keeps_local_merge_commits() {
+    let remote = Fixture::new().await;
+    remote.write("a.txt", "base\n");
+    remote.commit_all("base").await;
+    let f = Fixture::new().await;
+    f.git(&["remote", "add", "origin", remote.wd().to_str().unwrap()]).await;
+    f.git(&["fetch", "-q", "origin"]).await;
+    f.git(&["reset", "-q", "--hard", "origin/main"]).await;
+    f.git(&["branch", "-q", "--set-upstream-to=origin/main"]).await;
+    f.git(&["switch", "-q", "-c", "side"]).await;
+    f.write("side.txt", "side\n");
+    f.commit_all("side").await;
+    f.git(&["switch", "-q", "main"]).await;
+    f.write("main.txt", "main\n");
+    f.commit_all("main").await;
+    f.git(&["merge", "-q", "--no-ff", "--no-edit", "side"]).await;
+    remote.write("r.txt", "remote\n");
+    let upstream = remote.commit_all("remote").await;
+
+    ops::pull(&f.runner, f.wd(), "origin", "main", ops::PullMode::RebaseMerges, None, &[]).await.unwrap();
+    assert_eq!(f.git(&["rev-list", "--merges", "--count", "HEAD"]).await.trim(), "1", "the local merge was flattened");
+    assert_eq!(f.git(&["merge-base", "--is-ancestor", &upstream, "HEAD"]).await, "");
+    for p in ["a.txt", "side.txt", "main.txt", "r.txt"] {
+        assert!(f.wd().join(p).exists(), "{p}");
+    }
+}
+
 // R-31: the remote delete is leased on the tip that was backed up.
 #[tokio::test]
 async fn remote_branch_delete_is_leased() {
@@ -628,6 +736,30 @@ async fn merge_preview_for_exact_commits() {
     assert_eq!(by_oid.conflicted_files, by_name.conflicted_files);
     assert_eq!(by_oid.conflicted_files, vec!["a.txt".to_string()]);
     assert!(ops::merge_preview_commits(&f.runner, f.wd(), "HEAD", &feature).await.is_err());
+}
+
+#[tokio::test]
+async fn merge_preview_reports_directory_split_without_conflicted_files() {
+    let f = Fixture::new().await;
+    f.git(&["config", "merge.directoryRenames", "true"]).await;
+    f.write("old/a", "a\n");
+    f.write("old/b", "b\n");
+    let base = f.commit_all("base").await;
+    f.git(&["switch", "-q", "-c", "feature"]).await;
+    f.write("old/new", "new\n");
+    let feature = f.commit_all("add a file in old").await;
+    f.git(&["switch", "-q", "main"]).await;
+    f.write("first/a", "a\n");
+    f.write("second/b", "b\n");
+    f.git(&["rm", "-r", "--", "old"]).await;
+    let main = f.commit_all("split old into two directories").await;
+
+    let clean = ops::merge_preview_commits(&f.runner, f.wd(), &base, &feature).await.unwrap();
+    assert!(clean.is_clean());
+    let preview = ops::merge_preview(&f.runner, f.wd(), "feature").await.unwrap();
+    assert_eq!(preview, ops::merge_preview_commits(&f.runner, f.wd(), &main, &feature).await.unwrap());
+    assert!(preview.conflicted_files.is_empty());
+    assert!(!preview.is_clean());
 }
 
 // R-153: fingerprints tell paused operations of the same kind apart.

@@ -78,6 +78,22 @@ impl DiffText {
         self.lines.iter().filter(|l| matches!(l.kind, LineKind::Add | LineKind::Delete)).count()
     }
 
+    /// The changed lines (kind, line numbers, newline marker and bytes),
+    /// which don't depend on the context size.
+    fn changes(&self) -> impl Iterator<Item = (LineKind, Option<u32>, Option<u32>, bool, &[u8])> + '_ {
+        self.lines
+            .iter()
+            .enumerate()
+            .filter(|(_, l)| matches!(l.kind, LineKind::Add | LineKind::Delete))
+            .map(|(i, l)| (l.kind, l.old_no, l.new_no, l.no_newline, self.line_bytes(i)))
+    }
+
+    /// True when both diffs make exactly the same changes, whatever their
+    /// context size (R-12).
+    pub fn same_changes(&self, other: &DiffText) -> bool {
+        self.changes().eq(other.changes())
+    }
+
     pub fn added(&self) -> usize {
         self.lines.iter().filter(|l| l.kind == LineKind::Add).count()
     }
@@ -180,6 +196,13 @@ fn base_diff_args(opts: &DiffOptions) -> Vec<String> {
         "--no-relative",
         "-M",
         "--full-index",
+        // Full OIDs in the raw lines too (R-69 reads HEAD's blob from them).
+        "--no-abbrev",
+        // Like status: a submodule it lists must have a diff (R-24).
+        "--ignore-submodules=none",
+        // A user's `diff.submodule=log`/`diff` replaces the `diff --git`
+        // section and its `Subproject commit` lines (R-70).
+        "--submodule=short",
     ]
     .iter()
     .map(|s| s.to_string())
@@ -224,14 +247,59 @@ pub async fn working_tree_diff(
         Some(h) => h.to_string(),
         None => empty_tree(runner, workdir).await?,
     };
-    let mut cmd = runner.cmd(workdir).args(base_diff_args(&opts)).arg(&base).arg("--");
-    if let Some(op) = old_path {
-        cmd = cmd.arg(literal_pathspec(op));
+    let diff_against = |index: Option<&Path>| {
+        let mut cmd = runner.cmd(workdir).args(base_diff_args(&opts)).arg(&base).arg("--");
+        if let Some(index) = index {
+            cmd = cmd.index_file(index);
+        }
+        if let Some(op) = old_path {
+            cmd = cmd.arg(literal_pathspec(op));
+        }
+        cmd.arg(literal_pathspec(path)).run()
+    };
+    let out = diff_against(None).await?;
+    let removed_from_index = || {
+        let (raw, _) = parse_raw(&out.stdout);
+        raw.into_iter().find(|e| e.status == RawStatus::Deleted && e.old_path == path && e.old_mode != 0o160000)
+    };
+    let found = parse_diff_output(&out.stdout, &opts).into_iter().find(|f| f.new_path == path || f.old_path == path);
+    match found {
+        Some(f) if f.status == RawStatus::Deleted && old_path.is_none() && is_file_or_link(&workdir.join(path)) => {
+            let Some(entry) = removed_from_index() else { return Ok(f) };
+            // R-69: after `git rm --cached f` with `f` kept, `git diff HEAD`
+            // skips the worktree file (it's untracked), so the row's diff
+            // is a full deletion. Compare HEAD's `f` with the worktree's via
+            // a throwaway index holding just HEAD's entry; Git still applies
+            // the file's filters (eol, clean) like any tracked file.
+            let tmp = crate::rebase::tempfile_dir::TempDir::new_in(&std::env::temp_dir(), "gh-rustop-diff-")?;
+            let index = tmp.path().join("index");
+            let mut info = format!("{:o} {}\t", entry.old_mode, entry.old_oid).into_bytes();
+            info.extend_from_slice(path.as_bytes());
+            info.push(0);
+            runner.cmd(workdir).index_file(&index).args(["update-index", "-z", "--index-info"]).stdin(info).run().await?;
+            let out = diff_against(Some(&index)).await?;
+            Ok(parse_diff_output(&out.stdout, &opts).into_iter().find(|f| f.new_path == path).unwrap_or_else(|| empty_file(path, RawStatus::Modified)))
+        }
+        Some(f) => Ok(f),
+        None => Ok(empty_file(path, RawStatus::Modified)),
     }
-    cmd = cmd.arg(literal_pathspec(path));
-    let out = cmd.run().await?;
-    let files = parse_diff_output(&out.stdout, &opts);
-    Ok(files.into_iter().find(|f| f.new_path == path || f.old_path == path).unwrap_or_else(|| empty_file(path, RawStatus::Modified)))
+}
+
+fn is_file_or_link(p: &Path) -> bool {
+    std::fs::symlink_metadata(p).is_ok_and(|m| m.file_type().is_file() || m.file_type().is_symlink())
+}
+
+/// True when the working tree's `path` has exactly HEAD's content and mode
+/// (whitespace included), however the index differs (R-21).
+pub async fn worktree_matches_head(runner: &GitRunner, workdir: &Path, head: &str, path: &str) -> Result<bool, GitError> {
+    let out = runner
+        .cmd(workdir)
+        .args(["diff", "--quiet", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", head, "--"])
+        .arg(literal_pathspec(path))
+        .ok_codes(&[0, 1])
+        .run()
+        .await?;
+    Ok(out.exit_code == 0)
 }
 
 /// The list of files changed by a commit (history commit detail).
@@ -240,7 +308,11 @@ pub async fn commit_files(runner: &GitRunner, workdir: &Path, commit: &str, pare
         Some(p) => p.to_string(),
         None => empty_tree(runner, workdir).await?,
     };
-    let out = runner.cmd(workdir).args(["diff", "--no-ext-diff", "--raw", "-z", "-M", "--full-index", "--no-relative", &base, commit]).run().await?;
+    let out = runner
+        .cmd(workdir)
+        .args(["diff", "--no-ext-diff", "--raw", "-z", "-M", "--full-index", "--no-relative", "--ignore-submodules=none", &base, commit])
+        .run()
+        .await?;
     Ok(parse_raw(&out.stdout).0)
 }
 
@@ -332,16 +404,99 @@ pub fn parse_raw(bytes: &[u8]) -> (Vec<RawEntry>, usize) {
 }
 
 /// Parses `--patch-with-raw -z` output into per-file diffs.
+///
+/// Raw entries and `diff --git` sections aren't one-to-one (R-22): Git
+/// writes a type change (file ↔ symlink) as one raw entry but two sections
+/// (delete, then add), both with the same header line. Sections are matched
+/// to entries by their header (the entry's paths), and a type change gets
+/// both of its sections.
 pub fn parse_diff_output(bytes: &[u8], opts: &DiffOptions) -> Vec<FileDiff> {
     let (raw, patch_start) = parse_raw(bytes);
     let patch = &bytes[patch_start..];
     let sections = split_sections(patch);
-    let mut out = Vec::with_capacity(raw.len());
-    for (i, entry) in raw.into_iter().enumerate() {
-        let section = sections.get(i).map(|r| &patch[r.clone()]).unwrap_or(&[]);
-        out.push(file_diff_from_section(entry, section, opts));
+    let headers: Vec<&[u8]> = sections.iter().map(|r| first_line(&patch[r.clone()])).collect();
+    let mut ranges = Vec::with_capacity(raw.len());
+    let mut next = 0;
+    for (i, entry) in raw.iter().enumerate() {
+        let start = next;
+        if let Some(h) = headers.get(start).copied() {
+            if header_matches(h, entry) || !raw[i + 1..].iter().any(|e| header_matches(h, e)) {
+                // This entry's section; or, when the header can't be matched
+                // to any entry (a path Git spells differently), the next one.
+                next += 1;
+                if entry.status == RawStatus::TypeChanged && headers.get(next) == Some(&h) {
+                    next += 1;
+                }
+            }
+            // Otherwise the section belongs to a later entry: this one has none.
+        }
+        ranges.push(start..next);
     }
-    out
+    raw.into_iter().zip(ranges).map(|(entry, r)| file_diff_from_sections(entry, patch, &sections[r], opts)).collect()
+}
+
+fn first_line(section: &[u8]) -> &[u8] {
+    section.split(|b| *b == b'\n').next().unwrap_or(&[])
+}
+
+/// Whether a `diff --git a/<old> b/<new>` line is this raw entry's. Either
+/// path may be C-quoted by Git (R-22).
+fn header_matches(header: &[u8], e: &RawEntry) -> bool {
+    fn side<'a>(rest: &'a [u8], prefix: &[u8], path: &str) -> Option<&'a [u8]> {
+        if rest.first() == Some(&b'"') {
+            let (name, rest) = unquote_c(rest)?;
+            (name.strip_prefix(prefix)? == path.as_bytes()).then_some(rest)
+        } else {
+            rest.strip_prefix(prefix)?.strip_prefix(path.as_bytes())
+        }
+    }
+    (|| {
+        let rest = header.strip_prefix(b"diff --git ")?;
+        let rest = side(rest, b"a/", &e.old_path)?.strip_prefix(b" ")?;
+        side(rest, b"b/", &e.new_path)
+    })()
+    .is_some_and(|rest| rest.is_empty())
+}
+
+/// Unquotes a C-style quoted name as Git writes it (`quote_c_style`): the
+/// name's bytes and what follows the closing quote.
+pub fn unquote_c(s: &[u8]) -> Option<(Vec<u8>, &[u8])> {
+    let mut out = Vec::new();
+    let mut i = 1;
+    if s.first() != Some(&b'"') {
+        return None;
+    }
+    while i < s.len() {
+        match s[i] {
+            b'"' => return Some((out, &s[i + 1..])),
+            b'\\' => {
+                let c = *s.get(i + 1)?;
+                i += 2;
+                out.push(match c {
+                    b'a' => 0x07,
+                    b'b' => 0x08,
+                    b'f' => 0x0c,
+                    b'n' => b'\n',
+                    b'r' => b'\r',
+                    b't' => b'\t',
+                    b'v' => 0x0b,
+                    b'\\' | b'"' => c,
+                    b'0'..=b'3' => {
+                        let d = |k: usize| s.get(k).filter(|b| (b'0'..=b'7').contains(b)).map(|b| b - b'0');
+                        let (d1, d2) = (d(i)?, d(i + 1)?);
+                        i += 2;
+                        ((c - b'0') << 6) | (d1 << 3) | d2
+                    }
+                    _ => return None,
+                });
+            }
+            b => {
+                out.push(b);
+                i += 1;
+            }
+        }
+    }
+    None
 }
 
 /// Byte ranges of each `diff --git` section.
@@ -365,12 +520,23 @@ fn split_sections(patch: &[u8]) -> Vec<Range<usize>> {
     ranges
 }
 
-fn file_diff_from_section(entry: RawEntry, section: &[u8], opts: &DiffOptions) -> FileDiff {
+/// One entry's diff from its sections (two for a type change, which are
+/// contiguous in the output, so their hunks parse as one file).
+fn file_diff_from_sections(entry: RawEntry, patch: &[u8], parts: &[Range<usize>], opts: &DiffOptions) -> FileDiff {
+    let section: &[u8] = match (parts.first(), parts.last()) {
+        (Some(first), Some(last)) => &patch[first.start..last.end],
+        _ => &[],
+    };
+    let binary =
+        parts.iter().any(|r| contains_line_prefix(&patch[r.clone()], b"Binary files ") || contains_line_prefix(&patch[r.clone()], b"GIT binary patch"));
     let submodule = entry.old_mode == 0o160000 || entry.new_mode == 0o160000;
     let content = if submodule {
         let z = |s: &str| (!s.chars().all(|c| c == '0')).then(|| s.to_string());
-        DiffContent::Submodule { old: z(&entry.old_oid), new: z(&entry.new_oid) }
-    } else if contains_line_prefix(section, b"Binary files ") || contains_line_prefix(section, b"GIT binary patch") {
+        // R-70: a worktree side has no OID in the raw line (all zeros); the
+        // patch has the checked-out commit as `+Subproject commit <oid>`.
+        let new = z(&entry.new_oid).or_else(|| if entry.new_mode == 0o160000 { subproject_commit(section, b'+') } else { None });
+        DiffContent::Submodule { old: z(&entry.old_oid), new }
+    } else if binary {
         DiffContent::Binary
     } else {
         let lines = section.iter().filter(|b| **b == b'\n').count();
@@ -382,6 +548,17 @@ fn file_diff_from_section(entry: RawEntry, section: &[u8], opts: &DiffOptions) -
         }
     };
     FileDiff { old_path: entry.old_path, new_path: entry.new_path, status: entry.status, old_mode: entry.old_mode, new_mode: entry.new_mode, content }
+}
+
+/// The OID in a `Subproject commit <oid>[-dirty]` line on the given side
+/// (`+` or `-`) of a submodule's patch.
+fn subproject_commit(section: &[u8], side: u8) -> Option<String> {
+    section.split(|b| *b == b'\n').find_map(|l| {
+        let rest = l.strip_prefix(&[side][..])?.strip_prefix(b"Subproject commit ")?;
+        let s = std::str::from_utf8(rest).ok()?.trim_end();
+        let oid = s.strip_suffix("-dirty").unwrap_or(s);
+        (!oid.is_empty() && oid.bytes().all(|b| b.is_ascii_hexdigit()) && !oid.bytes().all(|b| b == b'0')).then(|| oid.to_string())
+    })
 }
 
 fn contains_line_prefix(section: &[u8], prefix: &[u8]) -> bool {
@@ -618,6 +795,134 @@ mod tests {
         bytes.extend_from_slice(b"diff --git a/x.png b/x.png\nindex a..b 100644\nBinary files a/x.png and b/x.png differ\n");
         let f = parse_diff_output(&bytes, &DiffOptions::default());
         assert_eq!(f[0].content, DiffContent::Binary);
+    }
+
+    /// `--patch-with-raw -z` output for a file → symlink type change `f`,
+    /// then a modified `g`, then a symlink → file type change `s` (R-22).
+    fn type_change_output() -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend_from_slice(b":100644 120000 b77b4eb 0000000 T\0f\0:100644 100644 01058d8 0000000 M\0g\0:120000 100644 7937c68 0000000 T\0s\0\0");
+        b.extend_from_slice(b"diff --git a/f b/f\ndeleted file mode 100644\nindex b77b4eb..0000000\n--- a/f\n+++ /dev/null\n@@ -1,2 +0,0 @@\n-x\n-y\n");
+        b.extend_from_slice(
+            b"diff --git a/f b/f\nnew file mode 120000\nindex 0000000..7937c68\n--- /dev/null\n+++ b/f\n@@ -0,0 +1 @@\n+g\n\\ No newline at end of file\n",
+        );
+        b.extend_from_slice(b"diff --git a/g b/g\nindex 01058d8..247c4ab 100644\n--- a/g\n+++ b/g\n@@ -1 +1 @@\n-g\n+g2\n");
+        b.extend_from_slice(
+            b"diff --git a/s b/s\ndeleted file mode 120000\nindex 7937c68..0000000\n--- a/s\n+++ /dev/null\n@@ -1 +0,0 @@\n-g\n\\ No newline at end of file\n",
+        );
+        b.extend_from_slice(b"diff --git a/s b/s\nnew file mode 100644\nindex 0000000..bfe47d3\n--- /dev/null\n+++ b/s\n@@ -0,0 +1 @@\n+now file\n");
+        b
+    }
+
+    fn changes(f: &FileDiff) -> Vec<(LineKind, String)> {
+        let t = f.text().unwrap();
+        (0..t.lines.len()).filter(|i| t.is_change(*i)).map(|i| (t.lines[i].kind, t.line_str(i).into_owned())).collect()
+    }
+
+    #[test]
+    fn type_change_sections_dont_shift_later_files() {
+        let files = parse_diff_output(&type_change_output(), &DiffOptions::default());
+        assert_eq!(files.len(), 3);
+        assert_eq!((files[0].new_path.as_str(), files[0].status), ("f", RawStatus::TypeChanged));
+        // Both sides of the type change, in one diff.
+        assert_eq!(changes(&files[0]), vec![(LineKind::Delete, "x".into()), (LineKind::Delete, "y".into()), (LineKind::Add, "g".into())]);
+        assert_eq!(files[0].text().unwrap().hunks.len(), 2);
+        // The next file gets its own patch, not the symlink's.
+        assert_eq!(files[1].new_path, "g");
+        assert_eq!(changes(&files[1]), vec![(LineKind::Delete, "g".into()), (LineKind::Add, "g2".into())]);
+        // Symlink → file keeps both of its sections too.
+        assert_eq!((files[2].new_path.as_str(), files[2].status), ("s", RawStatus::TypeChanged));
+        assert_eq!(changes(&files[2]), vec![(LineKind::Delete, "g".into()), (LineKind::Add, "now file".into())]);
+    }
+
+    #[test]
+    fn entry_without_a_section_gets_none() {
+        // A section is matched by its header, so an entry Git wrote no patch
+        // for doesn't take the next file's.
+        let mut b = b":100644 100644 a b M\0e.txt\0:100644 100644 c d M\0g.txt\0\0".to_vec();
+        b.extend_from_slice(b"diff --git a/g.txt b/g.txt\nindex c..d 100644\n--- a/g.txt\n+++ b/g.txt\n@@ -1 +1 @@\n-g\n+G\n");
+        let files = parse_diff_output(&b, &DiffOptions::default());
+        assert_eq!(files[0].content, DiffContent::Empty);
+        assert_eq!(changes(&files[1]), vec![(LineKind::Delete, "g".into()), (LineKind::Add, "G".into())]);
+    }
+
+    #[test]
+    fn quoted_headers_are_matched() {
+        let mut b = b":000000 100644 0 a A\0t\tab\0:000000 100644 0 b A\0z.txt\0\0".to_vec();
+        b.extend_from_slice(b"diff --git \"a/t\\tab\" \"b/t\\tab\"\nnew file mode 100644\n--- /dev/null\n+++ \"b/t\\tab\"\n@@ -0,0 +1 @@\n+q\n");
+        b.extend_from_slice(b"diff --git a/z.txt b/z.txt\nnew file mode 100644\n--- /dev/null\n+++ b/z.txt\n@@ -0,0 +1 @@\n+z\n");
+        let files = parse_diff_output(&b, &DiffOptions::default());
+        assert_eq!(changes(&files[0]), vec![(LineKind::Add, "q".into())]);
+        assert_eq!(changes(&files[1]), vec![(LineKind::Add, "z".into())]);
+    }
+
+    #[test]
+    fn c_quoted_headers_are_unquoted() {
+        // R-22: Git writes BEL as `\a`, other controls and (with
+        // core.quotepath) non-ASCII bytes as octal.
+        assert_eq!(unquote_c(b"\"a/x\\a\\b\\f\\n\\r\\t\\v\\\\\\\"\\303\\251\" rest"), Some((b"a/x\x07\x08\x0c\n\r\t\x0b\\\"\xc3\xa9".to_vec(), &b" rest"[..])));
+        assert_eq!(unquote_c(b"\"a/unterminated"), None);
+        assert_eq!(unquote_c(b"\"a/bad\\q\""), None);
+        let e = |old: &str, new: &str| RawEntry {
+            old_mode: 0o100644,
+            new_mode: 0o100644,
+            old_oid: "0".into(),
+            new_oid: "0".into(),
+            status: RawStatus::Renamed,
+            score: None,
+            old_path: old.into(),
+            new_path: new.into(),
+        };
+        assert!(header_matches(b"diff --git \"a/b\\al\" \"b/b\\al\"", &e("b\x07l", "b\x07l")));
+        assert!(header_matches(b"diff --git \"a/b\\007l\" b/c d", &e("b\x07l", "c d")));
+        assert!(header_matches(b"diff --git a/a b/c \"b/\\303\\251\"", &e("a b/c", "\u{e9}")));
+        assert!(!header_matches(b"diff --git a/a b/a", &e("a", "a b/a")));
+        assert!(!header_matches(b"diff --git a/ab b/ab", &e("a", "a")));
+    }
+
+    #[test]
+    fn bell_named_file_keeps_its_own_section() {
+        // R-22: `s` has no section (a submodule under diff.submodule=log, say);
+        // the BEL-named file's `\a`-quoted header must not be given to it.
+        let mut b = b":160000 160000 1111111111111111111111111111111111111111 2222222222222222222222222222222222222222 M\0s\0".to_vec();
+        b.extend_from_slice(b":000000 100644 0 b A\0b\x07l\0\0");
+        b.extend_from_slice(b"diff --git \"a/b\\al\" \"b/b\\al\"\nnew file mode 100644\n--- /dev/null\n+++ \"b/b\\al\"\n@@ -0,0 +1 @@\n+bell\n");
+        let files = parse_diff_output(&b, &DiffOptions::default());
+        assert_eq!(files[0].new_path, "s");
+        assert!(matches!(files[0].content, DiffContent::Submodule { .. }));
+        assert_eq!(files[1].new_path, "b\x07l");
+        assert_eq!(changes(&files[1]), vec![(LineKind::Add, "bell".into())]);
+    }
+
+    #[test]
+    fn worktree_submodule_shows_new_commit() {
+        // R-70: the raw line has zeros for the worktree side.
+        let old = "908f3b046c960f73c60755e9c4f1c2af3dcc0310";
+        let new = "614e363586f7127f804e93601a67434ffec61da8";
+        for suffix in ["", "-dirty"] {
+            let mut b = format!(":160000 160000 {old} 0000000000000000000000000000000000000000 M\0sub\0\0").into_bytes();
+            b.extend_from_slice(
+                format!("diff --git a/sub b/sub\nindex 908f3b0..614e363 160000\n--- a/sub\n+++ b/sub\n@@ -1 +1 @@\n-Subproject commit {old}\n+Subproject commit {new}{suffix}\n")
+                    .as_bytes(),
+            );
+            let files = parse_diff_output(&b, &DiffOptions::default());
+            assert_eq!(files[0].content, DiffContent::Submodule { old: Some(old.into()), new: Some(new.into()) }, "suffix {suffix:?}");
+        }
+        // A removed submodule still has no new side.
+        let b = format!(
+            ":160000 000000 {old} 0000000000000000000000000000000000000000 D\0sub\0\0diff --git a/sub b/sub\ndeleted file mode 160000\n--- a/sub\n+++ /dev/null\n@@ -1 +0,0 @@\n-Subproject commit {old}\n"
+        );
+        let files = parse_diff_output(b.as_bytes(), &DiffOptions::default());
+        assert_eq!(files[0].content, DiffContent::Submodule { old: Some(old.into()), new: None });
+    }
+
+    #[test]
+    fn same_changes_ignores_context() {
+        let a = parse_hunks(b"@@ -1,3 +1,3 @@\n x\n-y\n+Y\n z\n");
+        let b = parse_hunks(b"@@ -2 +2 @@\n-y\n+Y\n");
+        assert!(a.same_changes(&b));
+        let c = parse_hunks(b"@@ -2 +2 @@\n-y\n+Z\n");
+        assert!(!a.same_changes(&c));
     }
 
     #[test]

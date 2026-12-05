@@ -2,7 +2,8 @@
 //!
 //! Startup order:
 //! 1. a helper subcommand (`credential`, `sequence-editor`, `editor`);
-//! 2. askpass mode (`GH_RUSTOP_ASKPASS=1` and exactly one argument);
+//! 2. askpass mode (`GH_RUSTOP_ASKPASS=1` and exactly one argument that
+//!    isn't an option, a subcommand, `open`, `help` or a link, R-81);
 //! 3. a normal start (`open <path-or-url>`, an `x-github-client://` URL, or
 //!    nothing), forwarded to a running instance (§7.4) or starting the UI.
 
@@ -13,6 +14,7 @@ mod crash;
 mod helpers;
 mod logging;
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -40,14 +42,15 @@ fn main() {
     let start = Instant::now();
     #[cfg(feature = "bench")]
     gh_rustop_platform::bench_ipc::install_startup_trace(gh_rustop_platform::bench_ipc::StartupTrace::start(start));
-    let args: Vec<String> = std::env::args().collect();
+    // `args_os`: Git passes file paths, which needn't be UTF-8 (R-81).
+    let args: Vec<OsString> = std::env::args_os().collect();
 
     // Helper modes never start the UI or use the single-instance socket.
     if let Some(code) = helpers::dispatch(&args) {
         std::process::exit(code);
     }
 
-    match args.get(1).map(String::as_str) {
+    match args.get(1).map(|a| a.to_string_lossy()).as_deref() {
         Some("-h" | "--help" | "help") => {
             console::attach();
             print!("{USAGE}");
@@ -60,6 +63,10 @@ fn main() {
         }
         Some(a) if a.starts_with('-') => fatal(2, &format!("unknown option {a}\n\n{USAGE}")),
         _ => {}
+    }
+    // A launch is forwarded to the running instance as text.
+    if let Some(a) = args.iter().skip(1).find(|a| a.to_str().is_none()) {
+        fatal(2, &format!("arguments must be valid Unicode: {}", a.to_string_lossy()));
     }
 
     // The folders come first: on Windows the single-instance pipe is keyed by

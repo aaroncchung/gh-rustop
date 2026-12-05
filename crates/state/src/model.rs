@@ -75,6 +75,9 @@ pub struct LoadedDiff {
     pub images: Option<Arc<ImagePair>>,
     /// The diff is empty because the file only differs in the index.
     pub index_only: bool,
+    /// Loaded with whitespace hidden: not the worktree's real diff, so no
+    /// lines can be picked or discarded from it (R-71).
+    pub ignore_whitespace: bool,
 }
 
 #[derive(Debug, Clone, Default)]

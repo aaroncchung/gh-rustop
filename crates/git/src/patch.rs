@@ -50,10 +50,15 @@ fn header(fd: &FileDiff, forward: bool) -> String {
     let new = &fd.new_path;
     let mut h = String::new();
     let is_new_file = forward && fd.status == RawStatus::Added;
+    // A discard patch for a deleted file: its new side (the working tree)
+    // has no file, so `git apply -R` must see a deletion, which it turns
+    // into re-creating the file with the selected lines (R-71).
+    let is_deleted_in_worktree = !forward && fd.status == RawStatus::Deleted;
     let renamed = forward && fd.status == RawStatus::Renamed && old != new;
     if renamed {
         h.push_str(&format!("diff --git {} {}\n", quote_patch_path("a/", old), quote_patch_path("b/", new)));
-        h.push_str(&format!("rename from {old}\nrename to {new}\n"));
+        // Quoted like the other headers, or `git apply` misreads them (R-68).
+        h.push_str(&format!("rename from {}\nrename to {}\n", quote_patch_path("", old), quote_patch_path("", new)));
     } else {
         h.push_str(&format!("diff --git {} {}\n", quote_patch_path("a/", new), quote_patch_path("b/", new)));
     }
@@ -61,6 +66,12 @@ fn header(fd: &FileDiff, forward: bool) -> String {
         let mode = if fd.new_mode != 0 { fd.new_mode } else { 0o100644 };
         h.push_str(&format!("new file mode {mode:o}\n"));
         h.push_str("--- /dev/null\n");
+    } else if is_deleted_in_worktree {
+        let mode = if fd.old_mode != 0 { fd.old_mode } else { 0o100644 };
+        h.push_str(&format!("deleted file mode {mode:o}\n"));
+        h.push_str(&format!("--- {}\n", quote_patch_path("a/", new)));
+        h.push_str("+++ /dev/null\n");
+        return h;
     } else {
         if forward && fd.mode_changed() {
             h.push_str(&format!("old mode {:o}\nnew mode {:o}\n", fd.old_mode, fd.new_mode));
@@ -546,5 +557,36 @@ mod tests {
     fn quotes_special_paths() {
         assert_eq!(quote_patch_path("a/", "x y.txt"), "a/x y.txt");
         assert_eq!(quote_patch_path("a/", "tab\there"), "\"a/tab\\there\"");
+    }
+
+    #[test]
+    fn rename_headers_are_quoted() {
+        // R-68: `rename from/to` use the same quoting as the other headers.
+        let mut f = fd(parse_hunks(b"@@ -1 +1 @@\n-a\n+b\n"));
+        f.status = RawStatus::Renamed;
+        f.old_path = "old\t\"q\".txt".into();
+        f.new_path = "new\\x.txt".into();
+        let t = f.text().unwrap().clone();
+        let patch = String::from_utf8(build_forward_patch(&f, &t, &|_| true).unwrap()).unwrap();
+        assert!(patch.contains("rename from \"old\\t\\\"q\\\".txt\"\n"), "{patch}");
+        assert!(patch.contains("rename to \"new\\\\x.txt\"\n"), "{patch}");
+        assert!(patch.contains("--- \"a/old\\t\\\"q\\\".txt\"\n"), "{patch}");
+        // Plain paths stay unquoted.
+        f.old_path = "old.txt".into();
+        f.new_path = "new.txt".into();
+        let patch = String::from_utf8(build_forward_patch(&f, &t, &|_| true).unwrap()).unwrap();
+        assert!(patch.contains("rename from old.txt\nrename to new.txt\n"), "{patch}");
+    }
+
+    #[test]
+    fn reverse_patch_of_deleted_file_is_a_deletion() {
+        // R-71: the working tree has no file, so the discard patch's new
+        // side is /dev/null.
+        let mut f = fd(parse_hunks(b"@@ -1,2 +0,0 @@\n-a\n-b\n"));
+        f.status = RawStatus::Deleted;
+        f.new_mode = 0;
+        let t = f.text().unwrap().clone();
+        let patch = String::from_utf8(build_reverse_patch(&f, &t, &|i| i == 2).unwrap()).unwrap();
+        assert_eq!(patch, "diff --git a/f.txt b/f.txt\ndeleted file mode 100644\n--- a/f.txt\n+++ /dev/null\n@@ -1,1 +0,0 @@\n-b\n");
     }
 }

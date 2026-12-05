@@ -1,11 +1,13 @@
 //! Fetch, pull, push, force push and publish (F4).
 
+use std::path::Path;
 use std::time::Instant;
 
 use gh_rustop_git::backup::BackedUpRef;
 use gh_rustop_git::errors::{GitError, GitErrorKind, SuggestedFix};
 use gh_rustop_git::ops::{self, PullMode, PushOptions};
-use gh_rustop_git::{ObjectId, backup, history};
+use gh_rustop_git::runner::GitRunner;
+use gh_rustop_git::{ObjectId, backup, commit, history};
 use gh_rustop_platform::ipc::HelperPermissions;
 use gh_rustop_store::RepoId;
 use gh_rustop_store::settings::PullStrategy;
@@ -17,6 +19,21 @@ use crate::model::*;
 
 fn net_perms(user: bool) -> HelperPermissions {
     HelperPermissions { credential: true, askpass: user, editor: false }
+}
+
+/// The diverged-pull mode from `pull.rebase`, or None when it's unset.
+async fn configured_pull_rebase(runner: &GitRunner, wd: &Path) -> Result<Option<PullMode>, GitError> {
+    let out = runner.cmd(wd).args(["config", "--null", "--type=bool-or-str", "--get", "pull.rebase"]).ok_codes(&[0, 1]).run().await?;
+    if out.exit_code == 1 {
+        return Ok(None);
+    }
+    // `preserve`/`p` were removed in Git 2.34 and are rejected like typos (R-34).
+    match out.stdout.as_slice() {
+        b"false\0" => Ok(Some(PullMode::Merge)),
+        b"true\0" | b"interactive\0" | b"i\0" => Ok(Some(PullMode::Rebase)),
+        b"merges\0" | b"m\0" => Ok(Some(PullMode::RebaseMerges)),
+        _ => Err(GitError::new(GitErrorKind::InvalidArgument, "Invalid pull.rebase value in Git config. Use true, false, merges, or interactive.")),
+    }
 }
 
 impl Engine {
@@ -111,6 +128,12 @@ impl Engine {
     }
 
     pub fn pull(&mut self, rebase: Option<bool>) {
+        self.pull_mode(rebase.map(|rebase| if rebase { PullMode::Rebase } else { PullMode::Merge }))
+    }
+
+    /// `requested` is how to reconcile a diverged branch (None: from Git
+    /// config, the saved answer or settings).
+    pub fn pull_mode(&mut self, requested: Option<PullMode>) {
         let Some(r) = self.repo() else { return };
         let Some(info) = r.current_branch_info().cloned() else {
             self.error_text("Couldn't pull", "Pulling needs a branch to be checked out.", None);
@@ -120,54 +143,61 @@ impl Engine {
             self.error("Couldn't pull", &GitError::new(GitErrorKind::NoUpstream, format!("{} hasn't been published yet.", info.name)));
             return;
         };
-        let id = r.id;
-        let wd = r.paths.workdir.clone();
         let diverged = info.ahead > 0 && info.behind > 0;
-        let mode = if !diverged {
-            PullMode::FastForward
-        } else {
-            match rebase {
-                Some(true) => PullMode::Rebase,
-                Some(false) => PullMode::Merge,
-                None => {
-                    // pull.rebase from Git config, then our remembered answer,
-                    // then the setting.
-                    let mut cmd = std::process::Command::new(self.runner.git_path());
-                    cmd.current_dir(&wd).envs(self.git_env.iter().map(|(k, v)| (k.as_str(), v.as_str()))).args(["config", "--get", "pull.rebase"]);
-                    #[cfg(windows)]
-                    {
-                        use std::os::windows::process::CommandExt;
-                        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-                        cmd.creation_flags(CREATE_NO_WINDOW);
+        let mode = match (diverged, requested) {
+            (false, _) => PullMode::FastForward,
+            (true, Some(mode)) => mode,
+            (true, None) => {
+                let id = r.id;
+                let head = r.head.clone();
+                let wd = r.paths.workdir.clone();
+                let runner = self.runner.clone();
+                self.spawn(async move { configured_pull_rebase(&runner, &wd).await }, move |e, result| {
+                    let Some(r) = e.repo_if(id) else { return };
+                    if r.head != head || r.current_branch_info() != Some(&info) {
+                        return;
                     }
-                    let cfg = cmd.output().ok().map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string()).filter(|s| !s.is_empty());
-                    let remembered = self.store.answer(id, "pull").ok().flatten();
-                    match (cfg.as_deref(), remembered.as_deref(), self.state.settings.behaviour.pull_strategy) {
-                        (Some("false"), _, _) => PullMode::Merge,
-                        (Some(_), _, _) => PullMode::Rebase,
-                        (None, Some("rebase"), _) => PullMode::Rebase,
-                        (None, Some("merge"), _) => PullMode::Merge,
-                        (None, _, PullStrategy::Merge) => PullMode::Merge,
-                        (None, _, PullStrategy::Rebase) => PullMode::Rebase,
-                        (None, _, PullStrategy::Ask) => {
-                            self.set_prompt(Prompt::PullDiverged, Some(id));
-                            return;
-                        }
-                    }
-                }
+                    let mode = match result {
+                        Ok(Some(mode)) => mode,
+                        Ok(None) => match (e.store.answer(id, "pull").ok().flatten().as_deref(), e.state.settings.behaviour.pull_strategy) {
+                            (Some("rebase"), _) => PullMode::Rebase,
+                            (Some("merge"), _) => PullMode::Merge,
+                            (_, PullStrategy::Rebase) => PullMode::Rebase,
+                            (_, PullStrategy::Merge) => PullMode::Merge,
+                            (_, PullStrategy::Ask) => {
+                                e.set_prompt(Prompt::PullDiverged, Some(id));
+                                return;
+                            }
+                        },
+                        Err(err) => return e.repo_error(id, "Couldn't pull", &err),
+                    };
+                    e.pull_mode(Some(mode));
+                });
+                return;
             }
         };
-        if diverged && !self.confirmed && !self.require_clean("Pull", Action::PullWith { rebase: mode == PullMode::Rebase, remember: false }) {
+        let then = match mode {
+            PullMode::RebaseMerges => Action::PullRebaseMerges,
+            _ => Action::PullWith { rebase: mode == PullMode::Rebase, remember: false },
+        };
+        if diverged && !self.confirmed && !self.require_clean("Pull", then) {
             return;
         }
         let progress = self.progress_fn();
         let net = self.network_config();
-        let branch_ref = format!("refs/heads/{}", info.name);
+        let branch_ref = info.full_name;
+        let expected_head = info.oid;
         self.run_op(
             "Pulling",
             HelperPermissions { credential: true, askpass: true, editor: true },
             move |ctx| async move {
-                if mode == PullMode::Rebase {
+                if diverged
+                    && (commit::head_symref(&ctx.runner, ctx.wd()).await?.as_deref() != Some(branch_ref.as_str())
+                        || commit::rev_parse_opt(&ctx.runner, ctx.wd(), "HEAD").await?.as_deref() != Some(expected_head.as_str()))
+                {
+                    return Err(GitError::new(GitErrorKind::HeadMoved, "The branch changed while preparing to pull. Try pulling again."));
+                }
+                if mode.is_rebase() {
                     crate::changes::with_backup(&ctx, "Pull with rebase", vec![branch_ref], || async {
                         ops::pull(&ctx.runner, ctx.wd(), &remote, &up_branch, mode, progress, &net).await
                     })
@@ -178,7 +208,7 @@ impl Engine {
                 }
             },
             move |e, repo_id, r| {
-                if mode == PullMode::Rebase && e.is_current(repo_id) {
+                if mode.is_rebase() && e.is_current(repo_id) {
                     e.load_backups();
                 }
                 match r {
@@ -433,5 +463,43 @@ impl Engine {
                 Err(err) => e.network_error(repo_id, "Couldn't publish the branch", &err),
             },
         );
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn reads_pull_rebase_using_git_config_boolean_rules() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = GitRunner::new("git").with_env("GIT_CONFIG_NOSYSTEM", "1").with_env("GIT_CONFIG_GLOBAL", dir.path().join("global-config"));
+        let wd = dir.path();
+        runner.cmd(wd).args(["init", "-q"]).run().await.unwrap();
+        assert_eq!(configured_pull_rebase(&runner, wd).await.unwrap(), None);
+        for (value, expected) in [
+            ("false", PullMode::Merge),
+            ("no", PullMode::Merge),
+            ("off", PullMode::Merge),
+            ("0", PullMode::Merge),
+            ("true", PullMode::Rebase),
+            ("yes", PullMode::Rebase),
+            ("on", PullMode::Rebase),
+            ("1", PullMode::Rebase),
+            ("interactive", PullMode::Rebase),
+            ("i", PullMode::Rebase),
+            ("merges", PullMode::RebaseMerges),
+            ("m", PullMode::RebaseMerges),
+        ] {
+            runner.cmd(wd).args(["config", "--local", "pull.rebase", value]).run().await.unwrap();
+            assert_eq!(configured_pull_rebase(&runner, wd).await.unwrap(), Some(expected), "{value}");
+        }
+        // Removed in Git 2.34 (R-34).
+        for value in ["preserve", "p"] {
+            runner.cmd(wd).args(["config", "--local", "pull.rebase", value]).run().await.unwrap();
+            assert_eq!(configured_pull_rebase(&runner, wd).await.unwrap_err().kind, GitErrorKind::InvalidArgument, "{value}");
+        }
+        runner.cmd(wd).args(["config", "--local", "pull.rebase", "typo"]).run().await.unwrap();
+        assert_eq!(configured_pull_rebase(&runner, wd).await.unwrap_err().kind, GitErrorKind::InvalidArgument);
     }
 }

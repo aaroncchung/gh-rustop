@@ -313,12 +313,61 @@ async fn pending_sync_retry_rules() {
     f.commit_all("init").await;
     f.write("a.txt", "a2\n");
     let head = f.head().await;
-    let entries = commit::ls_files_stage(&f.runner, f.wd(), &["a.txt".to_string()]).await.unwrap();
-    let pending = commit::PendingSync { paths: vec!["a.txt".into()], new_head: head.clone(), index_entries: entries };
-    assert_eq!(commit::retry_pending_sync(&f.runner, f.wd(), &pending).await.unwrap(), commit::RetryOutcome::Synced);
+    let entries = commit::pending_sync_entries(&f.runner, f.wd(), &["a.txt".to_string()]).await.unwrap();
+    let pending = commit::PendingSync { paths: vec!["a.txt".into()], new_head: head.clone(), index_entries: Some(entries) };
+    assert_eq!(commit::retry_pending_sync(&f.runner, &f.paths, &pending).await.unwrap(), commit::RetryOutcome::Synced);
     // Staging after the failure means the retry is dropped.
     f.git(&["add", "a.txt"]).await;
-    assert_eq!(commit::retry_pending_sync(&f.runner, f.wd(), &pending).await.unwrap(), commit::RetryOutcome::Dropped);
+    assert_eq!(commit::retry_pending_sync(&f.runner, &f.paths, &pending).await.unwrap(), commit::RetryOutcome::Dropped);
+}
+
+// R-49: a held index.lock means another Git command is writing the index;
+// the retry fails (and is kept for later) instead of racing it.
+#[tokio::test]
+async fn pending_sync_retry_waits_for_index_lock() {
+    let f = Fixture::new().await;
+    f.write("a.txt", "a\n");
+    f.commit_all("init").await;
+    let head = f.head().await;
+    let entries = commit::pending_sync_entries(&f.runner, f.wd(), &["a.txt".to_string()]).await.unwrap();
+    let pending = commit::PendingSync { paths: vec!["a.txt".into()], new_head: head, index_entries: Some(entries) };
+    let lock = f.paths.git_dir.join("index.lock");
+    std::fs::write(&lock, b"").unwrap();
+    let err = commit::retry_pending_sync(&f.runner, &f.paths, &pending).await.unwrap_err();
+    assert_eq!(err.kind, GitErrorKind::IndexLocked);
+    std::fs::remove_file(&lock).unwrap();
+    assert_eq!(commit::retry_pending_sync(&f.runner, &f.paths, &pending).await.unwrap(), commit::RetryOutcome::Synced);
+}
+
+// R-67: unknown index entries can never prove the index is unchanged.
+#[tokio::test]
+async fn pending_sync_without_entries_is_dropped() {
+    let f = Fixture::new().await;
+    f.write("a.txt", "a\n");
+    f.commit_all("init").await;
+    let pending = commit::PendingSync { paths: vec!["a.txt".into()], new_head: f.head().await, index_entries: None };
+    assert_eq!(commit::retry_pending_sync(&f.runner, &f.paths, &pending).await.unwrap(), commit::RetryOutcome::Dropped);
+}
+
+// R-67: thousands of paths don't overflow the command line, and only the
+// exact paths are listed (not entries below a folder of that name).
+#[tokio::test]
+async fn ls_files_stage_handles_many_paths() {
+    let f = Fixture::new().await;
+    let mut paths = Vec::new();
+    for i in 0..3000 {
+        let p = format!("dir/a-rather-long-file-name-to-fill-the-command-line-{i:05}.txt");
+        f.write(&p, "x\n");
+        paths.push(p);
+    }
+    f.write("only/below.txt", "x\n");
+    f.commit_all("init").await;
+    paths.sort();
+    let mut asked = paths.clone();
+    asked.push("only".into());
+    let out = commit::ls_files_stage(&f.runner, f.wd(), &asked).await.unwrap();
+    let listed: Vec<&str> = out.split('\0').filter(|r| !r.is_empty()).map(|r| r.split_once('\t').unwrap().1).collect();
+    assert_eq!(listed, paths.iter().map(String::as_str).collect::<Vec<_>>());
 }
 
 // ------------------------------------------------------------------
@@ -365,7 +414,6 @@ async fn undo_in_shallow_clone_keeps_branch() {
 }
 
 #[tokio::test]
-#[ignore = "review R-11: checking a rename also commits an unselected file recreated at the old path"]
 async fn rename_selection_does_not_commit_recreated_old_path() {
     let f = Fixture::new().await;
     f.write("old.txt", "content\n");
@@ -377,10 +425,231 @@ async fn rename_selection_does_not_commit_recreated_old_path() {
     let ren = st.files.iter().find(|x| x.path == "new.txt").expect("rename row");
     assert_eq!(ren.old_path.as_deref(), Some("old.txt"));
     // What `Engine::commit` builds for a fully checked rename row.
-    let sel = FileSelection { path: "new.txt".into(), old_path: ren.old_path.clone(), selection: Selection::All };
+    let sel = FileSelection::for_change(ren, Selection::All);
+    assert_eq!(sel.old_path.as_deref(), Some("old.txt"));
     let _ = commit::create_commit(&f.runner, &f.paths, &req(vec![sel], "rename")).await;
     let tree = f.git(&["ls-tree", "--name-only", "HEAD"]).await;
     assert!(!tree.lines().any(|l| l == "old.txt"), "unselected old.txt was committed: {tree}");
+    assert!(tree.lines().any(|l| l == "new.txt"), "{tree}");
+    // The recreated file is untouched and still shows as a change.
+    assert_eq!(f.read("old.txt"), b"secret\n");
+    let st = status::status(&f.runner, f.wd()).await.unwrap();
+    assert_eq!(st.files.iter().map(|x| (x.path.as_str(), x.kind)).collect::<Vec<_>>(), vec![("old.txt", ChangeKind::Untracked)]);
+}
+
+// R-11: checking both the rename and the file recreated at its old path
+// commits both.
+#[tokio::test]
+async fn rename_and_recreated_old_path_both_checked() {
+    let f = Fixture::new().await;
+    f.write("old.txt", "content\n");
+    f.commit_all("init").await;
+    f.git(&["mv", "old.txt", "new.txt"]).await;
+    f.write("old.txt", "replacement\n");
+    let st = status::status(&f.runner, f.wd()).await.unwrap();
+    let files: Vec<FileSelection> = st.files.iter().map(|x| FileSelection::for_change(x, Selection::All)).collect();
+    assert_eq!(files.len(), 2, "{:?}", st.files);
+    commit::create_commit(&f.runner, &f.paths, &req(files, "both")).await.unwrap();
+    assert_eq!(f.show("HEAD:new.txt").await, b"content\n");
+    assert_eq!(f.show("HEAD:old.txt").await, b"replacement\n");
+    let st = status::status(&f.runner, f.wd()).await.unwrap();
+    assert!(st.files.is_empty(), "{:?}", st.files);
+}
+
+// R-11: a partly selected rename also never adds the recreated old path.
+#[tokio::test]
+async fn partial_rename_does_not_commit_recreated_old_path() {
+    let f = Fixture::new().await;
+    f.write("old.txt", "1\n2\n3\n");
+    f.commit_all("init").await;
+    f.git(&["mv", "old.txt", "new.txt"]).await;
+    f.write("new.txt", "1\n2\n3\n4\n5\n");
+    f.write("old.txt", "secret\n");
+    let st = status::status(&f.runner, f.wd()).await.unwrap();
+    let ren = st.files.iter().find(|x| x.path == "new.txt").unwrap();
+    let head = f.head().await;
+    let d = diff::working_tree_diff(&f.runner, f.wd(), Some(&head), "new.txt", ren.old_path.as_deref(), false, DiffOptions::default()).await.unwrap();
+    let sel = select(&d, |l, _| l != "5");
+    commit::create_commit(&f.runner, &f.paths, &req(vec![FileSelection::for_change(ren, sel)], "partial rename")).await.unwrap();
+    let tree = f.git(&["ls-tree", "--name-only", "HEAD"]).await;
+    assert_eq!(tree.trim(), "new.txt");
+    assert_eq!(f.show("HEAD:new.txt").await, b"1\n2\n3\n4\n");
+}
+
+// R-11: checking a copy commits only the copy, never unchecked edits to its
+// source.
+#[tokio::test]
+async fn copy_selection_does_not_commit_source_edits() {
+    let f = Fixture::new().await;
+    let base: String = (1..=20).map(|i| format!("{i}\n")).collect();
+    f.write("src.txt", &base);
+    f.commit_all("init").await;
+    f.git(&["config", "status.renames", "copies"]).await;
+    f.write("copy.txt", &base);
+    f.git(&["add", "copy.txt"]).await;
+    f.write("src.txt", format!("{base}edit\n"));
+    f.git(&["add", "src.txt"]).await;
+    f.write("src.txt", format!("{base}edit\nmore\n"));
+    let st = status::status(&f.runner, f.wd()).await.unwrap();
+    let copy = st.files.iter().find(|x| x.path == "copy.txt").unwrap();
+    assert_eq!((copy.kind, copy.old_path.as_deref()), (ChangeKind::Copied, Some("src.txt")));
+    let sel = FileSelection::for_change(copy, Selection::All);
+    assert_eq!(sel.old_path, None);
+    commit::create_commit(&f.runner, &f.paths, &req(vec![sel], "copy")).await.unwrap();
+    assert_eq!(f.show("HEAD:copy.txt").await, base.as_bytes());
+    assert_eq!(f.show("HEAD:src.txt").await, base.as_bytes(), "unchecked source edits were committed");
+}
+
+// R-12: lines picked from an older version of the file are refused at
+// commit time, even before a refresh noticed the change.
+#[tokio::test]
+async fn stale_line_selection_is_refused() {
+    let f = Fixture::new().await;
+    f.write("a.txt", "1\n2\n3\n");
+    f.commit_all("init").await;
+    f.write("a.txt", "1\n2_buggy\n3\n");
+    let d = diff_of(&f, "a.txt", false).await;
+    let sel = select(&d, |l, k| k == LineKind::Add && l == "2_buggy" || k == LineKind::Delete);
+    // The file changes before Commit is clicked.
+    f.write("a.txt", "1\n2_fixed\n3\n");
+    let head = f.head().await;
+    let err = commit::create_commit(&f.runner, &f.paths, &req(vec![FileSelection { path: "a.txt".into(), old_path: None, selection: sel }], "stale"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, GitErrorKind::SelectionMismatch, "{}", err.message);
+    assert_eq!(f.head().await, head, "nothing may be committed");
+    // An untracked file edited after picking lines is refused too.
+    f.write("u.txt", "a\nb\n");
+    let d = diff_of(&f, "u.txt", true).await;
+    let sel = select(&d, |l, _| l == "a");
+    f.write("u.txt", "a2\nb\n");
+    let err = commit::create_commit(&f.runner, &f.paths, &req(vec![FileSelection { path: "u.txt".into(), old_path: None, selection: sel }], "stale"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, GitErrorKind::SelectionMismatch, "{}", err.message);
+    // Unchanged since: the selection commits.
+    f.write("u.txt", "a\nb\n");
+    let d = diff_of(&f, "u.txt", true).await;
+    let sel = select(&d, |l, _| l == "a");
+    commit::create_commit(&f.runner, &f.paths, &req(vec![FileSelection { path: "u.txt".into(), old_path: None, selection: sel }], "ok")).await.unwrap();
+    assert_eq!(f.show("HEAD:u.txt").await, b"a\n");
+}
+
+// R-24: with `diff.ignoreSubmodules=all`, a committed submodule bump is
+// still synced into the real index.
+#[tokio::test]
+async fn submodule_bump_syncs_index_when_diff_ignores_submodules() {
+    let f = Fixture::new().await;
+    let sm = f.home.path().join("sm");
+    std::fs::create_dir_all(&sm).unwrap();
+    f.runner.cmd(&sm).args(["init", "-q", "-b", "main"]).run().await.unwrap();
+    std::fs::write(sm.join("x"), "1\n").unwrap();
+    f.runner.cmd(&sm).args(["add", "x"]).run().await.unwrap();
+    f.runner.cmd(&sm).args(["commit", "-q", "-m", "s1"]).run().await.unwrap();
+    f.write("a.txt", "a\n");
+    f.commit_all("init").await;
+    let url = sm.to_string_lossy().replace('\\', "/");
+    f.git(&["-c", "protocol.file.allow=always", "submodule", "add", "-q", &url, "sub"]).await;
+    f.git(&["commit", "-q", "-m", "add sub"]).await;
+    let sub = f.wd().join("sub");
+    std::fs::write(sub.join("x"), "2\n").unwrap();
+    f.runner.cmd(&sub).args(["commit", "-q", "-a", "-m", "s2"]).run().await.unwrap();
+    let bumped = f.runner.cmd(&sub).args(["rev-parse", "HEAD"]).run().await.unwrap().stdout_trimmed();
+    f.git(&["config", "diff.ignoreSubmodules", "all"]).await;
+    // R-70: the worktree diff shows the checked-out commit.
+    let head = f.head().await;
+    let d = diff::working_tree_diff(&f.runner, f.wd(), Some(&head), "sub", None, false, DiffOptions::default()).await.unwrap();
+    assert!(matches!(&d.content, diff::DiffContent::Submodule { new: Some(n), .. } if *n == bumped), "{:?}", d.content);
+    let out = commit::create_commit(&f.runner, &f.paths, &req(vec![all("sub")], "bump")).await.unwrap();
+    assert!(out.pending_sync.is_none());
+    assert_eq!(out.committed_paths, vec!["sub".to_string()]);
+    let staged = f.git(&["ls-files", "-s", "sub"]).await;
+    assert!(staged.contains(&bumped), "real index keeps the old gitlink: {staged}");
+    let cached = f.git(&["-c", "diff.ignoreSubmodules=none", "diff", "--cached", "--name-only"]).await;
+    assert_eq!(cached.trim(), "", "a staged revert of the submodule is left");
+}
+
+// R-22: a file → symlink type change doesn't shift the next file's patch.
+#[cfg(unix)]
+#[tokio::test]
+async fn type_change_does_not_shift_later_diffs() {
+    let f = Fixture::new().await;
+    f.write("f", "x\ny\n");
+    f.write("g", "g\n");
+    f.commit_all("init").await;
+    std::fs::remove_file(f.wd().join("f")).unwrap();
+    std::os::unix::fs::symlink("g", f.wd().join("f")).unwrap();
+    f.write("g", "g2\n");
+    f.git(&["add", "-A"]).await;
+    f.git(&["commit", "-q", "-m", "change"]).await;
+    let files = diff::tree_diff(&f.runner, f.wd(), "HEAD~1", "HEAD", DiffOptions::default()).await.unwrap();
+    assert_eq!(files.len(), 2);
+    assert_eq!(files[0].status, diff::RawStatus::TypeChanged);
+    let t = files[0].text().unwrap();
+    assert_eq!(t.added(), 1);
+    assert_eq!(t.deleted(), 2);
+    let g = files[1].text().unwrap();
+    let changed: Vec<String> = (0..g.lines.len()).filter(|i| g.is_change(*i)).map(|i| g.line_str(i).into_owned()).collect();
+    assert_eq!(changed, vec!["g", "g2"]);
+}
+
+// R-71: discarding lines of a deleted file brings back just those lines.
+#[tokio::test]
+async fn discard_lines_of_deleted_file_recreates_it() {
+    let f = Fixture::new().await;
+    f.write("d.txt", "1\n2\n3\n");
+    f.commit_all("init").await;
+    std::fs::remove_file(f.wd().join("d.txt")).unwrap();
+    let d = diff_of(&f, "d.txt", false).await;
+    assert_eq!(d.status, diff::RawStatus::Deleted);
+    let text = d.text().unwrap().clone();
+    let p = patch::build_reverse_patch(&d, &text, &|i| text.is_change(i) && text.line_str(i) == "2").unwrap();
+    gh_rustop_git::ops::apply_reverse(&f.runner, f.wd(), p).await.unwrap();
+    assert_eq!(f.read("d.txt"), b"2\n");
+    // All lines: the whole file comes back.
+    std::fs::remove_file(f.wd().join("d.txt")).unwrap();
+    let p = patch::build_reverse_patch(&d, &text, &|i| text.is_change(i)).unwrap();
+    gh_rustop_git::ops::apply_reverse(&f.runner, f.wd(), p).await.unwrap();
+    assert_eq!(f.read("d.txt"), b"1\n2\n3\n");
+}
+
+// R-68: a partial commit of a rename whose paths need quoting.
+#[cfg(unix)]
+#[tokio::test]
+async fn partial_rename_with_special_characters() {
+    let f = Fixture::new().await;
+    f.write("old\t\"q\".txt", "1\n2\n3\n");
+    f.commit_all("init").await;
+    f.git(&["mv", "old\t\"q\".txt", "new\\x.txt"]).await;
+    f.write("new\\x.txt", "1\n2\n3\n4\n5\n");
+    let st = status::status(&f.runner, f.wd()).await.unwrap();
+    let ren = st.files.iter().find(|x| x.kind == ChangeKind::Renamed).unwrap();
+    let head = f.head().await;
+    let d = diff::working_tree_diff(&f.runner, f.wd(), Some(&head), &ren.path, ren.old_path.as_deref(), false, DiffOptions::default()).await.unwrap();
+    assert_eq!(d.status, diff::RawStatus::Renamed);
+    let sel = select(&d, |l, _| l == "4");
+    commit::create_commit(&f.runner, &f.paths, &req(vec![FileSelection::for_change(ren, sel)], "quoted")).await.unwrap();
+    assert_eq!(f.show("HEAD:new\\x.txt").await, b"1\n2\n3\n4\n");
+    let tree = f.git(&["ls-tree", "--name-only", "-z", "HEAD"]).await;
+    assert_eq!(tree, "new\\x.txt\0");
+}
+
+// R-69: porcelain v2 rows for `git rm --cached` and `git add -N`.
+#[tokio::test]
+async fn status_reconciles_rm_cached_and_intent_to_add() {
+    let f = Fixture::new().await;
+    f.write("kept.txt", "a\n");
+    f.commit_all("init").await;
+    f.git(&["rm", "-q", "--cached", "kept.txt"]).await;
+    f.write("n.txt", "n\n");
+    f.git(&["add", "-N", "n.txt"]).await;
+    let st = status::status(&f.runner, f.wd()).await.unwrap();
+    let rows: Vec<_> = st.files.iter().map(|x| (x.path.as_str(), x.kind, x.staged)).collect();
+    assert_eq!(rows, vec![("kept.txt", ChangeKind::Modified, true), ("n.txt", ChangeKind::Added, false)]);
+    // Discarding the kept file restores it from HEAD instead of deleting it.
+    gh_rustop_git::ops::discard_files(&f.runner, f.wd(), &st.files[..1], true).await.unwrap();
+    assert_eq!(f.read("kept.txt"), b"a\n");
+    assert_eq!(f.git(&["ls-files", "kept.txt"]).await.trim(), "kept.txt");
 }
 
 // R-8: a fresh temp index may belong to a running commit (possibly in another
@@ -1037,4 +1306,195 @@ async fn post_commit_hook_deleting_the_branch_still_reports_the_commit() {
     assert_eq!(out.head_moved_after_commit.as_deref(), Some(""));
     assert_eq!(out.head_ref.as_deref(), Some("refs/heads/main"));
     assert!(out.pending_sync.is_some());
+}
+
+// ------------------------------------------------------------------
+// Phase 4 review fixes.
+
+// R-49/R-67: a pending sync of `a` (absent when the sync failed) is dropped
+// once `a/child` is staged, instead of `git reset -- a` wiping it.
+#[tokio::test]
+async fn pending_sync_retry_keeps_entry_staged_below_the_path() {
+    let f = Fixture::new().await;
+    f.write("a", "file\n");
+    f.write("b.txt", "b\n");
+    f.commit_all("init").await;
+    f.git(&["rm", "-q", "a"]).await;
+    f.git(&["commit", "-q", "-m", "delete a"]).await;
+    let head = f.head().await;
+    let paths = vec!["a".to_string()];
+    let entries = commit::pending_sync_entries(&f.runner, f.wd(), &paths).await.unwrap();
+    assert_eq!(entries, "");
+    let pending = commit::PendingSync { paths, new_head: head, index_entries: Some(entries) };
+    f.write("a/child", "staged\n");
+    f.git(&["add", "a/child"]).await;
+    let blob = f.git(&["rev-parse", ":a/child"]).await;
+    assert_eq!(commit::retry_pending_sync(&f.runner, &f.paths, &pending).await.unwrap(), commit::RetryOutcome::Dropped);
+    assert_eq!(f.git(&["rev-parse", ":a/child"]).await, blob, "staged a/child was wiped");
+    // The other direction: a pending `a/child`, with `a` staged since.
+    f.git(&["rm", "-q", "--cached", "a/child"]).await;
+    let paths = vec!["a/child".to_string()];
+    let entries = commit::pending_sync_entries(&f.runner, f.wd(), &paths).await.unwrap();
+    let pending = commit::PendingSync { paths, new_head: f.head().await, index_entries: Some(entries) };
+    std::fs::remove_dir_all(f.wd().join("a")).unwrap();
+    f.write("a", "file again\n");
+    f.git(&["add", "a"]).await;
+    assert_eq!(commit::retry_pending_sync(&f.runner, &f.paths, &pending).await.unwrap(), commit::RetryOutcome::Dropped);
+    assert!(f.git(&["ls-files", "-s", "--", "a"]).await.contains("\ta\n"));
+}
+
+// R-11: with `core.ignoreCase`, a case-only rename commits the new name
+// instead of deleting the file.
+#[tokio::test]
+async fn case_only_rename_with_ignore_case() {
+    let f = Fixture::new().await;
+    f.write("f", "content\n");
+    f.commit_all("init").await;
+    f.git(&["config", "core.ignoreCase", "true"]).await;
+    f.git(&["mv", "f", "F"]).await;
+    let sel = FileSelection { path: "F".into(), old_path: Some("f".into()), selection: Selection::All };
+    commit::create_commit(&f.runner, &f.paths, &req(vec![sel], "rename")).await.unwrap();
+    assert_eq!(f.git(&["ls-tree", "--name-only", "HEAD"]).await.trim(), "F");
+    assert_eq!(f.show("HEAD:F").await, b"content\n");
+}
+
+// R-11: a partly selected rename and the old path recreated with HEAD's
+// bytes, both checked, commit both.
+#[tokio::test]
+async fn partial_rename_and_recreated_old_path_both_checked() {
+    let f = Fixture::new().await;
+    f.write("old.txt", "1\n2\n3\n");
+    f.commit_all("init").await;
+    f.git(&["mv", "old.txt", "new.txt"]).await;
+    f.write("new.txt", "1\n2\n3\n4\n5\n");
+    f.write("old.txt", "1\n2\n3\n");
+    let st = status::status(&f.runner, f.wd()).await.unwrap();
+    let ren = st.files.iter().find(|x| x.path == "new.txt").unwrap();
+    let head = f.head().await;
+    let d = diff::working_tree_diff(&f.runner, f.wd(), Some(&head), "new.txt", ren.old_path.as_deref(), false, DiffOptions::default()).await.unwrap();
+    let sel = select(&d, |l, _| l != "5");
+    let old = st.files.iter().find(|x| x.path == "old.txt").expect("old.txt row");
+    let files = vec![FileSelection::for_change(ren, sel), FileSelection::for_change(old, Selection::All)];
+    commit::create_commit(&f.runner, &f.paths, &req(files, "both")).await.unwrap();
+    let tree = f.git(&["ls-tree", "--name-only", "HEAD"]).await;
+    assert_eq!(tree.lines().collect::<Vec<_>>(), vec!["new.txt", "old.txt"]);
+    assert_eq!(f.show("HEAD:new.txt").await, b"1\n2\n3\n4\n");
+    assert_eq!(f.show("HEAD:old.txt").await, b"1\n2\n3\n");
+}
+
+// R-12: an execute bit flipped after lines were picked refuses the commit.
+#[cfg(unix)]
+#[tokio::test]
+async fn mode_change_after_picking_lines_is_refused() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let f = Fixture::new().await;
+    f.write("a.sh", "1\n2\n3\n");
+    f.commit_all("init").await;
+    f.write("a.sh", "1\n2 changed\n3\n");
+    let d = diff_of(&f, "a.sh", false).await;
+    let sel = select(&d, |_, _| true);
+    std::fs::set_permissions(f.wd().join("a.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+    let head = f.head().await;
+    let err = commit::create_commit(&f.runner, &f.paths, &req(vec![FileSelection { path: "a.sh".into(), old_path: None, selection: sel }], "stale"))
+        .await
+        .unwrap_err();
+    assert_eq!(err.kind, GitErrorKind::SelectionMismatch, "{}", err.message);
+    assert_eq!(f.head().await, head);
+}
+
+fn change_lines(d: &diff::FileDiff) -> Vec<(LineKind, String)> {
+    let t = d.text().expect("text diff");
+    (0..t.lines.len()).filter(|i| t.is_change(*i)).map(|i| (t.lines[i].kind, t.line_str(i).into_owned())).collect()
+}
+
+// R-69: after `git rm --cached f` with `f` kept (and edited), the row's diff
+// is HEAD against the worktree file, not a full deletion.
+#[tokio::test]
+async fn rm_cached_row_diffs_head_against_the_kept_file() {
+    let f = Fixture::new().await;
+    f.write("f.txt", "a\nb\nc\n");
+    f.commit_all("init").await;
+    f.write("f.txt", "a\nB\nc\n");
+    f.git(&["rm", "-q", "--cached", "f.txt"]).await;
+    let st = status::status(&f.runner, f.wd()).await.unwrap();
+    assert_eq!(st.files.iter().map(|x| (x.path.as_str(), x.kind)).collect::<Vec<_>>(), vec![("f.txt", ChangeKind::Modified)]);
+    let d = diff_of(&f, "f.txt", false).await;
+    assert_eq!(d.status, diff::RawStatus::Modified);
+    assert_eq!(change_lines(&d), vec![(LineKind::Delete, "b".into()), (LineKind::Add, "B".into())]);
+    // The real index is untouched by the diff.
+    assert_eq!(f.git(&["ls-files", "f.txt"]).await.trim(), "");
+    // Unchanged content: an empty diff rather than a deletion.
+    f.write("f.txt", "a\nb\nc\n");
+    let d = diff_of(&f, "f.txt", false).await;
+    assert!(matches!(d.content, diff::DiffContent::Empty), "{:?}", d.content);
+    // A real deletion is still one.
+    std::fs::remove_file(f.wd().join("f.txt")).unwrap();
+    let d = diff_of(&f, "f.txt", false).await;
+    assert_eq!(d.status, diff::RawStatus::Deleted);
+}
+
+// R-21: a staged edit whose worktree went back to HEAD has no worktree diff
+// at all; a whitespace-only edit hidden by -w or a mode change does.
+#[tokio::test]
+async fn worktree_matching_head_is_told_apart_from_hidden_changes() {
+    let f = Fixture::new().await;
+    f.write("g.txt", "a\nb\n");
+    f.commit_all("init").await;
+    let head = f.head().await;
+    f.write("g.txt", "a\nX\n");
+    f.git(&["add", "g.txt"]).await;
+    f.write("g.txt", "a\nb\n");
+    let d = diff_of(&f, "g.txt", false).await;
+    assert!(matches!(d.content, diff::DiffContent::Empty) && d.old_mode == 0 && d.new_mode == 0, "{d:?}");
+    assert!(diff::worktree_matches_head(&f.runner, f.wd(), &head, "g.txt").await.unwrap());
+    // Whitespace-only, hidden by -w: no raw entry either, but not index-only.
+    f.write("g.txt", "a \nb\n");
+    let opts = DiffOptions { ignore_whitespace: true, ..DiffOptions::default() };
+    let d = diff::working_tree_diff(&f.runner, f.wd(), Some(&head), "g.txt", None, false, opts).await.unwrap();
+    assert!(matches!(d.content, diff::DiffContent::Empty), "{d:?}");
+    assert!(!diff::worktree_matches_head(&f.runner, f.wd(), &head, "g.txt").await.unwrap());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        f.write("g.txt", "a\nb\n");
+        std::fs::set_permissions(f.wd().join("g.txt"), std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert!(!diff::worktree_matches_head(&f.runner, f.wd(), &head, "g.txt").await.unwrap());
+    }
+}
+
+// R-70: a user's `diff.submodule=log` doesn't replace the submodule's
+// `Subproject commit` section or shift later files.
+#[tokio::test]
+async fn submodule_diff_ignores_diff_submodule_log() {
+    let f = Fixture::new().await;
+    let sm = f.home.path().join("sm");
+    std::fs::create_dir_all(&sm).unwrap();
+    f.runner.cmd(&sm).args(["init", "-q", "-b", "main"]).run().await.unwrap();
+    std::fs::write(sm.join("x"), "1\n").unwrap();
+    f.runner.cmd(&sm).args(["add", "x"]).run().await.unwrap();
+    f.runner.cmd(&sm).args(["commit", "-q", "-m", "s1"]).run().await.unwrap();
+    f.write("a.txt", "a\n");
+    f.write("z.txt", "z\n");
+    f.commit_all("init").await;
+    let url = sm.to_string_lossy().replace('\\', "/");
+    f.git(&["-c", "protocol.file.allow=always", "submodule", "add", "-q", &url, "sub"]).await;
+    f.git(&["commit", "-q", "-m", "add sub"]).await;
+    let before = f.head().await;
+    let sub = f.wd().join("sub");
+    std::fs::write(sub.join("x"), "2\n").unwrap();
+    f.runner.cmd(&sub).args(["commit", "-q", "-a", "-m", "s2"]).run().await.unwrap();
+    let bumped = f.runner.cmd(&sub).args(["rev-parse", "HEAD"]).run().await.unwrap().stdout_trimmed();
+    f.git(&["config", "diff.submodule", "log"]).await;
+    let d = diff_of(&f, "sub", false).await;
+    assert!(matches!(&d.content, diff::DiffContent::Submodule { new: Some(n), .. } if *n == bumped), "{:?}", d.content);
+    f.write("a.txt", "A\n");
+    f.write("z.txt", "Z\n");
+    let after = f.commit_all("bump").await;
+    let files = diff::tree_diff(&f.runner, f.wd(), &before, &after, DiffOptions::default()).await.unwrap();
+    let paths: Vec<_> = files.iter().map(|x| x.new_path.as_str()).collect();
+    assert_eq!(paths, vec!["a.txt", "sub", "z.txt"]);
+    assert_eq!(change_lines(&files[0]), vec![(LineKind::Delete, "a".into()), (LineKind::Add, "A".into())]);
+    assert!(matches!(&files[1].content, diff::DiffContent::Submodule { new: Some(n), .. } if *n == bumped));
+    assert_eq!(change_lines(&files[2]), vec![(LineKind::Delete, "z".into()), (LineKind::Add, "Z".into())]);
 }

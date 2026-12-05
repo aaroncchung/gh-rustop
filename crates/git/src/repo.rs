@@ -130,23 +130,39 @@ pub enum FormatProblem {
 
 /// Reads `extensions.*` from the repo config and reports anything the gix
 /// read path doesn't support.
+///
+/// Like Git, extensions only take effect under `core.repositoryFormatVersion
+/// = 1`: a version-0 repo with a stray `extensions.someTool` is a normal repo
+/// (R-73). Git still refuses a version-0 repo that sets a v1-only extension,
+/// so those (and reftable) are reported either way.
 pub fn check_format(paths: &RepoPaths) -> Option<FormatProblem> {
-    let config = std::fs::read_to_string(paths.common_dir.join("config")).ok()?;
-    let mut in_ext = false;
-    for line in config.lines() {
-        let t = line.trim();
-        if t.starts_with('[') {
-            in_ext = t.to_ascii_lowercase().starts_with("[extensions");
-            continue;
-        }
-        if !in_ext || t.is_empty() || t.starts_with('#') || t.starts_with(';') {
-            continue;
-        }
-        let (k, v) = t.split_once('=').map(|(k, v)| (k.trim().to_ascii_lowercase(), v.trim().to_string()))?;
-        match k.as_str() {
-            "refstorage" if v.eq_ignore_ascii_case("reftable") => return Some(FormatProblem::Reftable),
-            "refstorage" | "objectformat" | "worktreeconfig" | "noop" | "preciousobjects" | "partialclone" => {}
-            other => return Some(FormatProblem::UnknownExtension(other.to_string())),
+    const V1_ONLY: &[&str] = &["refstorage", "objectformat", "compatobjectformat", "relativeworktrees", "noop-v1"];
+    let config = gix::config::File::from_path_no_includes(paths.common_dir.join("config"), gix::config::Source::Local).ok()?;
+    if config.string("extensions.refstorage").is_some_and(|v| v.eq_ignore_ascii_case(b"reftable")) {
+        return Some(FormatProblem::Reftable);
+    }
+    // An unparsable version is treated strictly.
+    let v0 = matches!(config.integer("core.repositoryformatversion"), Ok(None | Some(0)));
+    for section in config.sections_by_name("extensions")? {
+        let subsection = section.header().subsection_name();
+        for name in section.value_names() {
+            let name = name.to_ascii_lowercase();
+            if let Some(subsection) = subsection {
+                if v0 {
+                    continue;
+                }
+                return Some(FormatProblem::UnknownExtension(format!("{subsection}.{name}")));
+            }
+            if v0 {
+                if V1_ONLY.contains(&name.as_str()) {
+                    return Some(FormatProblem::UnknownExtension(name));
+                }
+                continue;
+            }
+            match name.as_str() {
+                "refstorage" | "objectformat" | "worktreeconfig" | "relativeworktrees" | "noop" | "preciousobjects" | "partialclone" => {}
+                _ => return Some(FormatProblem::UnknownExtension(name)),
+            }
         }
     }
     None
@@ -185,12 +201,39 @@ mod tests {
     }
 
     #[test]
-    fn detects_reftable() {
+    fn checks_repository_extensions() {
         let dir = tempfile::tempdir().unwrap();
-        std::fs::write(dir.path().join("config"), "[core]\n\trepositoryformatversion = 1\n[extensions]\n\trefStorage = reftable\n").unwrap();
         let paths = RepoPaths { workdir: dir.path().into(), git_dir: dir.path().into(), common_dir: dir.path().into() };
-        assert_eq!(check_format(&paths), Some(FormatProblem::Reftable));
-        std::fs::write(dir.path().join("config"), "[extensions]\n\tobjectFormat = sha256\n").unwrap();
-        assert_eq!(check_format(&paths), None);
+        let cases = [
+            ("[extensions]\n refStorage = reftable\n", Some(FormatProblem::Reftable)),
+            ("[Extensions] # Git config\n worktreeConfig\n RefStorage = \"reftable\" ; comment\n", Some(FormatProblem::Reftable)),
+            ("[extensions]\n objectFormat = \"sha256\"\n refStorage = files\n worktreeConfig\n relativeWorktrees = true\n", None),
+            ("[extensions]\n noop\n unknownOption\n", Some(FormatProblem::UnknownExtension("unknownoption".into()))),
+            ("[extensions \"subsection\"]\n noop\n", Some(FormatProblem::UnknownExtension("subsection.noop".into()))),
+            ("[extensionsOther]\n unknownOption = true\n", None),
+        ];
+        for (extensions, problem) in cases {
+            std::fs::write(dir.path().join("config"), format!("[core]\n repositoryFormatVersion = 1\n{extensions}")).unwrap();
+            assert_eq!(check_format(&paths), problem, "{extensions}");
+        }
+    }
+
+    #[test]
+    fn version_zero_ignores_unknown_extensions() {
+        // R-73: Git ignores unknown extensions under format version 0.
+        let dir = tempfile::tempdir().unwrap();
+        let paths = RepoPaths { workdir: dir.path().into(), git_dir: dir.path().into(), common_dir: dir.path().into() };
+        let cases = [
+            ("[core]\n repositoryFormatVersion = 0\n[extensions]\n someTool = true\n", None),
+            ("[core]\n bare = false\n[extensions]\n someTool = true\n[extensions \"x\"]\n y\n", None),
+            ("[core]\n repositoryFormatVersion = 0\n[extensions]\n worktreeConfig\n partialClone = origin\n", None),
+            ("[core]\n repositoryFormatVersion = 0\n[extensions]\n refStorage = reftable\n", Some(FormatProblem::Reftable)),
+            ("[core]\n repositoryFormatVersion = 0\n[extensions]\n objectFormat = sha256\n", Some(FormatProblem::UnknownExtension("objectformat".into()))),
+            ("[core]\n repositoryFormatVersion = 1\n[extensions]\n someTool = true\n", Some(FormatProblem::UnknownExtension("sometool".into()))),
+        ];
+        for (config, problem) in cases {
+            std::fs::write(dir.path().join("config"), config).unwrap();
+            assert_eq!(check_format(&paths), problem, "{config}");
+        }
     }
 }

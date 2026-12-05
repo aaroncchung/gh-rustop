@@ -737,9 +737,13 @@ impl Engine {
         self.update_selected_summary();
         self.update_conflict_watch();
         self.update_undo_moved();
+        // R-12: line selections on files whose diff wasn't reloaded above.
+        self.revalidate_line_selections();
         if nothing_in_progress {
             self.reconcile_pending_metadata(repo_id);
         }
+        // R-66: §5.5 retries a pending index sync on every refresh.
+        self.retry_pending_sync_on_refresh(repo_id);
     }
 
     /// A paused operation's metadata is still recorded, but nothing is in

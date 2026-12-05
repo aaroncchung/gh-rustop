@@ -75,18 +75,16 @@ pub fn parse_line(line: &str) -> Option<Progress> {
     let mut percent = None;
     let mut done = None;
     let mut total = None;
-    if let Some(i) = rest.find('%') {
-        let num = rest[..i].trim();
-        percent = num.parse::<u8>().ok();
-        let after = &rest[i + 1..];
-        if let Some(open) = after.find('(') {
-            if let Some(close) = after[open..].find(')') {
-                let inner = &after[open + 1..open + close];
-                if let Some((a, b)) = inner.split_once('/') {
-                    done = a.trim().parse().ok();
-                    total = b.trim().parse().ok();
-                }
-            }
+    if let Some((num, after)) = rest.split_once('%') {
+        percent = Some(num.trim_end().parse::<u8>().ok().filter(|pct| *pct <= 100)?);
+        let after = after.trim_start();
+        if let Some(counts) = after.strip_prefix('(') {
+            let (inner, _) = counts.split_once(')')?;
+            let (a, b) = inner.split_once('/')?;
+            done = Some(a.trim().parse().ok()?);
+            total = Some(b.trim().parse().ok()?);
+        } else if !matches!(after, "" | "done." | ", done.") {
+            return None;
         }
     } else {
         let n = rest.split(',').next().and_then(|n| n.trim().parse::<u64>().ok())?;
@@ -127,6 +125,21 @@ mod tests {
         let mut parser = ProgressParser::default();
         let v = parser.feed(b"Receiving objects:   1% (1/100)\rReceiving objects:   2% (2/100)\r");
         assert_eq!(v.len(), 2);
-        assert!(parser.feed(b"From https://x\n").is_empty());
+        assert!(parser.feed(b"From https://x\nremote: See https://host/foo%20bar\r").is_empty());
+    }
+
+    #[test]
+    fn rejects_invalid_percentages_and_preserves_count_only_progress() {
+        for line in [
+            "From https://host/foo%20bar",
+            "remote: error: visit https://host/foo%20bar",
+            "Receiving objects: 101% (450/1000)",
+            "Receiving objects: % (450/1000)",
+            "Receiving objects: 42%20encoded",
+        ] {
+            assert_eq!(parse_line(line), None, "{line}");
+        }
+        let p = parse_line("remote: Enumerating objects: 5, done.").unwrap();
+        assert_eq!((p.done, p.percent), (Some(5), None));
     }
 }

@@ -170,9 +170,17 @@ pub fn classify(stderr: &str, stdout: &str) -> (GitErrorKind, Option<String>) {
         || has("remote: Write access to repository not granted")
     {
         AuthenticationFailed
-    } else if has("[rejected]") && (has("non-fast-forward") || has("fetch first") || has("stale info")) || has("Updates were rejected because") {
+    } else if stderr.lines().chain(stdout.lines()).any(|line| {
+        line.contains("[rejected]") && [" (non-fast-forward)", " (fetch first)", " (stale info)"].iter().any(|reason| line.trim_end().ends_with(reason))
+    }) {
         PushRejectedNonFastForward
-    } else if has("index.lock': File exists") || has("Unable to create") && has(".lock") {
+    } else if stderr.lines().any(|line| {
+        line.trim_start()
+            .strip_prefix("fatal: Unable to create '")
+            .or_else(|| line.trim_start().strip_prefix("error: Unable to create '"))
+            .and_then(|rest| rest.rsplit_once("': "))
+            .is_some_and(|(path, reason)| path.rsplit(['/', '\\']).next() == Some("index.lock") && reason.to_ascii_lowercase().contains("file exists"))
+    }) {
         IndexLocked
     } else if has("gpg failed to sign the data")
         || has("error: gpg failed")
@@ -249,6 +257,41 @@ mod tests {
         for (s, k) in cases {
             assert_eq!(classify(s, "").0, k, "{s}");
         }
+    }
+
+    #[test]
+    fn distinguishes_index_lock_from_other_locks() {
+        for path in ["/r/.git/refs/heads/main.lock", "/r/.git/refs/heads/my-index.lock", "/r/.git/config.lock"] {
+            let stderr = format!("fatal: Unable to create '{path}': File exists.");
+            assert_eq!(classify(&stderr, "").0, GitErrorKind::Other);
+        }
+        let stderr = r"fatal: Unable to create 'C:\r\.git\index.lock': File exists.";
+        assert_eq!(classify(stderr, "").0, GitErrorKind::IndexLocked);
+    }
+
+    #[test]
+    fn index_lock_permission_errors_are_not_stale_locks() {
+        // R-75: only an existing lock file should offer "Remove index.lock".
+        let stderr = "fatal: Unable to create '/r/.git/index.lock': Permission denied";
+        assert_ne!(classify(stderr, "").0, GitErrorKind::IndexLocked);
+        let stderr = "error: Unable to create '/r/.git/index.lock': file exists.";
+        assert_eq!(classify(stderr, "").0, GitErrorKind::IndexLocked);
+    }
+
+    #[test]
+    fn distinguishes_outdated_branches_from_existing_tags() {
+        for reason in ["non-fast-forward", "fetch first", "stale info"] {
+            let porcelain = format!("!\trefs/heads/main:refs/heads/main\t[rejected] ({reason})\nDone");
+            assert_eq!(classify("", &porcelain).0, GitErrorKind::PushRejectedNonFastForward);
+        }
+        for stderr in [
+            " ! [rejected] v1 -> v1 (already exists)\nhint: Updates were rejected because the tag already exists in the remote.",
+            " ! [rejected] v1 -> v1 (would clobber existing tag)",
+            "error: tag already exists",
+        ] {
+            assert_eq!(classify(stderr, "").0, GitErrorKind::Other);
+        }
+        assert_eq!(classify("", "!\trefs/tags/v1:refs/tags/v1\t[rejected] (already exists)").0, GitErrorKind::Other);
     }
 
     #[test]

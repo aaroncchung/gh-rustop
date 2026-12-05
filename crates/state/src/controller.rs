@@ -796,6 +796,7 @@ impl Engine {
                 }
                 self.pull(Some(rebase))
             }
+            PullRebaseMerges => self.pull_mode(Some(gh_rustop_git::ops::PullMode::RebaseMerges)),
             Push => self.push(),
             ForcePush { branch, local_oid, remote, remote_branch, upstream_oid, push_urls } => {
                 if self.discard_stale_prompt() {

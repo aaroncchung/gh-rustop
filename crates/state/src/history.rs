@@ -317,11 +317,8 @@ impl Engine {
         let commit = commit_oid.clone();
         let parent = d.info.parents.first().cloned();
         let runner = self.runner.clone();
-        let opts = DiffOptions {
-            ignore_whitespace: self.state.settings.diffs.hide_whitespace,
-            context: 3,
-            force_large: self.state.settings.diffs.large_diff_lines == 0,
-        };
+        let ignore_whitespace = self.state.settings.diffs.hide_whitespace;
+        let opts = DiffOptions { ignore_whitespace, context: 3, force_large: self.state.settings.diffs.large_diff_lines == 0 };
         let large = self.state.settings.diffs.large_diff_lines as usize;
         let diff_gen = self.begin_history_diff_read();
         self.history_diff_task = Some(self.spawn(
@@ -352,6 +349,7 @@ impl Engine {
                             fingerprint: 0,
                             images: None,
                             index_only: false,
+                            ignore_whitespace,
                         })
                     }
                     Err(err) => tracing::warn!(error = %err.message, "commit diff failed"),

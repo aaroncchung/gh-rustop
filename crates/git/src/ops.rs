@@ -480,8 +480,17 @@ pub async fn fetch_refspec(runner: &GitRunner, wd: &Path, remote: &str, refspec:
 pub enum PullMode {
     Merge,
     Rebase,
+    /// `--rebase=merges` (`pull.rebase=merges`): keeps local merge commits
+    /// instead of flattening them (R-34).
+    RebaseMerges,
     /// Fast-forward only (no divergence).
     FastForward,
+}
+
+impl PullMode {
+    pub fn is_rebase(self) -> bool {
+        matches!(self, PullMode::Rebase | PullMode::RebaseMerges)
+    }
 }
 
 pub async fn pull(
@@ -496,13 +505,14 @@ pub async fn pull(
     reject_option_like(remote)?;
     reject_option_like(branch)?;
     let mut cmd = with_config(runner.cmd(wd), config);
-    if mode == PullMode::Rebase {
+    if mode.is_rebase() {
         cmd = cmd.config("rebase.updateRefs", "false");
     }
     cmd = cmd.args(["pull", "--progress"]);
     cmd = match mode {
         PullMode::Merge => cmd.arg("--no-rebase"),
         PullMode::Rebase => cmd.arg("--rebase"),
+        PullMode::RebaseMerges => cmd.arg("--rebase=merges"),
         PullMode::FastForward => cmd.arg("--ff-only"),
     };
     cmd = cmd.arg(remote).arg(format!("refs/heads/{branch}"));
@@ -684,11 +694,24 @@ pub async fn stash_paths(runner: &GitRunner, wd: &Path, oid: &str) -> Result<Vec
 pub struct MergePreview {
     pub conflicted_files: Vec<String>,
     pub tree: Option<String>,
+    has_conflicts: bool,
 }
 
 impl MergePreview {
     pub fn is_clean(&self) -> bool {
-        self.conflicted_files.is_empty()
+        !self.has_conflicts
+    }
+
+    /// One-line description for the compare banner.
+    pub fn summary(&self) -> String {
+        if self.is_clean() {
+            "Merges cleanly.".to_string()
+        } else if self.conflicted_files.is_empty() {
+            // Structural conflicts can leave the file list empty (R-89).
+            "This merge would have conflicts.".to_string()
+        } else {
+            format!("{} file(s) would conflict.", self.conflicted_files.len())
+        }
     }
 }
 
@@ -713,7 +736,9 @@ async fn merge_tree(runner: &GitRunner, wd: &Path, ours: &str, theirs: &str) -> 
     let mut fields = out.stdout.split(|b| *b == 0).map(|s| String::from_utf8_lossy(s).into_owned());
     let tree = fields.next();
     let mut conflicted = Vec::new();
-    if out.exit_code == 1 {
+    // Structural conflicts can leave the conflicted-file section empty.
+    let has_conflicts = out.exit_code == 1;
+    if has_conflicts {
         for f in fields {
             if f.is_empty() {
                 break; // the informational messages section follows
@@ -723,7 +748,7 @@ async fn merge_tree(runner: &GitRunner, wd: &Path, ours: &str, theirs: &str) -> 
             }
         }
     }
-    Ok(MergePreview { conflicted_files: conflicted, tree })
+    Ok(MergePreview { conflicted_files: conflicted, tree, has_conflicts })
 }
 
 pub async fn merge(runner: &GitRunner, wd: &Path, branch: &str, squash: bool) -> Result<GitOutput, GitError> {
@@ -825,7 +850,7 @@ fn validate_local_relpath(p: &str) -> Option<String> {
     Some(out.join("/"))
 }
 
-fn join_lexical_inside(root: &Path, rel: &str) -> Option<PathBuf> {
+pub(crate) fn join_lexical_inside(root: &Path, rel: &str) -> Option<PathBuf> {
     let rel = validate_local_relpath(rel)?;
     let rel = Path::new(&rel);
     let mut parent = root.to_path_buf();
@@ -1119,6 +1144,16 @@ pub fn not_supported(msg: &str) -> GitError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn merge_preview_summary_handles_structural_conflicts() {
+        let preview =
+            |files: &[&str], has_conflicts| MergePreview { conflicted_files: files.iter().map(|f| f.to_string()).collect(), tree: None, has_conflicts };
+        assert_eq!(preview(&[], false).summary(), "Merges cleanly.");
+        // R-89: a conflict with no file list must not say "0 file(s)".
+        assert_eq!(preview(&[], true).summary(), "This merge would have conflicts.");
+        assert_eq!(preview(&["a", "b"], true).summary(), "2 file(s) would conflict.");
+    }
 
     #[tokio::test]
     async fn trust_folder_rejects_invalid_paths_before_running_git() {

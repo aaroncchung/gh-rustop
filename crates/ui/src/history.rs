@@ -120,8 +120,7 @@ impl AppView {
         let cur = self.repo().and_then(|r| r.current_branch()).unwrap_or("current").to_string();
         let preview = match &c.preview {
             None => "Checking whether it merges cleanly…".to_string(),
-            Some(p) if p.is_clean() => "Merges cleanly.".to_string(),
-            Some(p) => format!("{} file(s) would conflict.", p.conflicted_files.len()),
+            Some(p) => p.summary(),
         };
         v_flex()
             .p_2()
