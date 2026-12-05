@@ -2357,6 +2357,7 @@ name = "gh-rustop"
 version = "0.1.0"
 dependencies = [
  "chrono",
+ "embed-resource",
  "futures",
  "gh-rustop-git",
  "gh-rustop-platform",
