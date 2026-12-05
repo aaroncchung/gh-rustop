@@ -1,6 +1,7 @@
 //! `gh-rustop.db` (SQLite, WAL mode, §5.8).
 
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
 use parking_lot::Mutex;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
@@ -21,6 +22,40 @@ pub enum StoreError {
 }
 
 pub type Result<T> = std::result::Result<T, StoreError>;
+
+/// How long SQLite waits on another connection's lock before `SQLITE_BUSY`.
+const BUSY_TIMEOUT: Duration = Duration::from_secs(5);
+/// Extra attempts [`Store::open`] makes after a transient lock error.
+const OPEN_RETRIES: u32 = 3;
+
+impl StoreError {
+    /// A lock held by another connection or process; worth retrying.
+    pub fn is_transient(&self) -> bool {
+        matches!(
+            self,
+            StoreError::Sql(rusqlite::Error::SqliteFailure(e, _))
+                if matches!(e.code, rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked)
+        )
+    }
+
+    /// Why the database couldn't be opened, in words for the error banner
+    /// (R-35).
+    pub fn open_reason(&self) -> &'static str {
+        use rusqlite::ErrorCode::*;
+        match self {
+            StoreError::Sql(rusqlite::Error::SqliteFailure(e, _)) => match e.code {
+                DatabaseBusy | DatabaseLocked => "it is locked by another program (is another copy of gh-rustop running?)",
+                CannotOpen | PermissionDenied | ReadOnly => "the file or its folder can't be opened for writing (check its permissions)",
+                DatabaseCorrupt | NotADatabase => "the file is damaged or isn't a gh-rustop database",
+                DiskFull => "the disk is full",
+                SystemIoFailure => "reading or writing the file failed",
+                _ => "SQLite reported an error",
+            },
+            StoreError::Sql(_) => "SQLite reported an error",
+            StoreError::Json(_) => "its contents couldn't be read",
+        }
+    }
+}
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct RepoRecord {
@@ -67,12 +102,23 @@ fn now() -> i64 {
 }
 
 impl Store {
+    /// Opens (creating if needed) the database at `path`. Transient lock
+    /// errors are retried briefly; anything else is returned to the caller,
+    /// which must say so rather than silently carrying on (R-35).
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(p) = path.parent() {
             let _ = std::fs::create_dir_all(p);
         }
-        let conn = Connection::open(path)?;
-        Self::init(conn)
+        let mut attempt = 0;
+        loop {
+            match Connection::open(path).map_err(StoreError::from).and_then(Self::init) {
+                Err(e) if e.is_transient() && attempt < OPEN_RETRIES => {
+                    attempt += 1;
+                    std::thread::sleep(Duration::from_millis(200 * u64::from(attempt)));
+                }
+                r => return r,
+            }
+        }
     }
 
     pub fn open_in_memory() -> Result<Self> {
@@ -80,6 +126,9 @@ impl Store {
     }
 
     fn init(conn: Connection) -> Result<Self> {
+        // Before anything else touches the file, so the pragmas and
+        // migrations below wait out another connection's lock (R-35).
+        conn.busy_timeout(BUSY_TIMEOUT)?;
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
@@ -570,6 +619,28 @@ mod tests {
         s.remove_repo(id).unwrap();
         assert!(s.summaries().unwrap().is_empty());
         assert!(s.backups(id).unwrap().is_empty());
+    }
+
+    // R-35: a busy timeout is set, and lock errors are told apart from
+    // damage so the banner can say which.
+    #[test]
+    fn open_sets_busy_timeout_and_classifies_errors() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("x.db");
+        let s = Store::open(&p).unwrap();
+        let ms: i64 = s.conn.lock().pragma_query_value(None, "busy_timeout", |r| r.get(0)).unwrap();
+        assert_eq!(ms, BUSY_TIMEOUT.as_millis() as i64);
+        drop(s);
+
+        let bad = dir.path().join("bad.db");
+        std::fs::write(&bad, vec![b'x'; 8192]).unwrap();
+        let err = Store::open(&bad).err().expect("a non-database file is refused");
+        assert!(!err.is_transient());
+        assert!(err.open_reason().contains("damaged"), "{}", err.open_reason());
+
+        let busy = StoreError::Sql(rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY), None));
+        assert!(busy.is_transient());
+        assert!(busy.open_reason().contains("locked"));
     }
 
     #[test]

@@ -110,6 +110,11 @@ pub const SETTINGS_SECTIONS: &[&str] = &["Accounts", "Git", "Integrations", "App
 
 impl AppView {
     pub fn open_modal(&mut self, m: Modal, window: &mut Window, cx: &mut Context<Self>) {
+        if m != Modal::SignIn
+            && let Some(a) = sign_in_close_action(&self.modal, &self.state.account)
+        {
+            self.send(a);
+        }
         // R-159: a repo-scoped modal belongs to the repo selected now.
         if m.is_repo_scoped() {
             let Some(id) = self.state.selected else { return };
@@ -183,7 +188,11 @@ impl AppView {
                 clear(&self.field_b.clone(), &s.git.default_branch, window, cx);
             }
             Modal::Recover => self.send(Action::LoadDiscards),
-            Modal::CreateBranch { .. } | Modal::CreateTag { .. } | Modal::OpenUrl | Modal::SignIn => focus_a = true,
+            Modal::SignIn => {
+                self.send(Action::ClearSignInError);
+                focus_a = true;
+            }
+            Modal::CreateBranch { .. } | Modal::CreateTag { .. } | Modal::OpenUrl => focus_a = true,
             Modal::ConfirmRemoveRepo { .. } => self.flag = false,
             _ => {}
         }
@@ -202,6 +211,9 @@ impl AppView {
     }
 
     pub fn close_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(a) = sign_in_close_action(&self.modal, &self.state.account) {
+            self.send(a);
+        }
         if !matches!(self.modal, Modal::None) {
             self.modal = Modal::None;
             self.modal_repo = None;
@@ -556,9 +568,11 @@ impl AppView {
                 }
             }
             Modal::SignIn => {
-                if a.is_empty() {
-                    close = false;
-                } else {
+                // R-111: stay open while the token is checked; the dialog
+                // closes when the sign-in succeeds (`on_state`) and shows
+                // why it didn't otherwise.
+                close = false;
+                if !a.is_empty() && !self.state.account.sign_in_busy {
                     self.send(Action::SignInWithToken(a));
                 }
             }
@@ -617,7 +631,7 @@ impl AppView {
             Prompt::ForcePush { branch, local_oid, remote, remote_branch, upstream_oid, push_urls, .. } => {
                 self.send_prompt(Action::ForcePush { branch, local_oid, remote, remote_branch, upstream_oid, push_urls })
             }
-            Prompt::SwitchWithChanges { target } => self.send_prompt(Action::SwitchTo { target, bring_changes: false }),
+            Prompt::SwitchWithChanges { target, .. } => self.send_prompt(Action::SwitchTo { target, bring_changes: false }),
             Prompt::PullDiverged => self.send_prompt(Action::PullWith { rebase: false, remember: self.flag }),
             Prompt::CloneForLink { request, dest } => {
                 // Clone first: dismissing changes the prompt id, which would
@@ -963,7 +977,9 @@ impl AppView {
                 ("Publish repository".into(), body, self.footer(Some(ok), cx), false)
             }
             Modal::SignIn => {
-                ("Sign in to GitHub".into(), self.render_sign_in(cx), self.footer(Some(self.ok_button("ok", "Sign in with token", cx)), cx), false)
+                let busy = self.state.account.sign_in_busy;
+                let ok = self.ok_button("ok", if busy { "Checking the token…" } else { "Sign in with token" }, cx).disabled(busy);
+                ("Sign in to GitHub".into(), self.render_sign_in(cx), self.footer(Some(ok), cx), false)
             }
             Modal::OpenUrl => (
                 "Open from URL".into(),
@@ -1165,7 +1181,8 @@ impl AppView {
                     .into_any_element(),
             })
             .child(div().text_sm().text_color(t.muted_foreground).child("Or paste a personal access token (classic, with the repo and workflow scopes):"))
-            .child(Input::new(&self.field_a).mask_toggle())
+            .child(Input::new(&self.field_a).mask_toggle().disabled(acc.sign_in_busy))
+            .when_some(acc.sign_in_error.clone(), |el, e| el.child(div().text_sm().text_color(t.danger).child(e)))
             .into_any_element()
     }
 
@@ -1455,7 +1472,7 @@ impl AppView {
         };
         let row = |a: Vec<AnyElement>| h_flex().gap_2().children(a).into_any_element();
         match p {
-            Prompt::SwitchWithChanges { target } => {
+            Prompt::SwitchWithChanges { target, .. } => {
                 let cur = self.repo().and_then(|r| r.current_branch()).unwrap_or("this branch").to_string();
                 let to = match target {
                     SwitchTarget::Branch(b) | SwitchTarget::Track(b, _) => b.clone(),
@@ -1979,9 +1996,25 @@ pub(crate) fn scoped_action(modal_repo: Option<store::RepoId>, selected: Option<
     (selected == Some(repo_id)).then(|| Action::ForRepo { repo_id, action: Box::new(action) })
 }
 
+/// R-111: closing the Sign in dialog (Cancel, Esc or another dialog) while
+/// a token is being checked cancels that sign-in, so it can't finish later
+/// and replace the account.
+fn sign_in_close_action(modal: &Modal, account: &Account) -> Option<Action> {
+    (*modal == Modal::SignIn && account.sign_in_busy).then_some(Action::CancelSignIn)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[::core::prelude::v1::test]
+    fn closing_sign_in_while_busy_cancels_it() {
+        let mut acc = Account { sign_in_busy: true, ..Account::default() };
+        assert_eq!(sign_in_close_action(&Modal::SignIn, &acc), Some(Action::CancelSignIn));
+        assert_eq!(sign_in_close_action(&Modal::Settings, &acc), None);
+        acc.sign_in_busy = false;
+        assert_eq!(sign_in_close_action(&Modal::SignIn, &acc), None);
+    }
 
     #[::core::prelude::v1::test]
     fn repo_scoped_modals() {

@@ -129,6 +129,33 @@ pub fn parse_launch(argv: &[String], cwd: &Path, links_enabled: bool) -> LaunchI
     LaunchIntent::None
 }
 
+/// The remote whose GitHub repo is the link's.
+fn matching_remote(r: &RepoState, req: &OpenRepoRequest) -> Option<String> {
+    r.remotes.iter().find(|x| x.fetch_url.as_deref().and_then(url::normalize_remote).as_deref() == Some(req.key().as_str())).map(|x| x.name.clone())
+}
+
+/// How a link's PR `#n` is checked out.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum PrRoute {
+    /// From the loaded PR list, which is the link's repo's.
+    List,
+    /// `refs/pull/<n>/head` from this remote (the link's repo).
+    PullRef(String),
+    /// Neither the list nor any remote is the link's repo.
+    Unknown,
+}
+
+/// R-39: the loaded PR list is used only when it's the link's repo's; a PR
+/// number in another repo is another PR.
+pub(crate) fn link_pr_route(r: &RepoState, req: &OpenRepoRequest, n: u64) -> PrRoute {
+    let link_repo = format!("{}/{}", req.owner, req.repo);
+    let list_is_links = r.prs.owner_repo.as_deref().is_some_and(|o| o.eq_ignore_ascii_case(&link_repo));
+    if list_is_links && r.prs.list.iter().any(|p| p.number == n) {
+        return PrRoute::List;
+    }
+    matching_remote(r, req).map_or(PrRoute::Unknown, PrRoute::PullRef)
+}
+
 impl Engine {
     pub fn handle_launch_args(&mut self, argv: Vec<String>, cwd: PathBuf) {
         match parse_launch(&argv, &cwd, self.state.settings.advanced.handle_links) {
@@ -213,39 +240,102 @@ impl Engine {
         }
         self.followup_attempts.remove(&id);
         let r = self.repo().unwrap();
-        let matched_remote =
-            r.remotes.iter().find(|x| x.fetch_url.as_deref().and_then(url::normalize_remote).as_deref() == Some(req.key().as_str())).map(|x| x.name.clone());
-        if let Some(n) = req.pr {
-            if r.prs.list.iter().any(|p| p.number == n) {
-                self.checkout_pr(n, None);
-            } else if let Some(remote) = matched_remote {
-                self.checkout_pull_ref(n, remote);
+        let matched_remote = matching_remote(r, &req);
+        let pr_route = req.pr.map(|n| (n, link_pr_route(r, &req, n)));
+        let local_branch = req.branch.as_ref().is_some_and(|b| r.branches.iter().any(|x| !x.is_remote && &x.name == b));
+        // R-105: the file waits for the checkout and opens only if it worked.
+        // Each link gets its own id, so an earlier link's checkout finishing
+        // later never opens this one's file.
+        let link = req.filepath.is_some().then(|| self.id());
+        self.pending_link_file = req.filepath.clone().zip(link).map(|(fp, link)| (link, id, fp));
+        let start = self.with_link(link, |e| {
+            if let Some((n, route)) = pr_route {
+                match route {
+                    PrRoute::List => e.checkout_pr(n, None),
+                    PrRoute::PullRef(remote) => e.checkout_pull_ref(n, remote),
+                    PrRoute::Unknown => CheckoutStart::Refused,
+                }
+            } else if let Some(b) = &req.branch {
+                if local_branch {
+                    e.switch_to(SwitchTarget::Branch(b.clone()), None)
+                } else if let Some(remote) = matched_remote {
+                    e.fetch_and_track(remote, b.clone())
+                } else {
+                    CheckoutStart::Refused
+                }
+            } else {
+                CheckoutStart::AlreadyOn
             }
-        } else if let Some(b) = &req.branch {
-            if r.branches.iter().any(|x| !x.is_remote && &x.name == b) {
-                self.switch_to(SwitchTarget::Branch(b.clone()), None);
-            } else if let Some(remote) = matched_remote {
-                self.fetch_and_track(remote, b.clone());
+        });
+        self.after_link_switch_started(id, link, start);
+    }
+
+    /// Runs `f` on behalf of `link` (R-105): checkouts it starts belong to
+    /// that link, while it's still the one waiting.
+    pub(crate) fn with_link<T>(&mut self, link: Option<u64>, f: impl FnOnce(&mut Self) -> T) -> T {
+        let prev = std::mem::replace(&mut self.link_ctx, link);
+        let out = f(self);
+        self.link_ctx = prev;
+        out
+    }
+
+    /// The link a checkout started now in `repo_id` belongs to: the one
+    /// being followed, if its file is still waiting.
+    pub(crate) fn current_link(&self, repo_id: RepoId) -> Option<u64> {
+        self.link_ctx.filter(|link| self.pending_link_file.as_ref().is_some_and(|(t, id, _)| t == link && *id == repo_id))
+    }
+
+    /// A link's checkout either already finished or never will: open its
+    /// file now or forget it (R-105). `Queued` waits for the switch.
+    pub(crate) fn after_link_switch_started(&mut self, repo_id: RepoId, link: Option<u64>, start: CheckoutStart) {
+        match start {
+            CheckoutStart::Queued => {}
+            CheckoutStart::AlreadyOn => {
+                // Nothing switched, so the status is current.
+                if let Some(fp) = self.take_link_file(repo_id, link) {
+                    self.open_link_file(repo_id, fp, true);
+                }
+            }
+            CheckoutStart::Refused => {
+                self.take_link_file(repo_id, link);
             }
         }
-        if let Some(fp) = &req.filepath {
-            let r = self.repo().unwrap();
-            if url::resolve_inside(&r.paths.workdir, fp).is_none() {
-                return;
-            }
-            if r.status.files.iter().any(|f| &f.path == fp) {
-                self.state.tab = Tab::Changes;
-                self.select_file(Some(fp.clone()));
-            } else {
-                self.open_in_editor(Some(fp.clone()));
-            }
+    }
+
+    /// Takes the file `link` left waiting on `repo_id`'s checkout, if it's
+    /// still the one waiting (R-105). A newer link's file is left alone.
+    pub(crate) fn take_link_file(&mut self, repo_id: RepoId, link: Option<u64>) -> Option<String> {
+        let link = link?;
+        if self.pending_link_file.as_ref().is_some_and(|(t, id, _)| *t == link && *id == repo_id) {
+            self.pending_link_file.take().map(|(_, _, fp)| fp)
+        } else {
+            None
+        }
+    }
+
+    /// Shows a link's `filepath` in the selected repo: in Changes if it's
+    /// changed, else in the editor. Never outside the working tree.
+    /// `status_current` is false right after a switch that left changes
+    /// behind: the status read before it is stale and the file is clean on
+    /// the new branch (R-105).
+    pub(crate) fn open_link_file(&mut self, repo_id: RepoId, fp: String, status_current: bool) {
+        let Some(r) = self.repo_if(repo_id) else { return };
+        if url::resolve_inside(&r.paths.workdir, &fp).is_none() {
+            return;
+        }
+        if status_current && r.status.files.iter().any(|f| f.path == fp) {
+            self.state.tab = Tab::Changes;
+            self.select_file(Some(fp));
+        } else {
+            self.open_in_editor(Some(fp));
         }
     }
 
     /// PR from a link when the PR list isn't loaded (signed out): fetch
     /// `refs/pull/<n>/head` into `pr/<n>` (no upstream), never overwriting
     /// local commits on `pr/<n>` (R-13).
-    fn checkout_pull_ref(&mut self, n: u64, remote: String) {
+    fn checkout_pull_ref(&mut self, n: u64, remote: String) -> CheckoutStart {
+        let link = self.repo().and_then(|r| self.current_link(r.id));
         let net = self.network_config();
         let local = format!("pr/{n}");
         let l2 = local.clone();
@@ -257,16 +347,27 @@ impl Engine {
                 Ok(()) => {
                     if e.is_current(repo_id) {
                         e.load_backups();
-                        e.switch_to(SwitchTarget::Branch(local), None);
+                        let start = e.with_link(link, |e| e.switch_to(SwitchTarget::Branch(local), None));
+                        e.after_link_switch_started(repo_id, link, start);
+                    } else {
+                        e.take_link_file(repo_id, link);
                     }
                 }
-                Err(err) if err.kind == GitErrorKind::InvalidArgument => e.repo_error(repo_id, "Couldn't check out the pull request", &err),
-                Err(err) => e.network_error(repo_id, "Couldn't fetch the pull request", &err),
+                Err(err) => {
+                    e.take_link_file(repo_id, link);
+                    if err.kind == GitErrorKind::InvalidArgument {
+                        e.repo_error(repo_id, "Couldn't check out the pull request", &err)
+                    } else {
+                        e.network_error(repo_id, "Couldn't fetch the pull request", &err)
+                    }
+                }
             },
         );
+        CheckoutStart::Queued
     }
 
-    fn fetch_and_track(&mut self, remote: String, branch: String) {
+    fn fetch_and_track(&mut self, remote: String, branch: String) -> CheckoutStart {
+        let link = self.repo().and_then(|r| self.current_link(r.id));
         let net = self.network_config();
         let b2 = branch.clone();
         let r2 = remote.clone();
@@ -279,12 +380,20 @@ impl Engine {
             move |e, repo_id, r| match r {
                 Ok(()) => {
                     if e.is_current(repo_id) {
-                        e.switch_to(SwitchTarget::Track(branch.clone(), format!("refs/remotes/{remote}/{branch}")), None);
+                        let target = SwitchTarget::Track(branch.clone(), format!("refs/remotes/{remote}/{branch}"));
+                        let start = e.with_link(link, |e| e.switch_to(target, None));
+                        e.after_link_switch_started(repo_id, link, start);
+                    } else {
+                        e.take_link_file(repo_id, link);
                     }
                 }
-                Err(err) => e.network_error(repo_id, "Couldn't fetch the branch", &err),
+                Err(err) => {
+                    e.take_link_file(repo_id, link);
+                    e.network_error(repo_id, "Couldn't fetch the branch", &err)
+                }
             },
         );
+        CheckoutStart::Queued
     }
 
     // ------------------------------------------------------------ scheme
@@ -516,6 +625,25 @@ mod tests {
             .with_env("GIT_AUTHOR_EMAIL", "t@example.com")
             .with_env("GIT_COMMITTER_NAME", "T")
             .with_env("GIT_COMMITTER_EMAIL", "t@example.com")
+    }
+
+    // R-39: a link's PR number means the loaded list's PR only when the
+    // list is the link's repo's; otherwise it's fetched from the remote that
+    // is.
+    #[test]
+    fn link_pr_uses_the_list_only_for_the_same_repo() {
+        use crate::model::test_support::{pr, repo};
+        let remotes = &[("origin", "https://github.com/alice/tool.git"), ("upstream", "https://github.com/parent/tool.git")];
+        let r = repo(remotes, "main", None, "parent/tool", vec![pr(12, Some("parent/tool"), "x", false)]);
+        let req = |o: &str, n: &str| url::parse_github_web_url(&format!("https://github.com/{o}/{n}/pull/12")).unwrap();
+        assert_eq!(link_pr_route(&r, &req("alice", "tool"), 12), PrRoute::PullRef("origin".into()));
+        assert_eq!(link_pr_route(&r, &req("Parent", "Tool"), 12), PrRoute::List);
+        assert_eq!(link_pr_route(&r, &req("parent", "tool"), 13), PrRoute::PullRef("upstream".into()));
+        assert_eq!(link_pr_route(&r, &req("someone", "tool"), 12), PrRoute::Unknown);
+        // A list not loaded yet is never trusted.
+        let mut r = r;
+        r.prs.owner_repo = None;
+        assert_eq!(link_pr_route(&r, &req("parent", "tool"), 12), PrRoute::PullRef("upstream".into()));
     }
 
     // R-150: `pr/<n>` checked out unborn in a linked worktree, or in this

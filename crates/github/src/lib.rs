@@ -1,11 +1,12 @@
 //! GitHub REST + GraphQL client (§5.1 `github`, §8.1, F7).
 //!
-//! Only `github.com` and `api.github.com` are contacted here (§9.2); avatars
-//! come from `avatars.githubusercontent.com`.
+//! GitHub API and OAuth requests use `api.github.com` and `github.com`.
+//! Avatar requests use `avatars.githubusercontent.com` (§9.2).
 
-use std::time::Duration;
+use std::collections::HashSet;
+use std::time::{Duration, SystemTime};
 
-use reqwest::{StatusCode, header};
+use reqwest::{StatusCode, Url, header, redirect};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
@@ -31,7 +32,8 @@ pub enum ApiError {
     Network(String),
     #[error("sign-in expired or the token was revoked")]
     Unauthorized,
-    #[error("GitHub's API rate limit was reached; retrying after {reset_at}")]
+    #[error("GitHub's API rate limit was reached")]
+    /// `reset_at` is the earliest retry time in Unix seconds, or zero if unknown.
     RateLimited { reset_at: i64 },
     #[error("authorise gh-rustop for this organisation")]
     SsoRequired { url: String },
@@ -41,6 +43,16 @@ pub enum ApiError {
     Forbidden(String),
     #[error("GitHub said: {status} {message}")]
     Other { status: u16, message: String },
+}
+
+impl ApiError {
+    /// Time remaining before the rate-limited request can be retried, if GitHub supplied a deadline.
+    pub fn retry_after(&self) -> Option<Duration> {
+        match *self {
+            Self::RateLimited { reset_at } if reset_at > 0 => Some(Duration::from_secs(reset_at.saturating_sub(unix_now()).max(0) as u64)),
+            _ => None,
+        }
+    }
 }
 
 pub type Result<T> = std::result::Result<T, ApiError>;
@@ -117,6 +129,9 @@ pub enum CheckState {
     Neutral,
     Skipped,
     Error,
+    /// The check rollup could not be read (e.g. the token lacks Checks or
+    /// Actions read access). Never treated as passing.
+    Unknown,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -171,6 +186,22 @@ pub enum Conditional<T> {
     Fresh { value: T, etag: Option<String> },
 }
 
+const MAX_REDIRECTS: usize = 5;
+/// 3,000 repositories. Past this the clone list is truncated rather than failed (R-112).
+const MAX_REPOSITORY_PAGES: usize = 30;
+/// 2,000 open pull requests, most recently updated first. Past this the list is
+/// truncated rather than failed so very large repositories still show PRs (R-112).
+const MAX_PR_PAGES: usize = 20;
+/// 1,000 checks on one pull request. Exceeding this stays an error so a failing
+/// check past the cap is never hidden.
+const MAX_CHECK_PAGES: usize = 10;
+/// Path segments of per-PR check data. GraphQL errors confined under these
+/// (e.g. a fine-grained token without Checks/Actions read) leave the PR list
+/// usable; the affected PRs' checks are reported as unknown (R-113).
+const CHECK_PATH_SEGMENTS: [&str; 4] = ["commits", "statusCheckRollup", "checkSuite", "workflowRun"];
+/// Marker set by `graphql_data` on a PR node whose check rollup failed to load.
+const CHECKS_UNAVAILABLE: &str = "__ghRustopChecksUnavailable";
+
 const PR_QUERY: &str = r#"
 query($owner: String!, $name: String!, $cursor: String) {
   repository(owner: $owner, name: $name) {
@@ -183,16 +214,55 @@ query($owner: String!, $name: String!, $cursor: String) {
         headRepository { nameWithOwner url sshUrl }
         headRepositoryOwner { login }
         isCrossRepository maintainerCanModify
-        commits(last: 1) { nodes { commit { statusCheckRollup { state contexts(first: 100) { nodes {
-          __typename
-          ... on CheckRun { name status conclusion detailsUrl startedAt completedAt
-            checkSuite { databaseId app { name } workflowRun { databaseId } } }
-          ... on StatusContext { context state targetUrl createdAt }
-        } } } } } }
+        commits(last: 1) { nodes { commit { statusCheckRollup {
+          id state
+          contexts(first: 100) { ...CheckContexts }
+        } } } }
       }
     }
   }
 }"#;
+
+const CHECKS_QUERY: &str = r#"
+query($id: ID!, $cursor: String!) {
+  node(id: $id) {
+    ... on StatusCheckRollup { contexts(first: 100, after: $cursor) { ...CheckContexts } }
+  }
+}"#;
+
+const CHECK_CONTEXTS: &str = r#"
+fragment CheckContexts on StatusCheckRollupContextConnection {
+  pageInfo { hasNextPage endCursor }
+  nodes {
+    __typename
+    ... on CheckRun { name status conclusion detailsUrl startedAt completedAt
+      checkSuite { databaseId app { name } workflowRun { databaseId } } }
+    ... on StatusContext { context state targetUrl createdAt }
+  }
+}"#;
+
+fn github_url(url: &Url) -> bool {
+    url.scheme() == "https"
+        && matches!(url.host_str(), Some("github.com" | "api.github.com" | "uploads.github.com"))
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+}
+
+fn check_redirect(destination: &Url, previous: &[Url]) -> std::result::Result<(), &'static str> {
+    if previous.len() > MAX_REDIRECTS {
+        return Err("GitHub redirect limit exceeded");
+    }
+    if !github_url(destination) {
+        return Err("GitHub redirect destination is outside the HTTPS host allowlist");
+    }
+    // reqwest's redirect policy sees URLs and status codes, but has no request method.
+    // Limit every redirect to its original origin so a POST body cannot be replayed off-host.
+    if previous.first().is_some_and(|origin| origin.origin() != destination.origin()) {
+        return Err("GitHub redirect changed origin");
+    }
+    Ok(())
+}
 
 fn net(e: reqwest::Error) -> ApiError {
     ApiError::Network(e.without_url().to_string())
@@ -204,6 +274,10 @@ impl GitHub {
             .user_agent(concat!("gh-rustop/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(60))
+            .redirect(redirect::Policy::custom(|attempt| match check_redirect(attempt.url(), attempt.previous()) {
+                Ok(()) => attempt.follow(),
+                Err(error) => attempt.error(error),
+            }))
             .build()
             .expect("http client");
         Self { http, token, api: API.into() }
@@ -285,17 +359,13 @@ impl GitHub {
 
     /// Your repos and your organisations' repos, for the clone list (F1).
     pub async fn repositories(&self) -> Result<Vec<Repository>> {
-        let mut out = Vec::new();
-        for page in 1..=30 {
-            let v: Vec<Repository> =
-                self.get_json(&format!("/user/repos?per_page=100&page={page}&sort=pushed&affiliation=owner,collaborator,organization_member")).await?;
-            let n = v.len();
-            out.extend(v);
-            if n < 100 {
-                break;
-            }
-        }
-        Ok(out)
+        repository_pages(|path| async move {
+            let resp = Self::check(self.req(reqwest::Method::GET, &path).send().await.map_err(net)?).await?;
+            let url = resp.url().clone();
+            let next = next_link(resp.headers(), &url)?;
+            Ok((url, next, resp.json::<Vec<Repository>>().await.map_err(net)?))
+        })
+        .await
     }
 
     pub async fn repository(&self, owner: &str, repo: &str) -> Result<Repository> {
@@ -339,35 +409,16 @@ impl GitHub {
 
     // --------------------------------------------------------- pull requests
 
-    /// Open PRs with draft, review and check data in one paged GraphQL query.
+    /// Open PRs with draft, review and check data, including all pages of check contexts.
     pub async fn pull_requests(&self, owner: &str, repo: &str) -> Result<Vec<PullRequest>> {
-        let mut out = Vec::new();
-        let mut cursor: Option<String> = None;
-        for _ in 0..20 {
-            let body = json!({ "query": PR_QUERY, "variables": { "owner": owner, "name": repo, "cursor": cursor } });
-            let resp = self.req(reqwest::Method::POST, "/graphql").json(&body).send().await.map_err(net)?;
-            let v: Value = Self::check(resp).await?.json().await.map_err(net)?;
-            if let Some(errs) = v["errors"].as_array() {
-                if !errs.is_empty() && v["data"]["repository"].is_null() {
-                    let msg = errs[0]["message"].as_str().unwrap_or("GraphQL error").to_string();
-                    return Err(if errs[0]["type"] == "RATE_LIMITED" {
-                        ApiError::RateLimited { reset_at: 0 }
-                    } else {
-                        ApiError::Other { status: 200, message: msg }
-                    });
-                }
-            }
-            let prs = &v["data"]["repository"]["pullRequests"];
-            for n in prs["nodes"].as_array().into_iter().flatten() {
-                out.push(parse_pr(n));
-            }
-            if prs["pageInfo"]["hasNextPage"].as_bool() == Some(true) {
-                cursor = prs["pageInfo"]["endCursor"].as_str().map(str::to_string);
-            } else {
-                break;
-            }
-        }
-        Ok(out)
+        pull_request_pages(owner, repo, |query, vars| self.graphql(query, vars)).await
+    }
+
+    async fn graphql(&self, query: &str, variables: Value) -> Result<Value> {
+        let body = json!({ "query": format!("{query}\n{CHECK_CONTEXTS}"), "variables": variables });
+        let resp = Self::check(self.req(reqwest::Method::POST, "/graphql").json(&body).send().await.map_err(net)?).await?;
+        let headers = resp.headers().clone();
+        graphql_data(resp.json().await.map_err(net)?, &headers)
     }
 
     /// `POST /repos/{o}/{r}/actions/runs/{id}/rerun-failed-jobs`.
@@ -434,28 +485,253 @@ pub fn urlencode_path(s: &str) -> String {
     out
 }
 
+fn header_value<'a>(headers: &'a header::HeaderMap, name: &str) -> Option<&'a str> {
+    headers.get(name)?.to_str().ok().map(str::trim)
+}
+
+fn unix_now() -> i64 {
+    SystemTime::now().duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default().as_secs() as i64
+}
+
+fn retry_after_seconds(headers: &header::HeaderMap) -> Option<i64> {
+    let seconds: u64 = header_value(headers, "retry-after")?.parse().ok()?;
+    i64::try_from(seconds).ok()
+}
+
+fn rate_limit_reset_header(headers: &header::HeaderMap) -> Option<i64> {
+    header_value(headers, "x-ratelimit-reset")?.parse().ok().filter(|reset| *reset > 0)
+}
+
+fn rate_limit_reset_at(status: StatusCode, headers: &header::HeaderMap, now: i64) -> i64 {
+    let retry_at = retry_after_seconds(headers).map(|seconds| now.saturating_add(seconds));
+    let exhausted = header_value(headers, "x-ratelimit-remaining") == Some("0");
+    let rejected = matches!(status, StatusCode::FORBIDDEN | StatusCode::TOO_MANY_REQUESTS);
+    let quota_reset = if exhausted || (rejected && retry_at.is_none()) { rate_limit_reset_header(headers) } else { None };
+    retry_at.max(quota_reset).unwrap_or(0)
+}
+
 pub fn classify(status: StatusCode, headers: &header::HeaderMap, body: &str) -> ApiError {
-    let h = |k: &str| headers.get(k).and_then(|v| v.to_str().ok()).map(str::to_string);
     let message =
         serde_json::from_str::<Value>(body).ok().and_then(|v| v["message"].as_str().map(str::to_string)).unwrap_or_else(|| body.chars().take(200).collect());
-    if let Some(sso) = h("x-github-sso") {
-        if let Some(url) = sso.split("url=").nth(1) {
+    if let Some(sso) = header_value(headers, "x-github-sso") {
+        if let Some((_, url)) = sso.split_once("url=") {
             return ApiError::SsoRequired { url: url.trim().to_string() };
         }
+    }
+    let remaining = header_value(headers, "x-ratelimit-remaining");
+    let rate_limited = status == StatusCode::TOO_MANY_REQUESTS
+        || (status == StatusCode::FORBIDDEN
+            && (remaining == Some("0")
+                || retry_after_seconds(headers).is_some()
+                || (remaining.is_none() && rate_limit_reset_header(headers).is_some())
+                || message.to_ascii_lowercase().contains("rate limit")));
+    if rate_limited {
+        return ApiError::RateLimited { reset_at: rate_limit_reset_at(status, headers, unix_now()) };
     }
     match status {
         StatusCode::UNAUTHORIZED => ApiError::Unauthorized,
         StatusCode::NOT_FOUND => ApiError::NotFound,
-        StatusCode::TOO_MANY_REQUESTS => ApiError::RateLimited { reset_at: h("x-ratelimit-reset").and_then(|s| s.parse().ok()).unwrap_or(0) },
-        StatusCode::FORBIDDEN => {
-            if h("x-ratelimit-remaining").as_deref() == Some("0") || message.to_lowercase().contains("rate limit") {
-                ApiError::RateLimited { reset_at: h("x-ratelimit-reset").and_then(|s| s.parse().ok()).unwrap_or(0) }
-            } else {
-                ApiError::Forbidden(message)
-            }
-        }
+        StatusCode::FORBIDDEN => ApiError::Forbidden(message),
         s => ApiError::Other { status: s.as_u16(), message },
     }
+}
+
+fn incomplete(resource: &str, reason: &str) -> ApiError {
+    ApiError::Other { status: 200, message: format!("Incomplete {resource}: {reason}") }
+}
+
+// Link targets can contain commas, and quoted parameters can contain either delimiter.
+fn split_link_fields(value: &str, separator: char) -> impl Iterator<Item = &str> {
+    let (mut target, mut quoted, mut escaped) = (false, false, false);
+    value.split(move |ch| {
+        if target {
+            target = ch != '>';
+        } else if quoted {
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                quoted = false;
+            }
+        } else {
+            match ch {
+                '<' => target = true,
+                '"' => quoted = true,
+                ch if ch == separator => return true,
+                _ => {}
+            }
+        }
+        false
+    })
+}
+
+fn next_link(headers: &header::HeaderMap, base: &Url) -> Result<Option<Url>> {
+    let mut next = None;
+    for value in headers.get_all(header::LINK) {
+        let invalid_link = || incomplete("repositories", "invalid Link header");
+        let value = value.to_str().map_err(|_| invalid_link())?;
+        for link in split_link_fields(value, ',').map(str::trim).filter(|link| !link.is_empty()) {
+            let (target, params) = link.strip_prefix('<').and_then(|link| link.split_once('>')).ok_or_else(invalid_link)?;
+            let is_next = split_link_fields(params, ';').filter_map(|param| param.split_once('=')).any(|(name, value)| {
+                name.trim().eq_ignore_ascii_case("rel") && value.trim().trim_matches('"').split_ascii_whitespace().any(|rel| rel.eq_ignore_ascii_case("next"))
+            });
+            if is_next {
+                let url = base.join(target).map_err(|_| invalid_link())?;
+                if !github_url(&url) || url.origin() != base.origin() {
+                    return Err(incomplete("repositories", "pagination link changed origin or was outside the HTTPS host allowlist"));
+                }
+                if next.replace(url).is_some() {
+                    return Err(incomplete("repositories", "GitHub returned multiple next links"));
+                }
+            }
+        }
+    }
+    Ok(next)
+}
+
+fn graphql_data(mut response: Value, headers: &header::HeaderMap) -> Result<Value> {
+    let errors = response["errors"].as_array().filter(|errors| !errors.is_empty()).cloned().unwrap_or_default();
+    if !errors.is_empty()
+        && errors.iter().all(|error| {
+            error["type"] == "RATE_LIMITED"
+                || (retry_after_seconds(headers).is_some()
+                    && error["message"].as_str().is_some_and(|message| message.to_ascii_lowercase().contains("rate limit")))
+        })
+    {
+        return Err(ApiError::RateLimited { reset_at: rate_limit_reset_at(StatusCode::OK, headers, unix_now()) });
+    }
+    let mut data = match response.get_mut("data") {
+        Some(data) if data.is_object() => data.take(),
+        _ if !errors.is_empty() => return Err(graphql_error(&errors)),
+        _ => return Err(ApiError::Other { status: 200, message: "GraphQL response is missing data".into() }),
+    };
+    // R-113: only errors confined to nested per-PR check data are tolerated;
+    // anything touching the repository, the PR connection, its page info or
+    // nodes, or without a path, fails the whole request.
+    if errors.iter().any(|error| check_error_path(error).is_none()) {
+        return Err(graphql_error(&errors));
+    }
+    for error in &errors {
+        let Some(path) = check_error_path(error) else { continue };
+        // A checkSuite/workflowRun error only loses rerun metadata; the
+        // check's own state is still present.
+        if path.iter().any(|seg| matches!(seg.as_str(), Some("checkSuite" | "workflowRun"))) {
+            continue;
+        }
+        let Some(at) = path.iter().position(|seg| seg.as_str() == Some("commits")) else { continue };
+        if let Some(pr) = path[..at].iter().try_fold(&mut data, |v, seg| match seg {
+            Value::String(key) => v.get_mut(key.as_str()),
+            Value::Number(n) => n.as_u64().and_then(|i| v.get_mut(i as usize)),
+            _ => None,
+        }) && let Some(pr) = pr.as_object_mut()
+        {
+            pr.insert(CHECKS_UNAVAILABLE.into(), Value::Bool(true));
+        }
+    }
+    Ok(data)
+}
+
+/// The error's path if it lies strictly under per-PR check data.
+fn check_error_path(error: &Value) -> Option<&Vec<Value>> {
+    error["path"].as_array().filter(|path| path.iter().any(|seg| seg.as_str().is_some_and(|seg| CHECK_PATH_SEGMENTS.contains(&seg))))
+}
+
+fn graphql_error(errors: &[Value]) -> ApiError {
+    let message = errors.iter().find_map(|error| error["message"].as_str()).unwrap_or("unknown error");
+    ApiError::Other { status: 200, message: format!("GraphQL error: {message}") }
+}
+
+fn graphql_page<'a>(connection: &'a Value, resource: &str, cursors: &mut HashSet<String>) -> Result<(&'a [Value], Option<String>)> {
+    let nodes = connection["nodes"].as_array().ok_or_else(|| incomplete(resource, "GitHub omitted the page nodes"))?;
+    let next = match connection["pageInfo"]["hasNextPage"].as_bool() {
+        Some(false) => None,
+        Some(true) => {
+            let cursor = connection["pageInfo"]["endCursor"]
+                .as_str()
+                .filter(|cursor| !cursor.is_empty())
+                .ok_or_else(|| incomplete(resource, "GitHub omitted the next cursor"))?;
+            if !cursors.insert(cursor.to_string()) {
+                return Err(incomplete(resource, "GitHub repeated a page cursor"));
+            }
+            Some(cursor.to_string())
+        }
+        None => return Err(incomplete(resource, "GitHub omitted pagination information")),
+    };
+    Ok((nodes, next))
+}
+
+async fn pull_request_pages<F>(owner: &str, repo: &str, mut graphql: impl FnMut(&'static str, Value) -> F) -> Result<Vec<PullRequest>>
+where
+    F: Future<Output = Result<Value>>,
+{
+    let mut out = Vec::new();
+    let mut cursors = HashSet::new();
+    let mut cursor = None;
+    for _ in 0..MAX_PR_PAGES {
+        let data = graphql(PR_QUERY, json!({ "owner": owner, "name": repo, "cursor": cursor })).await?;
+        let (nodes, next) = graphql_page(&data["repository"]["pullRequests"], "pull requests", &mut cursors)?;
+        for node in nodes {
+            let mut pr = parse_pr(node);
+            if pr.checks_state != Some(CheckState::Unknown) {
+                more_checks(pr_rollup(node), &mut pr, &mut graphql).await?;
+            }
+            out.push(pr);
+        }
+        let Some(next) = next else { return Ok(out) };
+        cursor = Some(next);
+    }
+    // R-112: very large repositories (e.g. nixpkgs) keep the most recently
+    // updated PRs instead of failing the whole list.
+    Ok(out)
+}
+
+async fn repository_pages<F>(mut fetch: impl FnMut(String) -> F) -> Result<Vec<Repository>>
+where
+    F: Future<Output = Result<(Url, Option<Url>, Vec<Repository>)>>,
+{
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut path = "/user/repos?per_page=100&sort=pushed&affiliation=owner,collaborator,organization_member".to_string();
+    for _ in 0..MAX_REPOSITORY_PAGES {
+        let (url, next, page) = fetch(path).await?;
+        if !seen.insert(url) {
+            return Err(incomplete("repositories", "GitHub repeated a page URL"));
+        }
+        out.extend(page);
+        let Some(next) = next else { return Ok(out) };
+        if seen.contains(&next) {
+            return Err(incomplete("repositories", "GitHub repeated a page URL"));
+        }
+        path = next.into();
+    }
+    // R-112: large accounts keep the most recently pushed repositories
+    // instead of failing the clone list.
+    Ok(out)
+}
+
+async fn more_checks<F>(rollup: &Value, pr: &mut PullRequest, graphql: &mut impl FnMut(&'static str, Value) -> F) -> Result<()>
+where
+    F: Future<Output = Result<Value>>,
+{
+    if rollup.is_null() {
+        return Ok(());
+    }
+    let label = format!("checks for pull request #{}", pr.number);
+    let mut cursors = HashSet::new();
+    let (_, mut next) = graphql_page(&rollup["contexts"], &label, &mut cursors)?;
+    for _ in 1..MAX_CHECK_PAGES {
+        let Some(cursor) = next else { return Ok(()) };
+        let id = rollup["id"].as_str().ok_or_else(|| incomplete(&label, "GitHub omitted the check rollup ID"))?;
+        let data = graphql(CHECKS_QUERY, json!({ "id": id, "cursor": cursor })).await?;
+        let (nodes, cursor) = graphql_page(&data["node"]["contexts"], &label, &mut cursors)?;
+        pr.checks.extend(parse_checks(nodes));
+        next = cursor;
+    }
+    if next.is_some() {
+        return Err(incomplete(&label, "page limit reached"));
+    }
+    Ok(())
 }
 
 pub fn parse_device_code(v: &Value, status: u16) -> Result<DeviceCode> {
@@ -494,11 +770,14 @@ fn check_state(s: &str) -> CheckState {
     }
 }
 
-pub fn parse_pr(n: &Value) -> PullRequest {
+fn pr_rollup(pr: &Value) -> &Value {
+    &pr["commits"]["nodes"][0]["commit"]["statusCheckRollup"]
+}
+
+fn parse_checks(nodes: &[Value]) -> Vec<Check> {
     let s = |v: &Value| v.as_str().map(str::to_string);
-    let rollup = &n["commits"]["nodes"][0]["commit"]["statusCheckRollup"];
     let mut checks = Vec::new();
-    for c in rollup["contexts"]["nodes"].as_array().into_iter().flatten() {
+    for c in nodes {
         match c["__typename"].as_str() {
             Some("CheckRun") => {
                 let state = match (c["status"].as_str(), c["conclusion"].as_str()) {
@@ -529,7 +808,15 @@ pub fn parse_pr(n: &Value) -> PullRequest {
             _ => {}
         }
     }
+    checks
+}
+
+pub fn parse_pr(n: &Value) -> PullRequest {
+    let s = |v: &Value| v.as_str().map(str::to_string);
+    let rollup = pr_rollup(n);
+    let checks = rollup["contexts"]["nodes"].as_array().map_or_else(Vec::new, |nodes| parse_checks(nodes));
     let head_repo = s(&n["headRepository"]["nameWithOwner"]);
+    let checks_state = if n[CHECKS_UNAVAILABLE] == true { Some(CheckState::Unknown) } else { rollup["state"].as_str().map(check_state) };
     PullRequest {
         number: n["number"].as_u64().unwrap_or(0),
         title: s(&n["title"]).unwrap_or_default(),
@@ -549,7 +836,7 @@ pub fn parse_pr(n: &Value) -> PullRequest {
         is_cross_repository: n["isCrossRepository"].as_bool().unwrap_or(false),
         maintainer_can_modify: n["maintainerCanModify"].as_bool().unwrap_or(false),
         head_oid: s(&n["headRefOid"]),
-        checks_state: rollup["state"].as_str().map(check_state),
+        checks_state,
         checks,
     }
 }
@@ -557,6 +844,306 @@ pub fn parse_pr(n: &Value) -> PullRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn redirects_allow_https_on_the_original_github_origin() {
+        for host in ["github.com", "api.github.com", "uploads.github.com"] {
+            let previous = Url::parse(&format!("https://{host}/old")).unwrap();
+            let next = previous.join("/new").unwrap();
+            assert_eq!(check_redirect(&next, &[previous]), Ok(()));
+        }
+    }
+
+    #[test]
+    fn redirects_reject_downgrades_and_unlisted_destinations() {
+        let previous = [Url::parse(API).unwrap()];
+        for url in [
+            "http://api.github.com/next",
+            "https://evil.com/next",
+            "https://github.com.evil.com/next",
+            "https://avatars.githubusercontent.com/next",
+            "https://api.github.com:8443/next",
+            "https://user@api.github.com/next",
+        ] {
+            assert!(check_redirect(&Url::parse(url).unwrap(), &previous).is_err(), "accepted {url}");
+        }
+    }
+
+    #[test]
+    fn redirects_prevent_cross_host_post_replay() {
+        let origin = Url::parse("https://github.com/login/oauth/access_token").unwrap();
+        let destination = Url::parse("https://api.github.com/next").unwrap();
+        assert!(github_url(&destination));
+        assert_eq!(check_redirect(&destination, &[origin]), Err("GitHub redirect changed origin"));
+    }
+
+    #[test]
+    fn redirects_allow_five_hops() {
+        let previous = vec![Url::parse(API).unwrap(); MAX_REDIRECTS + 1];
+        let next = Url::parse("https://api.github.com/next").unwrap();
+        assert_eq!(check_redirect(&next, &previous[..MAX_REDIRECTS]), Ok(()));
+        assert_eq!(check_redirect(&next, &previous), Err("GitHub redirect limit exceeded"));
+    }
+
+    #[test]
+    fn reads_next_link_from_rest_pagination_headers() {
+        let base = Url::parse("https://api.github.com/user/repos?page=1").unwrap();
+        let mut headers = header::HeaderMap::new();
+        assert_eq!(next_link(&headers, &base).unwrap(), None);
+
+        headers.append(header::LINK, header::HeaderValue::from_static(r#"<https://api.github.com/user/repos?page=1>; rel="prev""#));
+        headers.append(
+            header::LINK,
+            header::HeaderValue::from_static(
+                r#"<?page=2&affiliation=owner,collaborator>; title="contains , ; and \""; rel="alternate next", <?page=3>; rel="last""#,
+            ),
+        );
+        assert_eq!(next_link(&headers, &base).unwrap(), Some(base.join("?page=2&affiliation=owner,collaborator").unwrap()));
+    }
+
+    #[test]
+    fn rejects_unsafe_or_ambiguous_rest_next_links() {
+        let base = Url::parse(API).unwrap();
+        for link in [
+            r#"<http://api.github.com/user/repos?page=2>; rel="next""#,
+            r#"<https://evil.com/user/repos?page=2>; rel="next""#,
+            r#"<https://github.com.evil.com/user/repos?page=2>; rel="next""#,
+            r#"<https://github.com/user/repos?page=2>; rel="next""#,
+            r#"<?page=2>; rel="next", <?page=3>; rel="next""#,
+            r#"<?page=2; rel="next""#,
+        ] {
+            let mut headers = header::HeaderMap::new();
+            headers.insert(header::LINK, header::HeaderValue::from_static(link));
+            assert!(next_link(&headers, &base).is_err(), "accepted {link}");
+        }
+    }
+
+    #[test]
+    fn calculates_retry_after_from_rate_limit_headers() {
+        let now = 1_700_000_000;
+        let mut headers = header::HeaderMap::new();
+        headers.insert(header::RETRY_AFTER, header::HeaderValue::from_static("120"));
+        assert_eq!(rate_limit_reset_at(StatusCode::TOO_MANY_REQUESTS, &headers, now), now + 120);
+
+        let err = classify(StatusCode::FORBIDDEN, &headers, r#"{"message":"Try again later"}"#);
+        assert!(matches!(err, ApiError::RateLimited { .. }));
+        assert!(err.retry_after().is_some_and(|delay| delay > Duration::ZERO && delay <= Duration::from_secs(120)));
+
+        headers.insert("x-ratelimit-remaining", header::HeaderValue::from_static("0"));
+        headers.insert("x-ratelimit-reset", header::HeaderValue::from_static("1700000240"));
+        assert_eq!(rate_limit_reset_at(StatusCode::FORBIDDEN, &headers, now), now + 240);
+        headers.remove(header::RETRY_AFTER);
+        assert_eq!(rate_limit_reset_at(StatusCode::FORBIDDEN, &headers, now), now + 240);
+        headers.remove("x-ratelimit-remaining");
+        assert_eq!(rate_limit_reset_at(StatusCode::TOO_MANY_REQUESTS, &headers, now), now + 240);
+        assert!(matches!(classify(StatusCode::FORBIDDEN, &headers, "{}"), ApiError::RateLimited { reset_at: 1700000240 }));
+    }
+
+    #[test]
+    fn ordinary_forbidden_errors_have_no_retry_delay() {
+        let mut headers = header::HeaderMap::new();
+        let err = classify(StatusCode::FORBIDDEN, &headers, r#"{"message":"Permission denied"}"#);
+        assert_eq!(err.retry_after(), None);
+        assert!(matches!(err, ApiError::Forbidden(message) if message == "Permission denied"));
+
+        headers.insert("x-ratelimit-remaining", header::HeaderValue::from_static("42"));
+        headers.insert("x-ratelimit-reset", header::HeaderValue::from_static("1700000240"));
+        assert!(matches!(classify(StatusCode::FORBIDDEN, &headers, "Permission denied"), ApiError::Forbidden(_)));
+    }
+
+    #[test]
+    fn surfaces_graphql_errors_with_null_or_partial_data() {
+        let pr = json!({"number": 42, "commits": {"nodes": [{"commit": {"statusCheckRollup": null}}]}});
+        for data in [Value::Null, pull_requests_response(vec![pr], None)["data"].clone(), json!({"node": {"contexts": null}})] {
+            let response = json!({"data": data, "errors": [{"message": "Failed to load checks"}]});
+            assert!(matches!(
+                graphql_data(response, &header::HeaderMap::new()),
+                Err(ApiError::Other { status: 200, message }) if message == "GraphQL error: Failed to load checks"
+            ));
+        }
+    }
+
+    #[test]
+    fn graphql_rate_limit_errors_keep_the_retry_deadline() {
+        let mut headers = header::HeaderMap::new();
+        headers.insert("x-ratelimit-remaining", header::HeaderValue::from_static("0"));
+        headers.insert("x-ratelimit-reset", header::HeaderValue::from_static("1700000240"));
+        let response = json!({"data": {"repository": null}, "errors": [{"type": "RATE_LIMITED", "message": "Limit exceeded"}]});
+        assert!(matches!(graphql_data(response, &headers), Err(ApiError::RateLimited { reset_at: 1700000240 })));
+
+        let mut headers = header::HeaderMap::new();
+        headers.insert(header::RETRY_AFTER, header::HeaderValue::from_static("120"));
+        let response = json!({"data": null, "errors": [{"message": "You have exceeded a secondary rate limit."}]});
+        assert!(graphql_data(response, &headers).unwrap_err().retry_after().is_some());
+    }
+
+    #[test]
+    fn graphql_pages_reject_missing_and_repeated_continuations() {
+        let mut cursors = HashSet::new();
+        let no_cursor = json!({"nodes": [], "pageInfo": {"hasNextPage": true, "endCursor": null}});
+        assert!(graphql_page(&no_cursor, "checks", &mut cursors).is_err());
+
+        let page = connection(vec![], Some("next"));
+        assert_eq!(graphql_page(&page, "checks", &mut cursors).unwrap().1.as_deref(), Some("next"));
+        assert!(graphql_page(&page, "checks", &mut cursors).is_err());
+        assert!(graphql_page(&json!({"nodes": []}), "checks", &mut cursors).is_err());
+    }
+
+    fn connection(nodes: Vec<Value>, next: Option<&str>) -> Value {
+        json!({"nodes": nodes, "pageInfo": {"hasNextPage": next.is_some(), "endCursor": next}})
+    }
+
+    fn pull_requests_response(nodes: Vec<Value>, next: Option<&str>) -> Value {
+        json!({"data": {"repository": {"pullRequests": connection(nodes, next)}}})
+    }
+
+    fn graphql_fixture(mut replies: impl Iterator<Item = (Value, Value)>) -> impl FnMut(&'static str, Value) -> std::future::Ready<Result<Value>> {
+        move |query, vars| {
+            let (expected_vars, response) = replies.next().expect("unexpected GraphQL request");
+            let expected_query = if expected_vars.get("id").is_some() { CHECKS_QUERY } else { PR_QUERY };
+            assert_eq!(query, expected_query);
+            assert_eq!(vars, expected_vars);
+            std::future::ready(graphql_data(response, &header::HeaderMap::new()))
+        }
+    }
+
+    #[test]
+    fn pull_requests_can_run_on_the_controller_executor() {
+        fn assert_send(_: impl Send) {}
+        assert_send(GitHub::new(None).pull_requests("o", "r"));
+    }
+
+    fn pr_with_checks(contexts: Value) -> Value {
+        json!({"number": 42, "commits": {"nodes": [{"commit": {"statusCheckRollup": {
+            "id": "rollup-42", "state": "FAILURE", "contexts": contexts
+        }}}]}})
+    }
+
+    #[tokio::test]
+    async fn merges_graphql_pr_and_check_pages_in_order() {
+        let first_checks = (1..=100).map(|n| json!({"__typename": "StatusContext", "context": format!("check-{n}"), "state": "SUCCESS"})).collect();
+        let pr = pr_with_checks(connection(first_checks, Some("check-page-2")));
+        let failed_check = json!({"__typename": "CheckRun", "name": "check-101", "status": "COMPLETED", "conclusion": "FAILURE"});
+        let mut replies = [
+            (json!({"owner": "o", "name": "r", "cursor": null}), pull_requests_response(vec![pr], Some("pr-page-2"))),
+            (json!({"id": "rollup-42", "cursor": "check-page-2"}), json!({"data": {"node": {"contexts": connection(vec![failed_check], None)}}})),
+            (json!({"owner": "o", "name": "r", "cursor": "pr-page-2"}), pull_requests_response(vec![json!({"number": 43})], None)),
+        ]
+        .into_iter();
+
+        let prs = pull_request_pages("o", "r", graphql_fixture(&mut replies)).await.unwrap();
+        assert!(replies.next().is_none());
+        assert_eq!(prs.iter().map(|pr| pr.number).collect::<Vec<_>>(), [42, 43]);
+        assert_eq!(prs[0].checks.len(), 101);
+        assert_eq!(prs[0].checks[0].name, "check-1");
+        assert_eq!(prs[0].checks[100].name, "check-101");
+        assert_eq!(prs[0].checks[100].state, CheckState::Failure);
+        assert!(prs[1].checks.is_empty());
+    }
+
+    #[tokio::test]
+    async fn reports_checks_that_exceed_the_graphql_page_cap() {
+        let pr = pr_with_checks(connection(vec![], Some("1")));
+        let mut replies = vec![(json!({"owner": "o", "name": "r", "cursor": null}), pull_requests_response(vec![pr], None))];
+        replies.extend((1..MAX_CHECK_PAGES).map(|cursor| {
+            (
+                json!({"id": "rollup-42", "cursor": cursor.to_string()}),
+                json!({"data": {"node": {"contexts": connection(vec![], Some(&(cursor + 1).to_string()))}}}),
+            )
+        }));
+        let mut replies = replies.into_iter();
+        let err = pull_request_pages("o", "r", graphql_fixture(&mut replies)).await.unwrap_err();
+        assert!(replies.next().is_none());
+        assert!(matches!(err, ApiError::Other { status: 200, message } if message == "Incomplete checks for pull request #42: page limit reached"));
+    }
+
+    #[tokio::test]
+    async fn truncates_pull_requests_at_the_page_cap() {
+        let mut replies = (0..MAX_PR_PAGES).map(|page| {
+            let cursor = (page > 0).then(|| page.to_string());
+            let pr = json!({"number": page as u64 + 1});
+            (json!({"owner": "o", "name": "r", "cursor": cursor}), pull_requests_response(vec![pr], Some(&(page + 1).to_string())))
+        });
+        let prs = pull_request_pages("o", "r", graphql_fixture(&mut replies)).await.unwrap();
+        assert!(replies.next().is_none());
+        assert_eq!(prs.len(), MAX_PR_PAGES);
+        assert_eq!(prs.last().unwrap().number, MAX_PR_PAGES as u64);
+    }
+
+    #[tokio::test]
+    async fn truncates_repositories_at_the_page_cap() {
+        let repo = |n: usize| Repository {
+            name: format!("r{n}"),
+            full_name: format!("o/r{n}"),
+            owner: RepoOwner { login: "o".into() },
+            private: false,
+            fork: false,
+            clone_url: String::new(),
+            ssh_url: String::new(),
+            html_url: String::new(),
+            default_branch: None,
+            parent: None,
+            description: None,
+            pushed_at: None,
+        };
+        let mut calls = 0;
+        let repos = repository_pages(|_path| {
+            calls += 1;
+            let url = Url::parse(&format!("https://api.github.com/user/repos?page={calls}")).unwrap();
+            let next = url.join(&format!("?page={}", calls + 1)).unwrap();
+            std::future::ready(Ok((url, Some(next), vec![repo(calls)])))
+        })
+        .await
+        .unwrap();
+        assert_eq!(calls, MAX_REPOSITORY_PAGES);
+        assert_eq!(repos.len(), MAX_REPOSITORY_PAGES);
+    }
+
+    #[tokio::test]
+    async fn fine_grained_token_without_checks_keeps_prs_with_unknown_checks() {
+        let denied = pr_with_checks(connection(vec![], Some("more-checks")));
+        let mut denied = denied;
+        denied["commits"]["nodes"][0]["commit"]["statusCheckRollup"] = Value::Null;
+        let readable = json!({"number": 43, "commits": {"nodes": [{"commit": {"statusCheckRollup": {
+            "id": "rollup-43", "state": "SUCCESS", "contexts": connection(vec![
+                json!({"__typename": "CheckRun", "name": "build", "status": "COMPLETED", "conclusion": "SUCCESS", "checkSuite": null})
+            ], None)
+        }}}]}});
+        let mut response = pull_requests_response(vec![denied, readable], None);
+        response["errors"] = json!([
+            {"type": "FORBIDDEN", "message": "Resource not accessible by personal access token",
+             "path": ["repository", "pullRequests", "nodes", 0, "commits", "nodes", 0, "commit", "statusCheckRollup"]},
+            {"type": "FORBIDDEN", "message": "Resource not accessible by personal access token",
+             "path": ["repository", "pullRequests", "nodes", 1, "commits", "nodes", 0, "commit", "statusCheckRollup", "contexts", "nodes", 0, "checkSuite"]}
+        ]);
+        let mut replies = [(json!({"owner": "o", "name": "r", "cursor": null}), response)].into_iter();
+        let prs = pull_request_pages("o", "r", graphql_fixture(&mut replies)).await.unwrap();
+        assert!(replies.next().is_none());
+        assert_eq!(prs.len(), 2);
+        assert_eq!(prs[0].checks_state, Some(CheckState::Unknown), "unreadable checks must never look passing");
+        assert!(prs[0].checks.is_empty());
+        // A checkSuite-only error loses rerun metadata but keeps the check state.
+        assert_eq!(prs[1].checks_state, Some(CheckState::Success));
+        assert_eq!(prs[1].checks[0].workflow_run_id, None);
+    }
+
+    #[test]
+    fn graphql_errors_on_essential_paths_still_fail() {
+        let data = pull_requests_response(vec![json!({"number": 1})], None)["data"].clone();
+        for path in [
+            json!(["repository"]),
+            json!(["repository", "pullRequests"]),
+            json!(["repository", "pullRequests", "pageInfo"]),
+            json!(["repository", "pullRequests", "nodes", 0]),
+            json!(["repository", "pullRequests", "nodes", 0, "title"]),
+            json!([]),
+        ] {
+            let response = json!({"data": data, "errors": [{"message": "boom", "path": path}]});
+            assert!(graphql_data(response, &header::HeaderMap::new()).is_err(), "tolerated {path}");
+        }
+        let response = json!({"data": null, "errors": [{"message": "boom", "path": ["repository", "pullRequests", "nodes", 0, "commits"]}]});
+        assert!(graphql_data(response, &header::HeaderMap::new()).is_err());
+    }
 
     #[test]
     fn parses_pr_nodes() {

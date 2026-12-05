@@ -31,6 +31,14 @@ pub enum Action {
     RecheckGit,
     CheckForUpdates,
     OpenLogsFolder,
+    /// Shows a crash report (§10) in the file manager and marks every listed
+    /// report as seen (R-114).
+    ShowCrashReport {
+        report: PathBuf,
+        all: Vec<PathBuf>,
+    },
+    /// Marks crash reports as seen, so they aren't offered again (R-114).
+    AcknowledgeCrashReports(Vec<PathBuf>),
     /// Reads `user.name`/`user.email` (global and, with a repo open, local).
     LoadGitIdentity,
     SetGitIdentity {
@@ -240,6 +248,12 @@ pub enum Action {
     SignInWithToken(String),
     StartDeviceFlow,
     CancelDeviceFlow,
+    /// The Sign in dialog was closed while a sign-in was running: cancel
+    /// it (token check or Device Flow), so it can't replace the account
+    /// later (R-111).
+    CancelSignIn,
+    /// The Sign in dialog opened: forget the last attempt's error (R-111).
+    ClearSignInError,
     SignOut,
     LoadGitHubRepos,
 
@@ -266,6 +280,12 @@ pub enum Action {
         branch: String,
     },
     RerunFailedChecks(u64),
+    /// F7: which remote's GitHub repo PRs belong to for `repo_id`; `None`
+    /// goes back to the automatic choice (R-42).
+    SetPrBaseRemote {
+        repo_id: RepoId,
+        remote: Option<String>,
+    },
     CreatePullRequest,
 
     // ----------------------------------------------------------- links

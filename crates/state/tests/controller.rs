@@ -379,7 +379,7 @@ fn history_pages_and_search() {
     let s = e.ctrl.snapshot();
     let r = &s.repo.as_ref().unwrap().history.as_ref().unwrap().search.as_ref().unwrap().results;
     assert_eq!(r.len(), 11); // 1, 10..19
-    let first = r[0].1;
+    let first = r.get(0).unwrap().1;
     e.ctrl.send(Action::SelectCommit(Some(first)));
     e.wait("detail", |s| s.repo.as_ref().and_then(|r| r.history.as_ref()).and_then(|h| h.detail.as_ref()).map(|d| d.diff.is_some()).unwrap_or(false));
 }
@@ -2520,4 +2520,342 @@ fn stale_whitespace_hidden_diff_refuses_line_actions() {
     e.idle();
     assert_eq!(e.read("a.txt"), "one  \nTWO\nthree\n");
     assert!(!matches!(e.ctrl.snapshot().repo.as_ref().unwrap().selection.get("a.txt"), Some(FileSel::Lines { .. })));
+}
+
+// ------------------------------------------------------------------
+// Phase 5 wave 5.1.
+
+fn history_of(s: &AppState) -> Option<&HistoryState> {
+    s.repo.as_ref()?.history.as_ref()
+}
+
+/// A repo whose `main` is pushed to a local bare remote with upstream set.
+fn pushed_repo(e: &Env) {
+    add_bare_remote(e);
+    e.write("a.txt", "second\n");
+    e.git(&["commit", "-q", "-am", "second"]);
+    e.git(&["push", "-q", "-u", "origin", "main"]);
+}
+
+// R-82: "Stash and continue" no longer skips the pushed-commit warning:
+// the warning comes first, and its answer is carried through the stash.
+#[test]
+fn stash_and_continue_keeps_the_pushed_warning() {
+    let e = setup(Settings::default());
+    pushed_repo(&e);
+    e.open();
+    e.write("a.txt", "dirty\n");
+    e.refresh();
+    let head = e.git(&["rev-parse", "HEAD"]).trim().to_string();
+    e.ctrl.send(Action::RewordCommit { oid: head, message: "reworded".into() });
+    e.wait("pushed warning", |s| matches!(s.prompt, Some(Prompt::RewritePushed { .. })));
+    e.ctrl.send(Action::ConfirmPrompt { dont_ask_again: false });
+    e.wait("stash offered after the warning", |s| matches!(s.prompt, Some(Prompt::StashBeforeOperation { pushed_confirmed: true, .. })));
+    e.ctrl.send(Action::ConfirmPrompt { dont_ask_again: false });
+    e.wait("reworded", |s| s.repo.as_ref().is_some_and(|r| matches!(r.undo, Some(UndoBanner::Rewrite { .. }))));
+    e.idle();
+    assert!(e.ctrl.snapshot().prompt.is_none(), "no further question");
+    assert_eq!(e.git(&["log", "-1", "--format=%s"]).trim(), "reworded");
+    assert!(e.git(&["stash", "list", "--format=%gs"]).contains("!!gh-rustop<main>"));
+}
+
+// R-83: resetting past a pushed commit warns first; resetting only
+// unpushed commits doesn't.
+#[test]
+fn reset_past_pushed_commits_warns() {
+    let e = setup(Settings::default());
+    pushed_repo(&e);
+    e.write("a.txt", "local\n");
+    e.git(&["commit", "-q", "-am", "local only"]);
+    e.open();
+    let pushed_tip = e.git(&["rev-parse", "HEAD~1"]).trim().to_string();
+    let root = e.git(&["rev-parse", "HEAD~2"]).trim().to_string();
+    e.ctrl.send(Action::ResetToCommit(root.clone()));
+    e.wait("pushed warning", |s| matches!(s.prompt, Some(Prompt::RewritePushed { .. })));
+    e.ctrl.send(Action::DismissPrompt);
+    e.idle();
+    assert_eq!(e.git(&["log", "-1", "--format=%s"]).trim(), "local only", "nothing was reset");
+    // Dropping only the unpushed commit needs no warning.
+    e.ctrl.send(Action::ResetToCommit(pushed_tip.clone()));
+    e.wait("reset", |s| s.repo.as_ref().is_some_and(|r| matches!(r.undo, Some(UndoBanner::Rewrite { .. }))));
+    e.idle();
+    assert_eq!(e.git(&["rev-parse", "HEAD"]).trim(), pushed_tip);
+}
+
+// R-29: changing the query back and forth never mixes in batches from an
+// earlier search.
+#[test]
+fn repeated_searches_do_not_duplicate_results() {
+    let e = setup(Settings::default());
+    for i in 0..30 {
+        e.write("a.txt", &format!("{i}\n"));
+        e.git(&["commit", "-q", "-am", &format!("commit number {i}")]);
+    }
+    e.open();
+    e.ctrl.send(Action::SelectTab(Tab::History));
+    e.wait("page 0", |s| history_of(s).is_some_and(|h| h.pages.pages.contains_key(&0)));
+    for q in ["number 1", "number", "number 1", "numb", "number 1"] {
+        e.ctrl.send(Action::SearchHistory(q.into()));
+    }
+    e.wait("search done", |s| history_of(s).and_then(|h| h.search.as_ref()).is_some_and(|x| x.done && x.query == "number 1"));
+    e.idle();
+    let s = e.ctrl.snapshot();
+    let results = history_of(&s).unwrap().search.as_ref().unwrap().results.to_vec();
+    assert_eq!(results.len(), 11, "{results:?}");
+    let unique: std::collections::HashSet<_> = results.iter().map(|r| r.1).collect();
+    assert_eq!(unique.len(), 11);
+}
+
+// R-118 / R-140: a full walk completes, and page loads still answer while
+// it runs.
+#[test]
+fn walk_all_history_completes_and_pages_still_load() {
+    let e = setup(Settings::default());
+    for i in 0..40 {
+        e.git(&["commit", "-q", "--allow-empty", "-m", &format!("c{i}")]);
+    }
+    e.open();
+    e.ctrl.send(Action::SelectTab(Tab::History));
+    e.wait("page 0", |s| history_of(s).is_some_and(|h| h.pages.pages.contains_key(&0)));
+    e.ctrl.send(Action::WalkAllHistory);
+    e.ctrl.send(Action::WalkAllHistory);
+    e.ctrl.send(Action::LoadHistoryPage(0));
+    e.wait("walked", |s| history_of(s).is_some_and(|h| h.done && !h.walking_all && h.known == 41));
+}
+
+/// A controller on an on-disk database in `home` (R-35 / R-93 tests).
+fn disk_controller(home: &Path, env: &[(String, String)], rt: &tokio::runtime::Runtime) -> Controller {
+    let dirs = AppDirs { config: home.join("cfg"), data: home.join("data"), cache: home.join("cache") };
+    let mut settings = Settings::default();
+    settings.behaviour.fetch_interval_minutes = 0;
+    Controller::start_on(
+        rt.handle().clone(),
+        ControllerConfig {
+            dirs,
+            exe: PathBuf::from("gh-rustop"),
+            settings,
+            settings_error: None,
+            in_memory_db: false,
+            git_env: env.to_vec(),
+            helpers: false,
+            os_integration: false,
+        },
+        Arc::new(|| {}),
+    )
+}
+
+// R-35: an unusable database is reported in a banner (with its path),
+// not silently replaced by an empty one.
+#[test]
+fn unusable_database_is_reported() {
+    let home = tempfile::tempdir().unwrap();
+    let data = home.path().join("data");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("gh-rustop.db"), vec![b'x'; 8192]).unwrap();
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    let ctrl = disk_controller(home.path(), &[], &rt);
+    ctrl.send(Action::Startup);
+    assert!(rt.block_on(ctrl.wait_for(T, |s| s.ready)));
+    let s = ctrl.snapshot();
+    let msg = s.db_error.as_deref().expect("the banner is shown");
+    assert!(msg.contains("gh-rustop.db") && msg.contains("damaged"), "{msg}");
+    // A healthy database shows no banner.
+    let home2 = tempfile::tempdir().unwrap();
+    let ctrl2 = disk_controller(home2.path(), &[], &rt);
+    ctrl2.send(Action::Startup);
+    assert!(rt.block_on(ctrl2.wait_for(T, |s| s.ready)));
+    assert!(ctrl2.snapshot().db_error.is_none());
+}
+
+// R-93: a link passed at launch is handled after the repo list loads, so a
+// known repo is selected instead of being offered for cloning.
+#[test]
+fn launch_link_waits_for_the_repo_list() {
+    let e = setup(Settings::default());
+    e.git(&["remote", "add", "origin", "https://github.com/owner/repo.git"]);
+    let home = e._home.path().join("profile");
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
+    {
+        let first = disk_controller(&home, &e.env, &rt);
+        first.send(Action::Startup);
+        first.send(Action::AddLocalRepo(e.repo.clone()));
+        assert!(rt.block_on(first.wait_for(T, |s| s.repo.as_ref().is_some_and(|r| r.status_loaded))));
+    }
+    let ctrl = disk_controller(&home, &e.env, &rt);
+    ctrl.send(Action::Startup);
+    ctrl.send(Action::HandleLaunchArgs { argv: vec!["x-github-client://openRepo/https://github.com/owner/repo".into()], cwd: "/".into() });
+    assert!(rt.block_on(ctrl.wait_for(T, |s| s.repo.as_ref().is_some_and(|r| r.paths.workdir == e.repo))), "the known repo is selected");
+    rt.block_on(ctrl.flush());
+    assert!(ctrl.snapshot().clone.is_none(), "no clone dialog for a known repo");
+}
+
+// R-95: the background fetch on select runs once the remotes are known,
+// and its result is kept per repo across switches.
+#[test]
+fn select_fetches_after_refs_and_keeps_schedule_per_repo() {
+    let e = setup(Settings::default());
+    pushed_repo(&e);
+    e.open();
+    e.wait("fetched on select", |s| s.repo.as_ref().is_some_and(|r| r.last_fetch.is_some()));
+    let first_fetch = e.ctrl.snapshot().repo.as_ref().unwrap().last_fetch;
+    e.idle();
+    let other = e._home.path().join("other");
+    std::fs::create_dir_all(&other).unwrap();
+    git(&e.env, &other, &["init", "-q"]);
+    e.ctrl.send(Action::AddLocalRepo(other.clone()));
+    e.wait("other selected", |s| s.repo.as_ref().is_some_and(|r| r.paths.workdir.ends_with("other")));
+    let id = e.ctrl.snapshot().repos.iter().find(|r| r.record.path == e.repo).unwrap().record.id;
+    e.ctrl.send(Action::SelectRepo(id));
+    e.wait("back", |s| s.repo.as_ref().is_some_and(|r| r.paths.workdir == e.repo && !r.branches.is_empty()));
+    e.idle();
+    // Not fetched again straight away: the earlier fetch is remembered.
+    assert_eq!(e.ctrl.snapshot().repo.as_ref().unwrap().last_fetch, first_fetch);
+}
+
+// R-105: a link's file opens only after its branch checkout finished, and
+// not at all when the checkout fails.
+#[test]
+fn link_file_opens_only_after_a_successful_checkout() {
+    let mut s = Settings::default();
+    s.behaviour.switch_changes = store::settings::SwitchChanges::Bring;
+    let e = setup(s);
+    e.git(&["remote", "add", "origin", "https://github.com/Owner/Repo.git"]);
+    e.git(&["branch", "feature"]);
+    // `blocked` changes a.txt, so carrying local edits of a.txt there fails.
+    e.git(&["checkout", "-q", "-b", "blocked"]);
+    e.write("a.txt", "one\ntwo\nthree\nblocked\n");
+    e.git(&["commit", "-q", "-am", "blocked"]);
+    e.git(&["checkout", "-q", "main"]);
+    e.write("a.txt", "local edit\n");
+    e.write("z.txt", "new file\n");
+    e.open();
+    e.wait("changes loaded", |s| s.repo.as_ref().is_some_and(|r| r.status.files.len() == 2));
+    let selected = |e: &Env| e.ctrl.snapshot().repo.as_ref().and_then(|r| r.selected_file.clone());
+    let before = selected(&e);
+    assert_ne!(before.as_deref(), Some("z.txt"));
+
+    // Fails: the file isn't opened.
+    e.ctrl.send(Action::OpenLink("https://github.com/owner/repo/blob/blocked/z.txt".into()));
+    e.wait("switch refused", |s| s.errors.iter().any(|x| x.title == "Couldn't switch branches"));
+    e.idle();
+    let s = e.ctrl.snapshot();
+    assert_eq!(s.repo.as_ref().unwrap().current_branch(), Some("main"));
+    assert_eq!(selected(&e), before, "the link's file opened although the checkout failed");
+
+    // Succeeds: opened once on the new branch.
+    e.ctrl.send(Action::OpenLink("https://github.com/owner/repo/blob/feature/z.txt".into()));
+    e.wait("on feature with the file open", |s| {
+        s.repo.as_ref().is_some_and(|r| r.current_branch() == Some("feature") && r.selected_file.as_deref() == Some("z.txt"))
+    });
+    assert_eq!(e.git(&["symbolic-ref", "--short", "HEAD"]).trim(), "feature");
+}
+
+// ------------------------------------------------------------------
+// Phase 5 cross-model review fixes.
+
+// R-83: the rewrite-pushed warning is about the branch it was asked on;
+// confirming it after another branch was checked out changes nothing.
+#[test]
+fn rewrite_warning_is_refused_after_a_branch_switch() {
+    let e = setup(Settings::default());
+    pushed_repo(&e);
+    e.git(&["branch", "other"]);
+    e.write("a.txt", "local\n");
+    e.git(&["commit", "-q", "-am", "local only"]);
+    e.open();
+    let root = e.git(&["rev-parse", "HEAD~2"]).trim().to_string();
+    let main_tip = e.git(&["rev-parse", "main"]).trim().to_string();
+    let other_tip = e.git(&["rev-parse", "other"]).trim().to_string();
+    e.ctrl.send(Action::ResetToCommit(root));
+    e.wait("pushed warning", |s| matches!(s.prompt, Some(Prompt::RewritePushed { .. })));
+    e.git(&["checkout", "-q", "other"]);
+    e.refresh();
+    e.wait("other checked out", |s| s.repo.as_ref().is_some_and(|r| r.current_branch() == Some("other")));
+    assert!(matches!(e.ctrl.snapshot().prompt, Some(Prompt::RewritePushed { branch: Some(ref b), .. }) if b == "main"));
+    e.ctrl.send(Action::ConfirmPrompt { dont_ask_again: false });
+    e.wait("refused", |s| s.errors.iter().any(|x| x.title == "Couldn't rewrite the branch"));
+    e.idle();
+    assert_eq!(e.git(&["rev-parse", "main"]).trim(), main_tip);
+    assert_eq!(e.git(&["rev-parse", "other"]).trim(), other_tip);
+}
+
+// R-83: a reset queued behind a branch switch never resets the branch the
+// switch checked out.
+#[test]
+fn reset_queued_behind_a_switch_refuses_the_new_branch() {
+    let e = setup(Settings::default());
+    e.write("a.txt", "second\n");
+    e.git(&["commit", "-q", "-am", "second"]);
+    e.git(&["branch", "other"]);
+    e.open();
+    let target = e.git(&["rev-parse", "HEAD~1"]).trim().to_string();
+    let tip = e.git(&["rev-parse", "HEAD"]).trim().to_string();
+    // Both are handled before the switch runs, so the reset still sees main.
+    e.ctrl.send(Action::SwitchBranch("other".into()));
+    e.ctrl.send(Action::ResetToCommit(target));
+    e.wait("refused", |s| s.errors.iter().any(|x| x.title == "Couldn't reset" && x.message.contains("main is no longer checked out")));
+    e.idle();
+    assert_eq!(e.git(&["symbolic-ref", "--short", "HEAD"]).trim(), "other");
+    assert_eq!(e.git(&["rev-parse", "other"]).trim(), tip, "the new branch was reset");
+    assert_eq!(e.git(&["rev-parse", "main"]).trim(), tip);
+}
+
+// R-105: of two overlapping links, the first one's checkout never opens
+// the second one's file (here the second's checkout fails, so no link
+// file opens at all).
+#[test]
+fn overlapping_links_open_only_their_own_file() {
+    let mut s = Settings::default();
+    s.behaviour.switch_changes = store::settings::SwitchChanges::Bring;
+    let e = setup(s);
+    e.git(&["remote", "add", "origin", "https://github.com/Owner/Repo.git"]);
+    e.git(&["branch", "feature"]);
+    // `blocked` changes a.txt, so carrying local edits of a.txt there fails.
+    e.git(&["checkout", "-q", "-b", "blocked"]);
+    e.write("a.txt", "one\ntwo\nthree\nblocked\n");
+    e.git(&["commit", "-q", "-am", "blocked"]);
+    e.git(&["checkout", "-q", "main"]);
+    e.write("a.txt", "local edit\n");
+    e.write("y.txt", "new file\n");
+    e.write("z.txt", "new file\n");
+    e.open();
+    e.wait("changes loaded", |s| s.repo.as_ref().is_some_and(|r| r.status.files.len() == 3));
+    let selected = |e: &Env| e.ctrl.snapshot().repo.as_ref().and_then(|r| r.selected_file.clone());
+    assert_ne!(selected(&e).as_deref(), Some("y.txt"));
+    e.ctrl.send(Action::OpenLink("https://github.com/owner/repo/blob/feature/z.txt".into()));
+    e.ctrl.send(Action::OpenLink("https://github.com/owner/repo/blob/blocked/y.txt".into()));
+    e.wait("second switch refused", |s| s.errors.iter().any(|x| x.title == "Couldn't switch branches"));
+    e.idle();
+    assert_eq!(e.git(&["symbolic-ref", "--short", "HEAD"]).trim(), "feature");
+    assert_ne!(selected(&e).as_deref(), Some("y.txt"), "the second link's file opened on the first link's branch");
+}
+
+// R-105: after a switch that left the changes behind, the link's file is
+// clean on the new branch, so it opens in the editor rather than in a
+// stale Changes entry.
+#[cfg(unix)]
+#[test]
+fn link_file_after_leaving_changes_opens_in_the_editor() {
+    let mut s = Settings::default();
+    s.behaviour.switch_changes = store::settings::SwitchChanges::Leave;
+    let e = setup_with(s, false, |s, home| {
+        let script = home.join("record-editor");
+        write_executable(&script, "#!/bin/sh\nprintf '%s\\n' \"$1\" >> \"$(dirname \"$0\")/opened\"\n");
+        s.integrations.editor = Some("custom".into());
+        s.integrations.editor_command = Some(script.to_string_lossy().into_owned());
+    });
+    e.git(&["remote", "add", "origin", "https://github.com/Owner/Repo.git"]);
+    e.git(&["branch", "feature"]);
+    e.write("a.txt", "local edit\n");
+    e.open();
+    e.wait("changes loaded", |s| s.repo.as_ref().is_some_and(|r| r.status.files.len() == 1));
+    e.ctrl.send(Action::SelectFile(None));
+    e.ctrl.send(Action::OpenLink("https://github.com/owner/repo/blob/feature/a.txt".into()));
+    let opened = e._home.path().join("opened");
+    wait_for_path(&opened);
+    e.idle();
+    assert_eq!(e.git(&["symbolic-ref", "--short", "HEAD"]).trim(), "feature");
+    assert!(std::fs::read_to_string(&opened).unwrap().trim_end().ends_with("a.txt"));
+    let s = e.ctrl.snapshot();
+    assert_ne!(s.repo.as_ref().unwrap().selected_file.as_deref(), Some("a.txt"), "opened a stale Changes entry");
 }

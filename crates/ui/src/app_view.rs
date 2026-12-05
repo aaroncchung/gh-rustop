@@ -47,6 +47,9 @@ pub struct AppView {
     pub diff_split: bool,
     pub changes_scroll: UniformListScrollHandle,
     pub history_scroll: UniformListScrollHandle,
+    /// R-118: `End` was pressed for this history generation; `true` once
+    /// the walk is done and the last row's page was requested.
+    pub history_end_pending: Option<(u64, bool)>,
     pub diff_scroll: UniformListScrollHandle,
     /// Gutter drag: (first line, select or unselect).
     pub drag_anchor: Option<(usize, bool)>,
@@ -204,6 +207,7 @@ impl AppView {
             diff_split,
             changes_scroll: UniformListScrollHandle::new(),
             history_scroll: UniformListScrollHandle::new(),
+            history_end_pending: None,
             diff_scroll: UniformListScrollHandle::new(),
             drag_anchor: None,
             drag_last: None,
@@ -248,7 +252,10 @@ impl AppView {
             self.modal_repo = None;
             self.focus.focus(window);
         }
-        if old.account.user.is_none() && self.state.account.user.is_some() && matches!(self.modal, Modal::SignIn) {
+        // R-111: close Sign in once a sign-in succeeds, including one that
+        // replaces the account already signed in.
+        let signed_in = old.account.signed_in_gen != self.state.account.signed_in_gen || old.account.user.is_none() && self.state.account.user.is_some();
+        if signed_in && matches!(self.modal, Modal::SignIn) {
             self.close_modal(window, cx);
         }
         if old.identity != self.state.identity && matches!(self.modal, Modal::Settings) {
@@ -257,6 +264,27 @@ impl AppView {
                 let e = id.repo_email.or(id.global_email).unwrap_or_default();
                 self.field_a.update(cx, |s, cx| s.set_value(n, window, cx));
                 self.field_c.update(cx, |s, cx| s.set_value(e, window, cx));
+            }
+        }
+        // R-118: `End` is waiting for the full walk and then for the last
+        // row's page; jump (scroll and request the page) once the walk is
+        // done and select the last commit once its row has loaded. Forget it
+        // if the history was replaced (new HEAD, other repo).
+        if let Some(pending) = self.history_end_pending {
+            let seen = self.state.repo.as_ref().and_then(|r| r.history.as_ref()).map(|h| {
+                let n = h.known.max(h.walk.known());
+                crate::history::EndSeen {
+                    generation: h.generation,
+                    searching: h.search.is_some(),
+                    walked: h.done && !h.walking_all,
+                    last_row_loaded: n > 0 && self.history_row_loaded(n - 1),
+                }
+            });
+            match crate::history::end_step(pending, seen) {
+                crate::history::EndStep::Wait => {}
+                crate::history::EndStep::Forget => self.history_end_pending = None,
+                crate::history::EndStep::Jump if self.state.tab == Tab::History => self.move_history_selection(i64::MAX),
+                crate::history::EndStep::Jump => self.history_end_pending = None,
             }
         }
         if old.settings.diffs.layout != self.state.settings.diffs.layout {
@@ -609,6 +637,10 @@ impl AppView {
                     .child(div().flex_1().child(msg))
                     .child(Button::new("recheck-git").xsmall().label("Check again").on_click(cx.listener(|this, _, _, _| this.send(Action::RecheckGit)))),
             );
+        }
+        if let Some(e) = &s.db_error {
+            // R-35: persistent (no dismiss): nothing from this session is kept.
+            col = col.child(banner("db-error".into(), t.danger.opacity(0.18)).child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child(e.clone())));
         }
         if let Some(e) = &s.settings_error {
             col =

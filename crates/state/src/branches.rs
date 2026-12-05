@@ -22,13 +22,16 @@ impl Engine {
     }
 
     /// Switches branch, asking about uncommitted changes (F4).
-    pub fn switch_to(&mut self, target: SwitchTarget, bring: Option<bool>) {
-        let Some(r) = self.repo() else { return };
+    pub fn switch_to(&mut self, target: SwitchTarget, bring: Option<bool>) -> CheckoutStart {
+        let Some(r) = self.repo() else { return CheckoutStart::Refused };
         if r.conflicts.is_some() {
             self.error_text("Couldn't switch branches", "Finish or abort the operation in progress first.", None);
-            return;
+            return CheckoutStart::Refused;
         }
         let current = r.current_branch().map(String::from);
+        // R-105: the link this switch is for, if any, so its completion opens
+        // only that link's file.
+        let link = self.current_link(r.id);
         // Resolve a plain branch name: local, or a remote branch to track.
         let target = match target {
             SwitchTarget::Branch(name) if !r.branches.iter().any(|b| !b.is_remote && b.name == name) => {
@@ -48,7 +51,7 @@ impl Engine {
         };
         if let SwitchTarget::Branch(b) = &target {
             if Some(b) == current.as_ref() {
-                return;
+                return CheckoutStart::AlreadyOn;
             }
         }
         let dirty = self.has_changes();
@@ -59,14 +62,14 @@ impl Engine {
                 SwitchChanges::Leave if current.is_some() => false,
                 SwitchChanges::Bring => true,
                 _ => {
-                    self.set_prompt(Prompt::SwitchWithChanges { target }, Some(r.id));
-                    return;
+                    self.set_prompt(Prompt::SwitchWithChanges { target, link }, Some(r.id));
+                    return CheckoutStart::Queued;
                 }
             },
         };
         if !bring && current.is_none() {
             self.error_text("Couldn't leave the changes", "Changes can only be left on a branch, not on a detached HEAD.", None);
-            return;
+            return CheckoutStart::Refused;
         }
         let leave_on = if bring { None } else { current.clone() };
         let target2 = target.clone();
@@ -114,22 +117,34 @@ impl Engine {
                 }
                 r
             },
-            move |e, repo_id, r| match r {
-                Ok(Some((out, b))) => e.after_rewrite(repo_id, Ok((out, b)), "Cherry-picked the commits", "Couldn't cherry-pick"),
-                Ok(None) => {
-                    if matches!(target, SwitchTarget::Detached(_)) && e.is_current(repo_id) {
-                        e.toast("You're not on a branch now (detached HEAD). Create a branch to keep new commits.");
+            move |e, repo_id, r| {
+                // R-105: a link's file opens only once its checkout worked.
+                let link_file = e.take_link_file(repo_id, link);
+                match r {
+                    Ok(Some((out, b))) => e.after_rewrite(repo_id, Ok((out, b)), "Cherry-picked the commits", "Couldn't cherry-pick"),
+                    Ok(None) => {
+                        if matches!(target, SwitchTarget::Detached(_)) && e.is_current(repo_id) {
+                            e.toast("You're not on a branch now (detached HEAD). Create a branch to keep new commits.");
+                        }
+                        if let Some(fp) = link_file.filter(|_| matches!(target, SwitchTarget::Branch(_) | SwitchTarget::Track(..))) {
+                            // R-105: the status read before the switch is stale.
+                            // Changes left behind went with the old branch, so
+                            // the file is clean here; brought changes are still
+                            // changed.
+                            e.open_link_file(repo_id, fp, bring);
+                        }
                     }
-                }
-                Err(err) if err.kind == GitErrorKind::MergeConflict => {
-                    if e.is_current(repo_id) {
-                        e.load_backups();
-                        e.toast("There are conflicts to resolve");
+                    Err(err) if err.kind == GitErrorKind::MergeConflict => {
+                        if e.is_current(repo_id) {
+                            e.load_backups();
+                            e.toast("There are conflicts to resolve");
+                        }
                     }
+                    Err(err) => e.repo_error(repo_id, "Couldn't switch branches", &err),
                 }
-                Err(err) => e.repo_error(repo_id, "Couldn't switch branches", &err),
             },
         );
+        CheckoutStart::Queued
     }
 
     /// The default branch to base new branches on: `<remote>/HEAD`'s target
@@ -476,21 +491,38 @@ impl Engine {
         }
         let Some((p, prompt_repo)) = self.take_prompt() else { return };
         match p {
-            Prompt::StashBeforeOperation { then, .. } => {
+            Prompt::StashBeforeOperation { then, pushed_confirmed, .. } => {
                 let Some(branch) = self.repo().and_then(|r| r.current_branch()).map(String::from) else {
                     self.error_text("Couldn't stash", "Stashing needs a branch to be checked out.", None);
                     return;
                 };
                 let head_oid = self.repo().and_then(|r| r.head.as_ref()).and_then(|h| h.oid()).map(String::from);
-                self.stash_then(branch, head_oid, *then);
+                self.stash_then(branch, head_oid, *then, pushed_confirmed);
             }
-            Prompt::RewritePushed { then } => {
+            Prompt::RewritePushed { then, branch } => {
+                // R-83: the warning was about the branch checked out when it
+                // was asked. Never apply it to another one.
+                let live = self.repo().and_then(|r| r.current_branch()).map(String::from);
+                if live != branch {
+                    self.error_text(
+                        "Couldn't rewrite the branch",
+                        &format!(
+                            "The checked-out branch changed from {} to {} while the warning was open, so nothing was changed. Try again.",
+                            branch.as_deref().unwrap_or("a detached HEAD"),
+                            live.as_deref().unwrap_or("a detached HEAD")
+                        ),
+                        None,
+                    );
+                    return;
+                }
                 if dont_ask_again {
                     if let Some(id) = prompt_repo {
                         let _ = self.store.set_answer(id, "rewrite_pushed", Some("dont_warn"));
                     }
                 }
-                self.run_confirmed(*then);
+                // Only the pushed warning is answered: a dirty tree still
+                // gets "Stash and continue" (R-82).
+                self.run_with_confirmations(*then, false, true);
             }
             Prompt::DiscardWithoutBackup { paths, .. } => self.discard_files(paths, false),
             Prompt::AddUpstream { repo_id, url } => self.add_upstream_remote(repo_id, url),
@@ -499,10 +531,14 @@ impl Engine {
         }
     }
 
-    pub fn run_confirmed(&mut self, a: Action) {
-        self.confirmed = true;
+    /// Re-runs `a` with the questions the user has answered for it: `clean`
+    /// for "Stash and continue" (F5) and `pushed` for the rewrite-pushed
+    /// warning (F6). Kept apart so neither answer skips the other (R-82).
+    pub fn run_with_confirmations(&mut self, a: Action, clean: bool, pushed: bool) {
+        let prev = (self.confirmed, self.pushed_confirmed);
+        (self.confirmed, self.pushed_confirmed) = (clean, pushed);
         self.handle(a);
-        self.confirmed = false;
+        (self.confirmed, self.pushed_confirmed) = prev;
     }
 
     /// "Stash and continue" (R-157): queues the confirmed operation now,
@@ -515,7 +551,7 @@ impl Engine {
     /// The stash is only made while HEAD is still on `branch` at `head_oid`
     /// (what the user confirmed): a switch meanwhile would stash another
     /// branch's changes under this branch's name and run the operation there.
-    fn stash_then(&mut self, branch: String, head_oid: Option<String>, then: Action) {
+    fn stash_then(&mut self, branch: String, head_oid: Option<String>, then: Action, pushed_confirmed: bool) {
         self.pre_op = Some(Box::new(move |ctx| {
             Box::pin(async move {
                 let live_ref = commit::head_symref(&ctx.runner, ctx.wd()).await?;
@@ -532,7 +568,7 @@ impl Engine {
                     .map_err(|e| GitError::new(e.kind, format!("Couldn't stash the changes first: {}", e.message)))
             })
         }));
-        self.run_confirmed(then);
+        self.run_with_confirmations(then, true, pushed_confirmed);
         // Not consumed: the operation refused before queueing anything, so
         // nothing was stashed either.
         self.pre_op = None;

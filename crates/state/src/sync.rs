@@ -1,7 +1,6 @@
 //! Fetch, pull, push, force push and publish (F4).
 
 use std::path::Path;
-use std::time::Instant;
 
 use gh_rustop_git::backup::BackedUpRef;
 use gh_rustop_git::errors::{GitError, GitErrorKind, SuggestedFix};
@@ -81,13 +80,8 @@ impl Engine {
                 Ok(())
             },
             move |e, repo_id, r| {
-                if let Some(rs) = e.repo_mut_if(repo_id) {
-                    rs.last_fetch = Some(Instant::now());
-                    match &r {
-                        Ok(()) => rs.fetch_failures = 0,
-                        Err(_) => rs.fetch_failures += 1,
-                    }
-                }
+                // R-95: per repo, kept across switches, so back-off holds.
+                e.record_fetch(repo_id, r.is_ok());
                 match r {
                     Ok(()) => {
                         if e.is_current(repo_id) {
@@ -213,8 +207,9 @@ impl Engine {
                 }
                 match r {
                     Ok(()) => {
-                        if let Some(rs) = e.repo_mut_if(repo_id) {
-                            rs.last_fetch = Some(Instant::now());
+                        // A pull fetched too.
+                        e.record_fetch(repo_id, true);
+                        if e.is_current(repo_id) {
                             e.refresh_pull_requests(false);
                         }
                     }

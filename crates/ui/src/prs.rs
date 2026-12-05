@@ -6,9 +6,10 @@ use gh_rustop_state::gh::{CheckState, PullRequest};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::button::{Button, ButtonVariants};
+use gpui_component::menu::{DropdownMenu, PopupMenuItem};
 use gpui_component::{ActiveTheme, Disableable, Sizable, h_flex, v_flex};
 
-use crate::app_view::AppView;
+use crate::app_view::{AppView, on_menu};
 use crate::dialogs::Modal;
 
 pub fn check_glyph(s: CheckState, cx: &App) -> (&'static str, Hsla) {
@@ -18,6 +19,7 @@ pub fn check_glyph(s: CheckState, cx: &App) -> (&'static str, Hsla) {
         CheckState::Failure | CheckState::Error => ("✕", t.danger),
         CheckState::Pending => ("●", t.warning),
         CheckState::Neutral | CheckState::Skipped => ("–", t.muted_foreground),
+        CheckState::Unknown => ("?", t.muted_foreground),
     }
 }
 
@@ -26,6 +28,8 @@ pub fn checks_badge(pr: &PullRequest, cx: &App) -> (String, Hsla) {
     let t = cx.theme().clone();
     match pr.checks_state {
         None => (String::new(), t.muted_foreground),
+        // R-113: the token could not read this PR's checks.
+        Some(CheckState::Unknown) => ("? checks unavailable".into(), t.muted_foreground),
         Some(s) => {
             let (g, c) = check_glyph(s, cx);
             let failed = pr.checks.iter().filter(|c| matches!(c.state, CheckState::Failure | CheckState::Error)).count();
@@ -42,6 +46,27 @@ impl AppView {
         let prs = r.prs.clone();
         let signed_in = self.state.account.user.is_some();
         let current_pr = r.pr_for_current_branch().map(|p| p.number);
+        // F7 / R-42: pick which GitHub remote's PRs to show when there's a
+        // choice; "Automatic" uses the fork parent or origin.
+        let gh_remotes: Vec<String> = r.github_remotes().iter().map(|x| x.name.clone()).collect();
+        let repo_id = r.id;
+        let base_override = prs.base_override.clone();
+        let base_picker = (signed_in && gh_remotes.len() > 1).then(|| {
+            let view = cx.entity().downgrade();
+            let label = match &base_override {
+                Some(name) => format!("Base: {name}"),
+                None => "Base: automatic".to_string(),
+            };
+            Button::new("pr-base").ghost().xsmall().label(label).tooltip("Which remote's pull requests to show").dropdown_menu(move |menu, _, _| {
+                let pick = |remote: Option<String>| on_menu(&view, move |v, _, _| v.send(Action::SetPrBaseRemote { repo_id, remote: remote.clone() }));
+                let mut menu = menu.item(PopupMenuItem::new("Automatic").checked(base_override.is_none()).on_click(pick(None)));
+                for name in &gh_remotes {
+                    menu =
+                        menu.item(PopupMenuItem::new(name.clone()).checked(base_override.as_deref() == Some(name.as_str())).on_click(pick(Some(name.clone()))));
+                }
+                menu
+            })
+        });
         let header = h_flex()
             .px_3()
             .py_2()
@@ -61,6 +86,7 @@ impl AppView {
                     format!("updated {}m ago", s / 60)
                 }))
             })
+            .children(base_picker)
             .child(
                 Button::new("pr-refresh")
                     .ghost()

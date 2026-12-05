@@ -58,6 +58,12 @@ impl AppView {
         Some(RowData { oid: row.id, summary: page.summary(row).to_string(), author, time: row.time, merge: row.parent_count > 1 })
     }
 
+    /// Whether row `i`'s page has loaded (R-118).
+    pub(crate) fn history_row_loaded(&self, i: usize) -> bool {
+        let Some(h) = self.repo().and_then(|r| r.history.as_ref()) else { return false };
+        self.walk_index(i).is_some_and(|wi| h.pages.pages.get(&(wi / PAGE_SIZE)).is_some_and(|p| p.rows.len() > wi % PAGE_SIZE))
+    }
+
     fn request_page_for(&self, i: usize) {
         let Some(h) = self.repo().and_then(|r| r.history.as_ref()) else {
             self.send(Action::LoadHistoryPage(0));
@@ -71,20 +77,47 @@ impl AppView {
     }
 
     pub fn move_history_selection(&mut self, delta: i64) {
+        // R-118: `End` walks the whole history first (in the background);
+        // the jump to the last commit happens once it's done.
+        if delta == i64::MAX {
+            if let Some(h) = self.repo().and_then(|r| r.history.as_ref()).filter(|h| h.search.is_none() && !h.done) {
+                self.history_end_pending = Some((h.generation, false));
+                self.send(Action::WalkAllHistory);
+                return;
+            }
+        }
+        // Any other move (or an End that can finish now) replaces a pending End.
+        self.history_end_pending = None;
         let (n, _) = self.history_rows();
         if n == 0 {
             return;
         }
-        let sel = self.repo().and_then(|r| r.history.as_ref()).and_then(|h| h.selected);
-        let cur = sel.and_then(|s| (0..n).find(|i| self.row_data(*i).map(|r| r.oid) == Some(s)));
-        let next = match cur {
-            None => 0,
-            Some(i) => (i as i64).saturating_add(delta).clamp(0, n as i64 - 1) as usize,
+        let next = match delta {
+            // Home/End: no need to find the current row (a scan over every
+            // walked commit once End has loaded them all).
+            i64::MIN => 0,
+            i64::MAX => n - 1,
+            _ => {
+                let sel = self.repo().and_then(|r| r.history.as_ref()).and_then(|h| h.selected);
+                let cur = sel.and_then(|s| (0..n).find(|i| self.row_data(*i).map(|r| r.oid) == Some(s)));
+                match cur {
+                    None => 0,
+                    Some(i) => (i as i64).saturating_add(delta).clamp(0, n as i64 - 1) as usize,
+                }
+            }
         };
         self.history_scroll.scroll_to_item(next, ScrollStrategy::Top);
         match self.row_data(next) {
             Some(r) => self.send(Action::SelectCommit(Some(r.oid))),
-            None => self.request_page_for(next),
+            None => {
+                // R-118: End selects the last commit once its page arrives.
+                if delta == i64::MAX
+                    && let Some(h) = self.repo().and_then(|r| r.history.as_ref()).filter(|h| h.search.is_none())
+                {
+                    self.history_end_pending = Some((h.generation, true));
+                }
+                self.request_page_for(next)
+            }
         }
     }
 
@@ -410,5 +443,67 @@ impl AppView {
                 ),
             )
             .into_any_element()
+    }
+}
+
+/// What the history looks like to a pending `End` (R-118).
+pub(crate) struct EndSeen {
+    pub generation: u64,
+    pub searching: bool,
+    /// The whole history has been walked.
+    pub walked: bool,
+    pub last_row_loaded: bool,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum EndStep {
+    /// Keep waiting for the walk or the last row's page.
+    Wait,
+    /// The history was replaced (new HEAD, other repo) or a search started.
+    Forget,
+    /// Scroll to the end, and select the last row if loaded (else request
+    /// its page and wait for it).
+    Jump,
+}
+
+/// R-118: `End` stays pending until the walk is done *and* the last row is
+/// loaded, so one press both scrolls to the bottom and selects the last
+/// commit. `pending` is (generation, last page already requested).
+pub(crate) fn end_step(pending: (u64, bool), seen: Option<EndSeen>) -> EndStep {
+    let (generation, page_requested) = pending;
+    match seen {
+        Some(h) if h.generation == generation && !h.searching => {
+            if h.walked && (h.last_row_loaded || !page_requested) {
+                EndStep::Jump
+            } else {
+                EndStep::Wait
+            }
+        }
+        _ => EndStep::Forget,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn seen(generation: u64, walked: bool, last_row_loaded: bool) -> Option<EndSeen> {
+        Some(EndSeen { generation, searching: false, walked, last_row_loaded })
+    }
+
+    #[::core::prelude::v1::test]
+    fn end_waits_for_the_walk_and_then_the_last_page() {
+        // Still walking.
+        assert_eq!(end_step((1, false), seen(1, false, false)), EndStep::Wait);
+        // Walked: jump (scroll, request the last page).
+        assert_eq!(end_step((1, false), seen(1, true, false)), EndStep::Jump);
+        // Page requested and not loaded yet: keep waiting rather than drop it.
+        assert_eq!(end_step((1, true), seen(1, true, false)), EndStep::Wait);
+        // Loaded: jump again, which selects the last commit.
+        assert_eq!(end_step((1, true), seen(1, true, true)), EndStep::Jump);
+        // Replaced history, a search, or no history: forget it.
+        assert_eq!(end_step((1, true), seen(2, true, true)), EndStep::Forget);
+        assert_eq!(end_step((1, false), Some(EndSeen { generation: 1, searching: true, walked: true, last_row_loaded: true })), EndStep::Forget);
+        assert_eq!(end_step((1, false), None), EndStep::Forget);
     }
 }

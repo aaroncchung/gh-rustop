@@ -14,6 +14,22 @@ use tracing_subscriber::fmt::MakeWriter;
 
 const MAX_BYTES: u64 = 5 * 1024 * 1024;
 const KEEP_FILES: usize = 5;
+/// The most one event may write (R-136): a huge event (a whole Git output,
+/// say) is cut so a single line can't blow past the rotation size.
+const MAX_EVENT_BYTES: usize = 16 * 1024;
+
+/// Cuts `line` to at most [`MAX_EVENT_BYTES`] (on a char boundary), noting
+/// how much was dropped, and keeps it newline-terminated.
+fn truncate_event(line: String) -> String {
+    if line.len() <= MAX_EVENT_BYTES {
+        return line;
+    }
+    let mut cut = MAX_EVENT_BYTES;
+    while !line.is_char_boundary(cut) {
+        cut -= 1;
+    }
+    format!("{}… [{} more bytes not logged]\n", &line[..cut], line.len() - cut)
+}
 
 struct Inner {
     dir: PathBuf,
@@ -91,7 +107,9 @@ impl Drop for EventWriter {
         if self.buf.is_empty() {
             return;
         }
-        let line = redact(&String::from_utf8_lossy(&self.buf));
+        // Redacted before cutting, so a secret split by the cut can't slip
+        // past the filter.
+        let line = truncate_event(redact(&String::from_utf8_lossy(&self.buf)));
         logbuf::push(line.trim_end());
         self.sink.0.lock().write_line(&line);
     }
@@ -143,5 +161,19 @@ mod tests {
         assert!(dir.path().join("gh-rustop.1.log").exists());
         let cur = std::fs::read_to_string(dir.path().join("gh-rustop.log")).unwrap();
         assert_eq!(cur, "after rotation\n");
+    }
+
+    // R-136: one huge event is cut, so it can't exceed the file size cap.
+    #[test]
+    fn oversized_events_are_truncated() {
+        let dir = tempfile::tempdir().unwrap();
+        let sink = LogSink::new(dir.path(), false);
+        let mut huge = "é".repeat(MAX_BYTES as usize);
+        huge.push('\n');
+        sink.make_writer().write_all(huge.as_bytes()).unwrap();
+        let text = std::fs::read_to_string(dir.path().join("gh-rustop.log")).unwrap();
+        assert!(text.len() < MAX_EVENT_BYTES + 64, "{}", text.len());
+        assert!(text.ends_with("more bytes not logged]\n"));
+        assert_eq!(truncate_event("short\n".into()), "short\n");
     }
 }

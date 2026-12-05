@@ -16,7 +16,7 @@ use gh_rustop_git::refs::{Branch, Head, RefLabels, Remote, Tag};
 use gh_rustop_git::status::WorkingStatus;
 use gh_rustop_git::{ObjectId, RepoPaths};
 use gh_rustop_github::{PullRequest, Repository, User};
-use gh_rustop_platform::url::OpenRepoRequest;
+use gh_rustop_platform::url::{self, OpenRepoRequest};
 use gh_rustop_store::{RepoId, RepoRecord, RepoSummary, Settings};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, serde::Serialize, serde::Deserialize)]
@@ -131,8 +131,12 @@ pub struct HistoryState {
     pub pages: PageCache,
     /// Pages requested but not yet loaded.
     pub loading: HashSet<usize>,
+    /// Commits walked so far; only ever grows for one walk (R-86).
     pub known: usize,
+    /// The walk reached the root; never goes back to `false` (R-86).
     pub done: bool,
+    /// A full walk (`End`, [`crate::Action::WalkAllHistory`]) is running.
+    pub walking_all: bool,
     pub labels: Arc<RefLabels>,
     pub unpushed: Arc<HashSet<ObjectId>>,
     pub search: Option<SearchState>,
@@ -145,8 +149,48 @@ pub struct HistoryState {
 #[derive(Clone, Debug)]
 pub struct SearchState {
     pub query: String,
-    pub results: Arc<Vec<(usize, ObjectId)>>,
+    pub results: SearchResults,
     pub done: bool,
+}
+
+/// History search matches (walk index, commit): an append-only buffer
+/// shared by every snapshot of one search, plus how many of its entries
+/// this snapshot shows. Appending a batch never copies earlier matches
+/// (R-29), and a snapshot's view never changes after it's taken.
+#[derive(Clone, Debug, Default)]
+pub struct SearchResults {
+    buf: Arc<parking_lot::RwLock<Vec<(usize, ObjectId)>>>,
+    len: usize,
+}
+
+impl SearchResults {
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn get(&self, i: usize) -> Option<(usize, ObjectId)> {
+        if i >= self.len {
+            return None;
+        }
+        self.buf.read().get(i).copied()
+    }
+
+    pub fn to_vec(&self) -> Vec<(usize, ObjectId)> {
+        self.buf.read()[..self.len].to_vec()
+    }
+
+    /// Appends a batch (engine task only; one search owns one buffer).
+    pub(crate) fn extend(&mut self, batch: Vec<(usize, ObjectId)>) {
+        let mut b = self.buf.write();
+        // Only this state ever appends, so the buffer ends where it does.
+        b.truncate(self.len);
+        b.extend(batch);
+        self.len = b.len();
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -219,13 +263,28 @@ pub struct PrState {
     /// owner/repo the PRs belong to (§F7 "which GitHub repo").
     pub base_repo: Option<(String, String)>,
     pub base_remote: Option<String>,
-    /// Providers that refused a check-suite re-request.
+    /// Lower-case `owner/repo` that `list` was loaded from (R-39). `None`
+    /// until a list has loaded; a PR number means nothing without it.
+    pub owner_repo: Option<String>,
+    /// The per-repo base remote override (F7, R-42), if one is set.
+    pub base_override: Option<String>,
+    /// PR numbers whose failed checks GitHub refused to re-run (R-108).
     pub rerun_denied: HashSet<u64>,
 }
 
 impl Default for PrState {
     fn default() -> Self {
-        Self { list: Arc::new(Vec::new()), fetched_at: None, loading: false, error: None, base_repo: None, base_remote: None, rerun_denied: HashSet::new() }
+        Self {
+            list: Arc::new(Vec::new()),
+            fetched_at: None,
+            loading: false,
+            error: None,
+            base_repo: None,
+            base_remote: None,
+            owner_repo: None,
+            base_override: None,
+            rerun_denied: HashSet::new(),
+        }
     }
 }
 
@@ -287,10 +346,49 @@ impl RepoState {
         self.stashes.iter().find(|s| s.branch_marker.as_deref() == Some(b))
     }
 
+    /// Lower-case `owner/repo` of a remote on GitHub.
+    pub fn remote_owner_repo(&self, remote: &str) -> Option<String> {
+        self.remotes.iter().find(|x| x.name == remote).and_then(|x| x.fetch_url.as_deref()).and_then(url::owner_repo_of).map(|(o, n)| format!("{o}/{n}"))
+    }
+
+    /// Remotes that point at a GitHub repository (F7's base remote picker).
+    pub fn github_remotes(&self) -> Vec<&gh_rustop_git::refs::Remote> {
+        self.remotes.iter().filter(|x| x.fetch_url.as_deref().and_then(url::owner_repo_of).is_some()).collect()
+    }
+
+    /// The PR the current branch belongs to (R-41): `pr/<n>` names PR `n`
+    /// of the loaded list (unless it tracks another PR's head); otherwise
+    /// the PR whose head is exactly the branch's upstream, in the same repo
+    /// as the upstream's remote. A same-named branch in another fork never
+    /// matches.
     pub fn pr_for_current_branch(&self) -> Option<&PullRequest> {
         let info = self.current_branch_info()?;
-        let up_branch = info.upstream_branch.as_deref().unwrap_or(&info.name);
-        self.prs.list.iter().find(|p| p.head_ref == up_branch || (info.name.starts_with("pr/") && info.name == format!("pr/{}", p.number)))
+        let base = self.prs.owner_repo.as_deref()?;
+        let tracked_repo = info.upstream_remote.as_deref().and_then(|r| self.remote_owner_repo(r));
+        let tracked = tracked_repo.as_deref().zip(info.upstream_branch.as_deref());
+        let head_matches = |p: &PullRequest, (repo, branch): (&str, &str)| {
+            // Same-repo PRs may come without a head repo; theirs is the base.
+            let head_repo = p.head_repo.as_deref().map(str::to_ascii_lowercase).or_else(|| (!p.is_cross_repository).then(|| base.to_string()));
+            p.head_ref == branch && head_repo.as_deref() == Some(repo)
+        };
+        if let Some(n) = info.name.strip_prefix("pr/").and_then(|n| n.parse::<u64>().ok()) {
+            if let Some(p) = self.prs.list.iter().find(|p| p.number == n) {
+                let is_this_pr = match tracked {
+                    // A `pr/<n>` tracking something else isn't this PR.
+                    Some(t) => head_matches(p, t),
+                    // An untracked `pr/<n>` (fetched from a pull ref) may be
+                    // PR n of another GitHub remote's repo. With more than one,
+                    // it's this PR only if it isn't known to be at another
+                    // commit (R-41/R-42).
+                    None => self.github_remotes().len() <= 1 || p.head_oid.as_deref().is_none_or(|h| h == info.oid),
+                };
+                if is_this_pr {
+                    return Some(p);
+                }
+            }
+        }
+        let (repo, branch) = tracked?;
+        self.prs.list.iter().find(|p| head_matches(p, (repo, branch)))
     }
 }
 
@@ -350,8 +448,9 @@ pub struct ForceDeleteTarget {
 
 #[derive(Debug, Clone)]
 pub enum Prompt {
-    /// Uncommitted changes while switching (F4).
-    SwitchWithChanges { target: SwitchTarget },
+    /// Uncommitted changes while switching (F4). `link` is the link whose
+    /// checkout this is, if any (R-105).
+    SwitchWithChanges { target: SwitchTarget, link: Option<u64> },
     /// Diverged pull without `pull.rebase` (F4).
     PullDiverged,
     /// Force push confirmation with the commits that will be overwritten.
@@ -375,11 +474,14 @@ pub enum Prompt {
     /// `openRepo` for a repo not on disk: fill the Clone dialog.
     CloneForLink { request: OpenRepoRequest, dest: PathBuf },
     /// Ask which name to use when `pr/<n>` exists and tracks something else.
-    PrBranchName { number: u64, suggestion: String },
+    /// `link` is the link whose checkout this is, if any (R-105).
+    PrBranchName { number: u64, suggestion: String, link: Option<u64> },
     /// Another app owns the URL scheme (§7.3).
     SchemeOwnedByOther { owner: String },
     /// Operation needs a clean tree: offer to stash first (F5).
-    StashBeforeOperation { label: String, then: Box<crate::Action> },
+    /// `pushed_confirmed`: the user already accepted the rewrite-pushed
+    /// warning for `then`, so it isn't asked again after the stash (R-82).
+    StashBeforeOperation { label: String, then: Box<crate::Action>, pushed_confirmed: bool },
     /// Editor helper: Git needs a commit message (F5/F6).
     EditMessage { request_id: u64, initial: String },
     /// Askpass helper (§8.3).
@@ -387,9 +489,24 @@ pub enum Prompt {
     /// Cloning a fork: add the parent as `upstream`?
     AddUpstream { repo_id: RepoId, url: String },
     /// Rewriting pushed commits needs a force push later (F6).
-    RewritePushed { then: Box<crate::Action> },
+    /// `branch` is the branch checked out when it was asked; the rewrite
+    /// is refused if another one is checked out by the time it's confirmed
+    /// (R-83).
+    RewritePushed { then: Box<crate::Action>, branch: Option<String> },
     /// Discard would back up more than 100 MB (§9.3).
     DiscardWithoutBackup { paths: Vec<String>, bytes: u64 },
+}
+
+/// How a branch switch or PR checkout request went right away, so a
+/// link's `filepath` can wait for it (R-105).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CheckoutStart {
+    /// Already on that branch: nothing to wait for.
+    AlreadyOn,
+    /// Queued, or waiting on a question to the user.
+    Queued,
+    /// Refused (an error was shown).
+    Refused,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -410,8 +527,17 @@ pub struct Account {
     pub user: Option<User>,
     pub memory_only: bool,
     pub device_code: Option<gh_rustop_github::DeviceCode>,
+    /// Device Flow (browser sign-in) is running.
     pub signing_in: bool,
     pub error: Option<String>,
+    /// A personal access token is being checked; the Sign in dialog stays
+    /// open meanwhile (R-111).
+    pub sign_in_busy: bool,
+    /// Why the last token wasn't accepted, shown in the Sign in dialog.
+    pub sign_in_error: Option<String>,
+    /// Bumped by every completed sign-in, so the dialog closes on success
+    /// even when replacing an account that was already signed in (R-111).
+    pub signed_in_gen: u64,
     pub repos: Arc<Vec<Repository>>,
     pub repos_loading: bool,
 }
@@ -448,6 +574,10 @@ pub struct GitIdentity {
 pub struct AppState {
     pub settings: Arc<Settings>,
     pub settings_error: Option<String>,
+    /// The on-disk database couldn't be opened, so this session uses a
+    /// temporary one and nothing it records is kept (R-35). Shown as a
+    /// banner that can't be dismissed.
+    pub db_error: Option<String>,
     pub git: GitInfo,
     pub repos: Arc<Vec<RepoEntry>>,
     pub selected: Option<RepoId>,
@@ -478,6 +608,7 @@ impl AppState {
         Self {
             settings: Arc::new(settings),
             settings_error: None,
+            db_error: None,
             git: GitInfo::default(),
             repos: Arc::new(Vec::new()),
             selected: None,
@@ -503,5 +634,127 @@ impl AppState {
 
     pub fn repo_entry(&self, id: RepoId) -> Option<&RepoEntry> {
         self.repos.iter().find(|r| r.record.id == id)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+    use gh_rustop_git::refs::Remote;
+
+    pub(crate) fn pr(number: u64, head_repo: Option<&str>, head_ref: &str, cross: bool) -> PullRequest {
+        PullRequest {
+            number,
+            title: format!("PR {number}"),
+            url: String::new(),
+            is_draft: false,
+            author: None,
+            author_avatar: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+            review_decision: None,
+            head_ref: head_ref.into(),
+            base_ref: "main".into(),
+            head_repo: head_repo.map(String::from),
+            head_repo_clone_url: None,
+            head_repo_ssh_url: None,
+            head_owner: head_repo.and_then(|r| r.split('/').next()).map(String::from),
+            is_cross_repository: cross,
+            maintainer_can_modify: false,
+            head_oid: None,
+            checks_state: None,
+            checks: Vec::new(),
+        }
+    }
+
+    /// A repo on `branch` (tracking `upstream` as `remote/branch` if given),
+    /// with `remotes` and the PR list of `owner_repo`.
+    pub(crate) fn repo(remotes: &[(&str, &str)], branch: &str, upstream: Option<(&str, &str)>, owner_repo: &str, prs: Vec<PullRequest>) -> RepoState {
+        let paths = RepoPaths {
+            workdir: PathBuf::from("/nonexistent/wd"),
+            git_dir: PathBuf::from("/nonexistent/wd/.git"),
+            common_dir: PathBuf::from("/nonexistent/wd/.git"),
+        };
+        let mut r = RepoState::new(1, paths, "repo".into());
+        r.remotes = Arc::new(remotes.iter().map(|(n, u)| Remote { name: (*n).into(), fetch_url: Some((*u).into()), push_url: None }).collect());
+        r.head = Some(Head::Branch { name: branch.into(), oid: Some("a".repeat(40)) });
+        r.branches = Arc::new(vec![Branch {
+            name: branch.into(),
+            full_name: format!("refs/heads/{branch}"),
+            oid: "a".repeat(40),
+            is_remote: false,
+            upstream: upstream.map(|(rm, b)| format!("refs/remotes/{rm}/{b}")),
+            upstream_remote: upstream.map(|(rm, _)| rm.into()),
+            upstream_branch: upstream.map(|(_, b)| b.into()),
+            ahead: 0,
+            behind: 0,
+            tip_time: 0,
+            tip_summary: String::new(),
+        }]);
+        r.prs.list = Arc::new(prs);
+        r.prs.owner_repo = Some(owner_repo.into());
+        r
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::test_support::{pr, repo};
+
+    const REMOTES: &[(&str, &str)] = &[
+        ("origin", "https://github.com/alice/tool.git"),
+        ("upstream", "https://github.com/Parent/Tool.git"),
+        ("gh-rustop-fork-bob", "https://github.com/bob/tool.git"),
+    ];
+
+    // R-41: two forks with a `fix` branch each; the header shows the PR
+    // from the fork the branch tracks, never the other one.
+    #[test]
+    fn pr_for_branch_matches_head_repo_and_branch() {
+        let prs = vec![pr(1, Some("bob/tool"), "fix", true), pr(2, Some("Alice/Tool"), "fix", true), pr(3, Some("parent/tool"), "feature", false)];
+        let r = repo(REMOTES, "fix", Some(("origin", "fix")), "parent/tool", prs.clone());
+        assert_eq!(r.pr_for_current_branch().map(|p| p.number), Some(2));
+        let r = repo(REMOTES, "bobs-fix", Some(("gh-rustop-fork-bob", "fix")), "parent/tool", prs.clone());
+        assert_eq!(r.pr_for_current_branch().map(|p| p.number), Some(1));
+        // Same-repo PR: its head repo is the base, even when GitHub omits it.
+        let mut same = prs.clone();
+        same[2].head_repo = None;
+        let r = repo(REMOTES, "feature", Some(("upstream", "feature")), "parent/tool", same);
+        assert_eq!(r.pr_for_current_branch().map(|p| p.number), Some(3));
+        // A fork nobody opened a PR from, and a branch with no upstream.
+        let other = &[("origin", "https://github.com/carol/tool.git")];
+        assert_eq!(repo(other, "fix", Some(("origin", "fix")), "parent/tool", prs.clone()).pr_for_current_branch(), None);
+        assert_eq!(repo(REMOTES, "fix", None, "parent/tool", prs).pr_for_current_branch(), None);
+    }
+
+    // R-41: `pr/<n>` names PR n, before any same-named head branch matches,
+    // unless it tracks some other PR's head.
+    #[test]
+    fn pr_branch_name_wins() {
+        let prs = vec![pr(1, Some("bob/tool"), "fix", true), pr(42, Some("dave/tool"), "fix", true)];
+        // Fetched from refs/pull/42/head: no upstream.
+        assert_eq!(repo(REMOTES, "pr/42", None, "parent/tool", prs.clone()).pr_for_current_branch().map(|p| p.number), Some(42));
+        // Tracking bob's `fix` but named pr/42: that's bob's PR, not 42.
+        let r = repo(REMOTES, "pr/42", Some(("gh-rustop-fork-bob", "fix")), "parent/tool", prs.clone());
+        assert_eq!(r.pr_for_current_branch().map(|p| p.number), Some(1));
+        // No list loaded yet: nothing.
+        let mut r = repo(REMOTES, "pr/42", None, "parent/tool", prs.clone());
+        r.prs.owner_repo = None;
+        assert_eq!(r.pr_for_current_branch(), None);
+    }
+
+    // R-41/R-42: an untracked `pr/42` fetched from another GitHub remote's
+    // PR 42 isn't this base's PR 42 when its commit is known to differ.
+    #[test]
+    fn untracked_pr_branch_must_be_at_the_pr_head_with_several_remotes() {
+        let mut prs = vec![pr(42, Some("dave/tool"), "fix", true)];
+        prs[0].head_oid = Some("b".repeat(40));
+        assert_eq!(repo(REMOTES, "pr/42", None, "parent/tool", prs.clone()).pr_for_current_branch(), None);
+        prs[0].head_oid = Some("a".repeat(40));
+        assert_eq!(repo(REMOTES, "pr/42", None, "parent/tool", prs.clone()).pr_for_current_branch().map(|p| p.number), Some(42));
+        // A single GitHub remote: there's no other repo it could be from.
+        prs[0].head_oid = Some("b".repeat(40));
+        let one = &[("origin", "https://github.com/parent/tool.git")];
+        assert_eq!(repo(one, "pr/42", None, "parent/tool", prs).pr_for_current_branch().map(|p| p.number), Some(42));
     }
 }

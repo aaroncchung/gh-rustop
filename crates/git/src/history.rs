@@ -20,6 +20,11 @@ use crate::repo::RepoPaths;
 
 pub const PAGE_SIZE: usize = 500;
 
+/// How many commits [`HistoryWalk::walk_all`] asks the walker for at a time,
+/// so page and search requests queued behind it wait for one chunk at most
+/// (R-140).
+pub const WALK_CHUNK: usize = 2_000;
+
 #[derive(Debug, Clone, Copy)]
 pub struct CommitRow {
     pub id: ObjectId,
@@ -172,32 +177,54 @@ impl HistoryWalk {
         let repo = self.paths.open_gix()?;
         let mut rows = Vec::with_capacity(ids.len());
         let mut arena = String::with_capacity(ids.len() * 48);
-        let mut authors = self.authors.lock();
+        // R-116: authors are collected locally and interned under one brief
+        // lock at the end, so rendering rows (which reads the table) never
+        // waits for a whole page of object reads.
+        let mut local: Vec<(String, String)> = Vec::new();
+        let mut local_idx: HashMap<(String, String), u32> = HashMap::new();
         for id in ids {
             let Ok(c) = repo.find_commit(id) else { continue };
             let (name, email, time) = match c.author() {
                 Ok(a) => (a.name.to_str_lossy().trim().to_string(), a.email.to_str_lossy().trim().to_string(), a.time().map(|t| t.seconds).unwrap_or(0)),
                 Err(_) => (String::new(), String::new(), 0),
             };
+            let author = *local_idx.entry((name, email)).or_insert_with_key(|k| {
+                local.push(k.clone());
+                local.len() as u32 - 1
+            });
             let summary = c.message().map(|m| m.summary().to_str_lossy().into_owned()).unwrap_or_default();
             let s = arena.len() as u32;
             arena.push_str(&summary);
-            rows.push(CommitRow {
-                id,
-                author: authors.intern(&name, &email),
-                time,
-                summary_start: s,
-                summary_end: arena.len() as u32,
-                parent_count: c.parent_ids().count().min(255) as u8,
-            });
+            rows.push(CommitRow { id, author, time, summary_start: s, summary_end: arena.len() as u32, parent_count: c.parent_ids().count().min(255) as u8 });
+        }
+        let interned: Vec<u32> = {
+            let mut authors = self.authors.lock();
+            local.iter().map(|(name, email)| authors.intern(name, email)).collect()
+        };
+        for row in &mut rows {
+            row.author = interned[row.author as usize];
         }
         arena.shrink_to_fit();
         Ok(HistoryPage { index: k, rows, arena })
     }
 
-    /// Walks the whole history (the `End` key, §5.7).
-    pub fn walk_all(&self) {
-        self.ensure(usize::MAX);
+    /// Walks the whole history (the `End` key, §5.7), [`WALK_CHUNK`] commits
+    /// per request so page and search requests interleave with it instead of
+    /// waiting for the whole walk (R-140). Stops early once `cancel` is set
+    /// (HEAD or the repo changed). Returns whether the walk is complete.
+    pub fn walk_all(&self, cancel: &AtomicBool) -> bool {
+        while !self.is_done() {
+            if cancel.load(Ordering::Relaxed) {
+                return false;
+            }
+            let before = self.known();
+            self.ensure(before.saturating_add(WALK_CHUNK));
+            if self.known() == before && !self.is_done() {
+                // The walker is gone (dropped): nothing more will come.
+                return false;
+            }
+        }
+        true
     }
 
     /// Searches by message, author or SHA prefix page by page, calling
@@ -311,6 +338,62 @@ fn walker_thread(
         ids.write().append(&mut batch);
         let _ = reply.send(());
     }
+}
+
+/// Of `targets`, the one furthest from `head` along its first-parent chain.
+/// Walks that chain one commit at a time and stops as soon as every target
+/// has been seen, so only the needed part of the history is read (R-84).
+/// `None` if any target isn't on the chain (within `limit` commits).
+pub fn oldest_on_first_parent(paths: &RepoPaths, head: ObjectId, targets: &[ObjectId], limit: usize) -> Result<Option<ObjectId>, GitError> {
+    let repo = paths.open_gix()?;
+    let mut want: HashSet<ObjectId> = targets.iter().copied().collect();
+    if want.is_empty() {
+        return Ok(None);
+    }
+    let mut cur = Some(head);
+    let mut steps = 0usize;
+    while let Some(id) = cur {
+        if want.remove(&id) && want.is_empty() {
+            return Ok(Some(id));
+        }
+        steps += 1;
+        if steps >= limit {
+            break;
+        }
+        let c = repo.find_commit(id).map_err(|e| GitError::other(e.to_string()))?;
+        cur = c.parent_ids().next().map(|p| p.detach());
+    }
+    Ok(None)
+}
+
+fn resolve_ref(repo: &gix::Repository, name: &str) -> Result<ObjectId, GitError> {
+    Ok(repo.find_reference(name).map_err(|e| GitError::other(e.to_string()))?.peel_to_id().map_err(|e| GitError::other(e.to_string()))?.detach())
+}
+
+fn merge_base(repo: &gix::Repository, a: ObjectId, b: ObjectId) -> Result<Option<ObjectId>, GitError> {
+    Ok(repo.merge_base(a, b).map_err(|e| GitError::other(e.to_string()))?.map(|i| i.detach()))
+}
+
+/// Whether `commit` is already on `upstream_ref` (F6: rewriting it needs a
+/// force push).
+pub fn on_upstream(paths: &RepoPaths, commit: ObjectId, upstream_ref: &str) -> Result<bool, GitError> {
+    let repo = paths.open_gix()?;
+    let up = resolve_ref(&repo, upstream_ref)?;
+    Ok(merge_base(&repo, commit, up)? == Some(commit))
+}
+
+/// Whether resetting HEAD to `target` drops a commit that's already on
+/// `upstream_ref` (R-83): the merge base of HEAD and the upstream isn't
+/// contained in `target`.
+pub fn reset_drops_upstream_commits(paths: &RepoPaths, target: ObjectId, upstream_ref: &str) -> Result<bool, GitError> {
+    let repo = paths.open_gix()?;
+    let up = resolve_ref(&repo, upstream_ref)?;
+    let head = repo.head_id().map_err(|e| GitError::other(e.to_string()))?.detach();
+    let Some(base) = merge_base(&repo, head, up)? else { return Ok(false) };
+    if base == target {
+        return Ok(false);
+    }
+    Ok(merge_base(&repo, base, target)? != Some(base))
 }
 
 /// Commits on `head` not on `upstream` (the ↑ marker, F3).
@@ -431,6 +514,87 @@ pub fn recent_authors(paths: &RepoPaths, tip: ObjectId, scan: usize) -> Result<V
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    use std::process::Command;
+
+    fn git(dir: &std::path::Path, args: &[&str]) -> String {
+        let out = Command::new("git")
+            .current_dir(dir)
+            .env("GIT_CONFIG_NOSYSTEM", "1")
+            .env("GIT_CONFIG_GLOBAL", dir.join(".no-global"))
+            .args(["-c", "user.name=T", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {}", String::from_utf8_lossy(&out.stderr));
+        String::from_utf8_lossy(&out.stdout).trim().to_string()
+    }
+
+    /// A repo with `n` linear commits; returns its paths and the commit ids,
+    /// oldest first.
+    fn linear_repo(dir: &std::path::Path, n: usize) -> (RepoPaths, Vec<ObjectId>) {
+        git(dir, &["init", "-q", "-b", "main"]);
+        let mut ids = Vec::new();
+        for i in 0..n {
+            git(dir, &["commit", "-q", "--allow-empty", "-m", &format!("c{i}")]);
+            ids.push(ObjectId::from_hex(git(dir, &["rev-parse", "HEAD"]).as_bytes()).unwrap());
+        }
+        (crate::repo::open(dir).unwrap(), ids)
+    }
+
+    // R-84: the oldest target is found without walking past it, and a
+    // target that isn't on the chain gives None.
+    #[test]
+    fn oldest_on_first_parent_stops_early() {
+        let dir = tempfile::tempdir().unwrap();
+        let (paths, ids) = linear_repo(dir.path(), 6);
+        let head = *ids.last().unwrap();
+        assert_eq!(oldest_on_first_parent(&paths, head, &[ids[4], ids[2]], usize::MAX).unwrap(), Some(ids[2]));
+        assert_eq!(oldest_on_first_parent(&paths, head, &[head], usize::MAX).unwrap(), Some(head));
+        // The limit bounds the walk: ids[0] is 6 steps away.
+        assert_eq!(oldest_on_first_parent(&paths, head, &[ids[0]], 3).unwrap(), None);
+        let missing = ObjectId::from_hex(b"0123456789012345678901234567890123456789").unwrap();
+        assert_eq!(oldest_on_first_parent(&paths, head, &[ids[3], missing], usize::MAX).unwrap(), None);
+    }
+
+    // R-83 / F6: which commits count as pushed.
+    #[test]
+    fn pushed_checks() {
+        let dir = tempfile::tempdir().unwrap();
+        let (paths, ids) = linear_repo(dir.path(), 5);
+        // The upstream has the first three commits.
+        git(dir.path(), &["update-ref", "refs/remotes/origin/main", &ids[2].to_string()]);
+        let up = "refs/remotes/origin/main";
+        assert!(on_upstream(&paths, ids[1], up).unwrap());
+        assert!(on_upstream(&paths, ids[2], up).unwrap());
+        assert!(!on_upstream(&paths, ids[3], up).unwrap());
+        // Resetting to ids[2] or later drops only unpushed commits.
+        assert!(!reset_drops_upstream_commits(&paths, ids[2], up).unwrap());
+        assert!(!reset_drops_upstream_commits(&paths, ids[3], up).unwrap());
+        // Resetting to ids[1] drops ids[2], which is pushed.
+        assert!(reset_drops_upstream_commits(&paths, ids[1], up).unwrap());
+    }
+
+    // R-140 / R-116: walk_all runs in chunks (so other requests interleave),
+    // honours cancel, and pages intern authors correctly.
+    #[test]
+    fn walk_all_is_chunked_and_cancellable() {
+        let dir = tempfile::tempdir().unwrap();
+        let (paths, ids) = linear_repo(dir.path(), 5);
+        let head = *ids.last().unwrap();
+        let walk = HistoryWalk::start_with_order(&paths, vec![head], HistoryOrder::CommitDate).unwrap();
+        let cancel = AtomicBool::new(true);
+        assert!(!walk.walk_all(&cancel), "a cancelled walk stops before walking");
+        cancel.store(false, Ordering::Relaxed);
+        assert!(walk.walk_all(&cancel));
+        assert!(walk.is_done());
+        assert_eq!(walk.known(), 5);
+        let page = walk.page(0).unwrap();
+        assert_eq!(page.rows.len(), 5);
+        let authors = walk.authors.lock();
+        assert_eq!(authors.len(), 1);
+        assert!(page.rows.iter().all(|r| authors.get(r.author).is_some_and(|a| a.name == "T")));
+    }
 
     #[test]
     fn splits_messages() {

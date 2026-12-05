@@ -86,18 +86,73 @@ pub struct Controller {
     shared: Arc<RwLock<Arc<AppState>>>,
     runtime: tokio::runtime::Handle,
     next_helper_id: Arc<AtomicU64>,
-    _rt: Option<Arc<tokio::runtime::Runtime>>,
+    _rt: Option<Arc<OwnedRuntime>>,
+}
+
+/// The controller's own runtime. Dropped (with the last `Controller`, on
+/// the UI thread) without waiting for its tasks: the engine, its database
+/// and any running Git work wind down on the runtime's own threads, so
+/// closing the window never blocks on them (R-131).
+struct OwnedRuntime(Option<tokio::runtime::Runtime>);
+
+impl Drop for OwnedRuntime {
+    fn drop(&mut self) {
+        if let Some(rt) = self.0.take() {
+            rt.shutdown_background();
+        }
+    }
+}
+
+/// Per-repo background fetch bookkeeping (§5.6, R-95). Kept by the engine
+/// across repo switches, so switching away and back neither forgets a
+/// failure back-off nor fetches again straight away.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct FetchSchedule {
+    pub last: Option<Instant>,
+    pub failures: u32,
+}
+
+impl FetchSchedule {
+    /// Whether a background fetch is due, `base` apart, doubling the wait
+    /// after each consecutive failure (up to 16×).
+    pub fn due(&self, base: Duration) -> bool {
+        let backoff = 1u32 << self.failures.min(4);
+        self.last.is_none_or(|t| t.elapsed() >= base.saturating_mul(backoff))
+    }
+}
+
+/// Opens the on-disk database, or says why it couldn't be opened and falls
+/// back to a temporary one (R-35). Blocking: runs off the UI thread.
+fn open_store(in_memory: bool, dirs: &AppDirs) -> (Store, Option<String>) {
+    if in_memory {
+        return (Store::open_in_memory().expect("in-memory database"), None);
+    }
+    if let Err(e) = dirs.ensure() {
+        tracing::warn!(error = %e, "couldn't create gh-rustop's folders");
+    }
+    let path = dirs.database();
+    match Store::open(&path) {
+        Ok(s) => (s, None),
+        Err(e) => {
+            tracing::error!(path = %path.display(), error = %e, "couldn't open the database; using a temporary one");
+            let msg = format!(
+                "gh-rustop couldn't open its database at {} because {} ({e}). This session uses a temporary database, so repositories added, backups, drafts and other changes won't be kept. Quit gh-rustop, fix the problem and start it again.",
+                path.display(),
+                e.open_reason(),
+            );
+            (Store::open_in_memory().expect("in-memory database"), Some(msg))
+        }
+    }
 }
 
 impl Controller {
     /// Starts the controller on its own 2-worker tokio runtime (§5.3).
     /// `notify` is called (from a background thread) after each change.
     pub fn start(cfg: ControllerConfig, notify: Arc<dyn Fn() + Send + Sync>) -> Self {
-        let rt =
-            Arc::new(tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("gh-rustop-io").enable_all().build().expect("tokio runtime"));
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("gh-rustop-io").enable_all().build().expect("tokio runtime");
         let handle = rt.handle().clone();
         let mut c = Self::start_on(handle, cfg, notify);
-        c._rt = Some(rt);
+        c._rt = Some(Arc::new(OwnedRuntime(Some(rt))));
         c
     }
 
@@ -106,78 +161,104 @@ impl Controller {
         let mut state = AppState::new(cfg.settings.clone());
         state.settings_error = cfg.settings_error.clone();
         let shared = Arc::new(RwLock::new(Arc::new(state.clone())));
-        let store = if cfg.in_memory_db {
-            Store::open_in_memory().expect("in-memory db")
-        } else {
-            let _ = cfg.dirs.ensure();
-            Store::open(&cfg.dirs.database()).or_else(|_| Store::open_in_memory()).expect("database")
-        };
         let ctrl = Self { tx: tx.clone(), shared: shared.clone(), runtime: runtime.clone(), next_helper_id: Arc::default(), _rt: None };
-        let helper = if cfg.helpers {
-            let h = ctrl.clone();
-            HelperServer::start(Arc::new(move |req| h.helper_request(req))).ok()
-        } else {
-            None
-        };
-        let mut runner = GitRunner::new("git");
-        for (k, v) in &cfg.git_env {
-            runner = runner.with_env(k, v);
-        }
-        let engine = Engine {
-            state,
-            store: Arc::new(store),
-            runner,
-            git_env: cfg.git_env.clone(),
-            tx: tx.clone(),
-            shared,
-            notify,
-            queues: HashMap::new(),
-            repo_common_dirs: HashMap::new(),
-            cleaned_git_dirs: HashSet::new(),
-            next_seq: 0,
-            status_task: None,
-            refs_task: None,
-            diff_task: None,
-            history_diff_task: None,
-            search_task: None,
-            search_cancel: None,
-            open_gen: 0,
-            opening_repo: None,
-            pending_open_callbacks: Vec::new(),
-            refs_gen: 0,
-            status_gen: 0,
-            diff_gen: 0,
-            history_diff_gen: 0,
-            backups_gen: 0,
-            search_gen: 0,
-            identity_gen: 0,
-            co_authors_gen: 0,
-            compare_gen: 0,
-            github: GitHub::new(None),
-            token: None,
-            helper,
-            exe: cfg.exe,
-            dirs: cfg.dirs,
-            next_id: 1,
-            pending_helpers: HashMap::new(),
-            prompt_repo: None,
-            prompt_queue: VecDeque::new(),
-            watcher: None,
-            refresh_scheduled: false,
-            tick_task: None,
-            summary_refreshed: HashMap::new(),
-            device_task: None,
-            last_pr_refresh: None,
-            confirmed: false,
-            os_integration: cfg.os_integration,
-            followup_attempts: HashMap::new(),
-            repo_list_gen: 0,
-            removing_paths: Arc::default(),
-            removed_ids: HashSet::new(),
-            pre_op: None,
-            dirty: false,
-        };
-        runtime.spawn(engine.run(rx));
+        let helper_ctrl = cfg.helpers.then(|| ctrl.clone());
+        // R-131: opening the database, the helper endpoint and finding Git
+        // are file I/O, so they happen on the runtime, never on the UI
+        // thread that calls this. Actions sent meanwhile wait in the channel.
+        runtime.spawn(async move {
+            let in_memory = cfg.in_memory_db;
+            let dirs = cfg.dirs.clone();
+            // R-94: the configured `git.path` is used from the very first
+            // Git call, not only once `check_git` has finished.
+            let configured_git = cfg.settings.git.path.clone();
+            let init = tokio::task::spawn_blocking(move || {
+                let (store, db_error) = open_store(in_memory, &dirs);
+                let runner = GitRunner::find(configured_git.as_deref()).unwrap_or_else(|| GitRunner::new(configured_git.unwrap_or_else(|| "git".into())));
+                let helper = helper_ctrl.and_then(|h| HelperServer::start(Arc::new(move |req| h.helper_request(req))).ok());
+                (store, db_error, runner, helper)
+            })
+            .await;
+            let Ok((store, db_error, mut runner, helper)) = init else { return };
+            for (k, v) in &cfg.git_env {
+                runner = runner.with_env(k, v);
+            }
+            state.db_error = db_error;
+            let mut engine = Engine {
+                state,
+                store: Arc::new(store),
+                runner,
+                git_env: cfg.git_env.clone(),
+                tx,
+                shared,
+                notify,
+                queues: HashMap::new(),
+                repo_common_dirs: HashMap::new(),
+                cleaned_git_dirs: HashSet::new(),
+                next_seq: 0,
+                status_task: None,
+                refs_task: None,
+                diff_task: None,
+                history_diff_task: None,
+                search_task: None,
+                search_cancel: None,
+                walk_all_cancel: None,
+                open_gen: 0,
+                opening_repo: None,
+                pending_open_callbacks: Vec::new(),
+                refs_gen: 0,
+                status_gen: 0,
+                diff_gen: 0,
+                history_diff_gen: 0,
+                backups_gen: 0,
+                search_gen: 0,
+                identity_gen: 0,
+                co_authors_gen: 0,
+                compare_gen: 0,
+                github: GitHub::new(None),
+                token: None,
+                helper,
+                exe: cfg.exe,
+                dirs: cfg.dirs,
+                next_id: 1,
+                pending_helpers: HashMap::new(),
+                prompt_repo: None,
+                prompt_queue: VecDeque::new(),
+                watcher: None,
+                refresh_scheduled: false,
+                tick_task: None,
+                summary_refreshed: HashMap::new(),
+                device_task: None,
+                auth_gen: 0,
+                auth_gen_live: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+                keychain_lock: Arc::new(parking_lot::Mutex::new(())),
+                rate_limited_until: None,
+                fork_parents: HashMap::new(),
+                fork_checks_running: HashSet::new(),
+                fork_check_failed: HashMap::new(),
+                pending_link_file: None,
+                link_ctx: None,
+                api_base: None,
+                last_pr_refresh: None,
+                confirmed: false,
+                pushed_confirmed: false,
+                os_integration: cfg.os_integration,
+                followup_attempts: HashMap::new(),
+                repo_list_gen: 0,
+                removing_paths: Arc::default(),
+                removed_ids: HashSet::new(),
+                pre_op: None,
+                startup_pending: false,
+                deferred_launch: Vec::new(),
+                fetch_schedule: HashMap::new(),
+                fetch_after_refs: None,
+                dirty: false,
+            };
+            if engine.state.db_error.is_some() {
+                engine.publish();
+            }
+            engine.run(rx).await;
+        });
         ctrl
     }
 
@@ -253,6 +334,8 @@ pub(crate) struct Engine {
     pub history_diff_task: Option<AbortHandle>,
     pub search_task: Option<AbortHandle>,
     pub search_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Stops a running full history walk (R-140).
+    pub walk_all_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     pub open_gen: u64,
     pub opening_repo: Option<RepoId>,
     pub pending_open_callbacks: Vec<OnRepoOpen>,
@@ -279,9 +362,44 @@ pub(crate) struct Engine {
     pub tick_task: Option<AbortHandle>,
     pub summary_refreshed: HashMap<i64, Instant>,
     pub device_task: Option<AbortHandle>,
+    /// Bumped by every sign-in, sign-out and Device Flow start or cancel, so
+    /// a sign-in result that finishes after it was superseded is dropped
+    /// (R-40).
+    pub auth_gen: u64,
+    /// `auth_gen` for blocking keyring writes, which re-check it while
+    /// holding `keychain_lock` (R-109). Only changed by `bump_auth_gen`.
+    pub(crate) auth_gen_live: Arc<std::sync::atomic::AtomicU64>,
+    /// Serializes keyring writes, so a superseded sign-in's save can't land
+    /// after a newer one for the same login (R-109).
+    pub(crate) keychain_lock: Arc<parking_lot::Mutex<()>>,
+    /// GitHub said to back off until then (R-107): background polls are
+    /// skipped and a manual refresh says why.
+    pub rate_limited_until: Option<Instant>,
+    /// `origin`'s owner/repo → its fork parent's (`None`: not a fork), as
+    /// GitHub reported it (R-42). Lower case.
+    pub fork_parents: HashMap<String, Option<String>>,
+    pub(crate) fork_checks_running: HashSet<String>,
+    /// When a fork-parent lookup last failed, so it's retried later rather
+    /// than on every refresh.
+    pub(crate) fork_check_failed: HashMap<String, Instant>,
+    /// A link's `filepath` to open once its branch/PR checkout succeeds
+    /// (R-105).
+    /// `(link id, repo, filepath)`: the id ties the file to its own link's
+    /// checkout, so an overlapping link never opens another's file.
+    pub(crate) pending_link_file: Option<(u64, RepoId, String)>,
+    /// The link whose checkout is being started right now (R-105). Only set
+    /// for the duration of a synchronous call; see `Engine::with_link`.
+    pub(crate) link_ctx: Option<u64>,
+    /// GitHub API base override (tests point it at a local server).
+    pub(crate) api_base: Option<String>,
     pub last_pr_refresh: Option<Instant>,
-    /// Set while re-running an action the user just confirmed.
+    /// Set while re-running an action after the user confirmed "Stash and
+    /// continue" (the clean-tree check, F5).
     pub confirmed: bool,
+    /// Set while re-running an action after the user accepted the
+    /// rewrite-pushed warning (F6). Separate from `confirmed`, so one
+    /// confirmation never skips the other question (R-82).
+    pub pushed_confirmed: bool,
     pub os_integration: bool,
     pub followup_attempts: HashMap<i64, u32>,
     /// Bumped by every change to the repo list, so a list read that started
@@ -297,6 +415,16 @@ pub(crate) struct Engine {
     /// Consumed by the next [`Engine::run_op`]: runs before its job, in the
     /// same queued write and on the same repo (R-157).
     pub pre_op: Option<PreOp>,
+    /// `Startup` is still loading the repo list (R-93).
+    pub startup_pending: bool,
+    /// Launch arguments and links that arrived before the repo list loaded,
+    /// handled once it has (R-93).
+    pub deferred_launch: Vec<Action>,
+    /// Background fetch state per repo (R-95).
+    pub(crate) fetch_schedule: HashMap<RepoId, FetchSchedule>,
+    /// A repo just selected whose scheduled fetch waits for its refs (and so
+    /// its remotes) to load (R-95).
+    pub fetch_after_refs: Option<RepoId>,
     dirty: bool,
 }
 
@@ -673,6 +801,9 @@ impl Engine {
         match a {
             Startup => self.startup(),
             WindowFocus(f) => self.window_focus(f),
+            // R-93: a link or path from the launch is handled once the repo
+            // list has loaded, so a known repo isn't taken for a new one.
+            a @ (HandleLaunchArgs { .. } | OpenLink(_)) if self.startup_pending => self.deferred_launch.push(a),
             HandleLaunchArgs { argv, cwd } => self.handle_launch_args(argv, cwd),
             DismissError(id) => self.state.errors.retain(|e| e.id != id),
             DismissNotice(id) => self.state.notices.retain(|n| n.id != id),
@@ -688,6 +819,8 @@ impl Engine {
             }
             RecheckGit => self.check_git(),
             CheckForUpdates => self.check_updates(true),
+            ShowCrashReport { report, all } => self.show_crash_report(report, all),
+            AcknowledgeCrashReports(all) => self.acknowledge_crash_reports(all),
             OpenLogsFolder => {
                 let logs = self.dirs.logs();
                 let _ = std::fs::create_dir_all(&logs);
@@ -758,21 +891,35 @@ impl Engine {
             CreateBranchFrom { name, oid, checkout } => self.create_branch_from(name, oid, checkout),
             CreateTag { name, oid } => self.create_tag(name, oid),
             DeleteTag(n) => self.delete_tag(n),
-            CheckoutCommit(oid) => self.switch_to(SwitchTarget::Detached(oid), None),
+            CheckoutCommit(oid) => {
+                self.switch_to(SwitchTarget::Detached(oid), None);
+            }
             RevertCommit(oid) => self.revert_commit(oid),
             ResetToCommit(oid) => self.reset_to_commit(oid),
             RewordCommit { oid, message } => self.reword(oid, message),
             SquashCommits { target, sources, message } => self.squash(target, sources, message),
             MoveCommit { oid, to } => self.move_commit(oid, to),
-            CherryPickOnto { branch, oids } => self.switch_to(SwitchTarget::CherryPickOnto { branch, oids }, None),
+            CherryPickOnto { branch, oids } => {
+                self.switch_to(SwitchTarget::CherryPickOnto { branch, oids }, None);
+            }
 
-            SwitchBranch(b) => self.switch_to(SwitchTarget::Branch(b), None),
+            SwitchBranch(b) => {
+                self.switch_to(SwitchTarget::Branch(b), None);
+            }
             SwitchTo { target, bring_changes } => {
                 if self.discard_stale_prompt() {
                     return;
                 }
+                let link = match &self.state.prompt {
+                    Some(Prompt::SwitchWithChanges { link, .. }) => *link,
+                    _ => None,
+                };
                 self.clear_prompt_if(|p| matches!(p, Prompt::SwitchWithChanges { .. }));
-                self.switch_to(target, Some(bring_changes))
+                let repo_id = self.repo().map(|r| r.id);
+                let start = self.with_link(link, |e| e.switch_to(target, Some(bring_changes)));
+                if let Some(id) = repo_id.filter(|_| link.is_some()) {
+                    self.after_link_switch_started(id, link, start);
+                }
             }
             CreateBranch { name, from_current } => self.create_branch(name, from_current),
             RenameBranch { old, new } => self.rename_branch(old, new),
@@ -822,6 +969,15 @@ impl Engine {
             SignInWithToken(t) => self.sign_in_with_token(t),
             StartDeviceFlow => self.start_device_flow(),
             CancelDeviceFlow => self.cancel_device_flow(),
+            CancelSignIn => self.cancel_sign_in(),
+            ClearSignInError => {
+                if !self.state.account.sign_in_busy {
+                    self.state.account.sign_in_error = None;
+                    if !self.state.account.signing_in {
+                        self.state.account.error = None;
+                    }
+                }
+            }
             SignOut => self.sign_out(),
             LoadGitHubRepos => self.load_github_repos(),
 
@@ -840,15 +996,26 @@ impl Engine {
             AddUpstreamRemote { repo_id, url } => self.add_upstream_remote(repo_id, url),
 
             RefreshPullRequests => self.refresh_pull_requests(true),
-            CheckoutPullRequest(n) => self.checkout_pr(n, None),
+            CheckoutPullRequest(n) => {
+                self.checkout_pr(n, None);
+            }
             CheckoutPullRequestAs { number, branch } => {
                 if self.discard_stale_prompt() {
                     return;
                 }
+                let link = match &self.state.prompt {
+                    Some(Prompt::PrBranchName { link, .. }) => *link,
+                    _ => None,
+                };
                 self.clear_prompt_if(|p| matches!(p, Prompt::PrBranchName { .. }));
-                self.checkout_pr(number, Some(branch))
+                let repo_id = self.repo().map(|r| r.id);
+                let start = self.with_link(link, |e| e.checkout_pr(number, Some(branch)));
+                if let Some(id) = repo_id.filter(|_| link.is_some()) {
+                    self.after_link_switch_started(id, link, start);
+                }
             }
             RerunFailedChecks(n) => self.rerun_failed_checks(n),
+            SetPrBaseRemote { repo_id, remote } => self.set_pr_base_remote(repo_id, remote),
             CreatePullRequest => self.create_pull_request(),
 
             OpenLink(u) => self.open_link(u),
@@ -974,6 +1141,12 @@ impl Engine {
         if let Some(id) = self.state.prompt.as_ref().and_then(Self::helper_prompt_id) {
             self.answer_helper(id, HelperResponse::Cancelled);
         } else {
+            // R-105: the checkout a link was waiting on won't happen.
+            if let Some(Prompt::SwitchWithChanges { link: Some(link), .. } | Prompt::PrBranchName { link: Some(link), .. }) = &self.state.prompt
+                && self.pending_link_file.as_ref().is_some_and(|(t, ..)| t == link)
+            {
+                self.pending_link_file = None;
+            }
             self.take_prompt();
         }
     }
@@ -1048,12 +1221,9 @@ impl Engine {
             self.refresh_status();
             self.refresh_refs();
             self.refresh_other_summaries();
-            if let Some(r) = self.repo() {
-                let stale = r.last_fetch.map(|t| t.elapsed() > Duration::from_secs(600)).unwrap_or(true);
-                if stale && self.state.settings.behaviour.fetch_interval_minutes > 0 {
-                    self.fetch(false);
-                }
-            }
+            // §5.6: on focus, fetch if the last one was over 10 minutes ago
+            // (longer after failures).
+            self.background_fetch_if_due(Duration::from_secs(600));
             if self.state.tab == Tab::PullRequests {
                 self.refresh_pull_requests(false);
             }
@@ -1090,21 +1260,39 @@ impl Engine {
         if !self.state.focused {
             return;
         }
-        let interval = self.state.settings.behaviour.fetch_interval_minutes as u64;
-        if let Some(r) = self.repo() {
-            if interval > 0 {
-                // Exponential back-off after failures.
-                let backoff = 1u64 << r.fetch_failures.min(4);
-                let due = r.last_fetch.map(|t| t.elapsed() > Duration::from_secs(interval * 60 * backoff)).unwrap_or(true);
-                if due && r.busy.is_none() {
-                    self.fetch(false);
-                }
-            }
-        }
+        let interval = Duration::from_secs(u64::from(self.state.settings.behaviour.fetch_interval_minutes) * 60);
+        self.background_fetch_if_due(interval);
         if self.state.tab == Tab::PullRequests && self.last_pr_refresh.map(|t| t.elapsed() > Duration::from_secs(300)).unwrap_or(true) {
             self.refresh_pull_requests(false);
         }
         self.dirty = true;
+    }
+
+    /// Starts a background fetch of the selected repo if one is due (§5.6):
+    /// background fetching is on, the last fetch of this repo is at least
+    /// `base` ago (with exponential back-off after failures, R-95), nothing
+    /// else is running, and its remotes are known.
+    pub fn background_fetch_if_due(&mut self, base: Duration) {
+        if self.state.settings.behaviour.fetch_interval_minutes == 0 {
+            return;
+        }
+        let Some(r) = self.repo() else { return };
+        if r.busy.is_some() || !self.fetch_schedule.get(&r.id).copied().unwrap_or_default().due(base) {
+            return;
+        }
+        self.fetch(false);
+    }
+
+    /// Records a finished fetch of `repo_id` (R-95).
+    pub(crate) fn record_fetch(&mut self, repo_id: RepoId, ok: bool) {
+        let sched = self.fetch_schedule.entry(repo_id).or_default();
+        sched.last = Some(Instant::now());
+        sched.failures = if ok { 0 } else { sched.failures.saturating_add(1) };
+        let sched = *sched;
+        if let Some(rs) = self.repo_mut_if(repo_id) {
+            rs.last_fetch = sched.last;
+            rs.fetch_failures = sched.failures;
+        }
     }
 
     pub fn scheduled_refresh(&mut self, repo_id: RepoId, open_gen: u64) {
@@ -1635,5 +1823,396 @@ mod tests {
         assert_eq!(git(&b, &["symbolic-ref", "HEAD"]), "refs/heads/main");
         ctrl.flush().await;
         assert!(ctrl.wait_for(Duration::from_secs(2), |s| s.toasts.iter().any(|(_, t)| t.contains("Checked out pull request #1 in a"))).await);
+    }
+
+    /// A GitHub API base nothing listens on, so requests fail at once.
+    fn closed_api_base() -> String {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        drop(l);
+        format!("http://127.0.0.1:{port}")
+    }
+
+    /// Selects a repo (with a database row) whose remotes are `remotes`.
+    async fn select_github_repo(ctrl: &Controller, dir: &Path, remotes: &[(&str, &str)]) -> RepoId {
+        let remotes: Vec<gh_rustop_git::refs::Remote> =
+            remotes.iter().map(|(n, u)| gh_rustop_git::refs::Remote { name: (*n).into(), fetch_url: Some((*u).into()), push_url: None }).collect();
+        let dir = dir.to_path_buf();
+        on_engine(ctrl, move |e| {
+            let id = e.store.add_repo(&dir, "repo", None, &[]).unwrap();
+            let paths = gh_rustop_git::RepoPaths { workdir: dir.clone(), git_dir: dir.join(".git"), common_dir: dir.join(".git") };
+            let mut repo = RepoState::new(id, paths, "repo".into());
+            repo.remotes = Arc::new(remotes);
+            e.runner = GitRunner::new("missing-test-git");
+            e.state.selected = Some(id);
+            e.state.repo = Some(Box::new(repo));
+            id
+        })
+        .await
+    }
+
+    fn test_user(login: &str) -> gh_rustop_github::User {
+        gh_rustop_github::User { login: login.into(), id: 1, name: None, avatar_url: String::new() }
+    }
+
+    // R-40 / R-111: a token sign-in cancels a waiting browser sign-in (whose
+    // late result is then dropped) and keeps its own error for the dialog.
+    #[tokio::test]
+    async fn token_sign_in_supersedes_device_flow_and_reports_in_the_dialog() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctrl = controller(dir.path());
+        let base = closed_api_base();
+        let stale = on_engine(&ctrl, move |e| {
+            e.api_base = Some(base);
+            e.device_task = Some(tokio::spawn(std::future::pending::<()>()).abort_handle());
+            e.state.account.signing_in = true;
+            e.state.account.device_code = Some(gh_rustop_github::DeviceCode {
+                device_code: "d".into(),
+                user_code: "U".into(),
+                verification_uri: "https://github.com/login/device".into(),
+                expires_in: 900,
+                interval: 5,
+            });
+            let stale = e.auth_gen;
+            e.sign_in_with_token("  ghp_test  ".into());
+            assert!(e.device_task.is_none(), "the device flow task was cancelled");
+            assert!(!e.state.account.signing_in);
+            assert!(e.state.account.device_code.is_none());
+            assert!(e.state.account.sign_in_busy);
+            assert_ne!(e.auth_gen, stale);
+            stale
+        })
+        .await;
+        // What the cancelled flow would have reported is dropped.
+        let user = on_engine(&ctrl, move |e| {
+            crate::github::unless_superseded(stale, |e| e.state.account.user = Some(test_user("late")))(e);
+            e.state.account.user.clone()
+        })
+        .await;
+        assert_eq!(user, None);
+        assert!(ctrl.wait_for(Duration::from_secs(10), |s| !s.account.sign_in_busy).await);
+        let s = ctrl.snapshot();
+        assert!(s.account.sign_in_error.is_some(), "the token's error stays for the dialog");
+        assert_eq!(s.account.user, None);
+        assert_eq!(s.account.signed_in_gen, 0);
+        // Reopening the dialog forgets it.
+        ctrl.send(Action::ClearSignInError);
+        assert!(ctrl.wait_for(Duration::from_secs(2), |s| s.account.sign_in_error.is_none()).await);
+    }
+
+    // R-40: signing out drops a browser sign-in that was still running.
+    #[tokio::test]
+    async fn sign_out_drops_a_pending_device_flow() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctrl = controller(dir.path());
+        let (user, task_gone) = on_engine(&ctrl, |e| {
+            e.device_task = Some(tokio::spawn(std::future::pending::<()>()).abort_handle());
+            let stale = e.auth_gen;
+            e.sign_out();
+            crate::github::unless_superseded(stale, |e| e.state.account.user = Some(test_user("late")))(e);
+            (e.state.account.user.clone(), e.device_task.is_none())
+        })
+        .await;
+        assert_eq!(user, None);
+        assert!(task_gone);
+    }
+
+    // R-110: a session-only sign-in forgets the account saved before it, so
+    // a restart doesn't sign that one back in.
+    #[tokio::test]
+    async fn memory_only_sign_in_clears_the_saved_account() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctrl = controller(dir.path());
+        let (saved, memory_only, user, signed_in_gen) = on_engine(&ctrl, |e| {
+            e.api_base = Some(closed_api_base());
+            e.store.set_ui("account", &serde_json::json!({ "endpoint": "github.com", "login": "old" })).unwrap();
+            e.apply_sign_in(test_user("new"), "tok".into(), false);
+            let saved = e.store.ui::<serde_json::Value>("account").ok().flatten().filter(|v| !v.is_null());
+            (saved, e.state.account.memory_only, e.state.account.user.clone(), e.state.account.signed_in_gen)
+        })
+        .await;
+        assert_eq!(saved, None);
+        assert!(memory_only);
+        assert_eq!(user.map(|u| u.login), Some("new".into()));
+        assert_eq!(signed_in_gen, 1);
+    }
+
+    // R-107: after a rate limit, background refreshes don't call GitHub and
+    // a manual one says how long to wait.
+    #[tokio::test]
+    async fn rate_limit_backoff_skips_background_refreshes() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctrl = controller(dir.path());
+        select_github_repo(&ctrl, dir.path(), &[("origin", "https://github.com/o/r.git")]).await;
+        let (bg_loading, manual_loading, toasts, until) = on_engine(&ctrl, |e| {
+            e.api_base = Some(closed_api_base());
+            e.set_token_for_test("t");
+            let err = gh_rustop_github::ApiError::RateLimited { reset_at: now() + 600 };
+            e.api_error("Couldn't load pull requests", &err);
+            let until = e.rate_limited_until;
+            e.state.toasts.clear();
+            e.refresh_pull_requests(false);
+            let bg = e.repo().unwrap().prs.loading;
+            let bg_toasts = e.state.toasts.len();
+            e.refresh_pull_requests(true);
+            (bg || bg_toasts > 0, e.repo().unwrap().prs.loading, e.state.toasts.clone(), until)
+        })
+        .await;
+        assert!(!bg_loading, "a background refresh ran while rate limited");
+        assert!(!manual_loading);
+        assert!(toasts.iter().any(|(_, t)| t.contains("rate limit") && t.contains("minutes")), "{toasts:?}");
+        let wait = until.unwrap().saturating_duration_since(Instant::now());
+        assert!(wait > Duration::from_secs(500) && wait <= Duration::from_secs(600), "{wait:?}");
+    }
+
+    // R-108: refusals are recorded by PR number (what the Checks dialog
+    // reads) and the toast says what actually happened.
+    #[tokio::test]
+    async fn rerun_refusals_are_keyed_by_pr_number() {
+        use crate::github::RerunOutcome;
+        let dir = tempfile::tempdir().unwrap();
+        let ctrl = controller(dir.path());
+        let id = select_github_repo(&ctrl, dir.path(), &[("origin", "https://github.com/o/r.git")]).await;
+        let toasts = on_engine(&ctrl, move |e| {
+            let mut out = Vec::new();
+            e.finish_rerun(id, 5, RerunOutcome { started: 1, denied: 1, err: None });
+            out.push((e.repo().unwrap().prs.rerun_denied.contains(&5), e.state.toasts.last().unwrap().1.clone()));
+            e.finish_rerun(id, 5, RerunOutcome { started: 0, denied: 2, err: None });
+            out.push((e.repo().unwrap().prs.rerun_denied.contains(&5), e.state.toasts.last().unwrap().1.clone()));
+            e.finish_rerun(id, 5, RerunOutcome { started: 2, denied: 0, err: None });
+            out.push((e.repo().unwrap().prs.rerun_denied.contains(&5), e.state.toasts.last().unwrap().1.clone()));
+            out
+        })
+        .await;
+        // R-108: a partial success keeps re-runs available for the PR.
+        assert_eq!(toasts[0], (false, "Re-running 1 failed check of #5; GitHub didn't allow re-running 1".into()));
+        assert_eq!(toasts[1], (true, "GitHub didn't allow re-running the failed checks of #5".into()));
+        assert_eq!(toasts[2], (false, "Re-running 2 failed checks of #5".into()));
+    }
+
+    // R-42: with `origin` and `upstream` on GitHub, PRs come from `upstream`
+    // only once GitHub confirms `origin` is its fork; the override wins.
+    #[tokio::test]
+    async fn pr_base_checks_the_fork_parent_and_honours_the_override() {
+        use crate::github::{PR_BASE_KEY, PrBase};
+        let dir = tempfile::tempdir().unwrap();
+        let ctrl = controller(dir.path());
+        let id = select_github_repo(&ctrl, dir.path(), &[("origin", "https://github.com/me/r.git"), ("upstream", "https://github.com/parent/r.git")]).await;
+        // Unknown and the lookup fails (offline): origin, never a guess.
+        on_engine(&ctrl, |e| {
+            e.api_base = Some(closed_api_base());
+            e.set_token_for_test("t");
+            e.refresh_pull_requests(true);
+            assert!(e.fork_checks_running.contains("me/r"));
+            assert!(!e.repo().unwrap().prs.loading, "the list waits for the fork lookup");
+        })
+        .await;
+        assert!(ctrl.wait_for(Duration::from_secs(10), |s| s.repo.as_ref().unwrap().prs.base_repo == Some(("me".into(), "r".into()))).await);
+        let choices = on_engine(&ctrl, move |e| {
+            let mut v = Vec::new();
+            e.fork_parents.insert("me/r".into(), Some("parent/r".into()));
+            v.push(e.pr_base_choice_for_test(id));
+            e.fork_parents.insert("me/r".into(), None);
+            v.push(e.pr_base_choice_for_test(id));
+            e.store.set_answer(id, PR_BASE_KEY, Some("upstream")).unwrap();
+            v.push(e.pr_base_choice_for_test(id));
+            e.set_pr_base_remote(id, Some("nowhere".into()));
+            v.push(e.pr_base_choice_for_test(id));
+            e.set_pr_base_remote(id, None);
+            v.push(e.pr_base_choice_for_test(id));
+            v
+        })
+        .await;
+        let b = |o: &str, r: &str| Some(PrBase::Use(o.into(), "r".into(), r.into()));
+        assert_eq!(choices, vec![b("parent", "upstream"), b("me", "origin"), b("parent", "upstream"), b("parent", "upstream"), b("me", "origin")]);
+        let s = ctrl.snapshot();
+        assert!(s.errors.iter().any(|x| x.message.contains("nowhere isn't a GitHub remote")));
+        assert_eq!(s.repo.as_ref().unwrap().prs.base_override, None);
+    }
+
+    fn test_pr(number: u64, head_oid: Option<&str>) -> gh_rustop_github::PullRequest {
+        gh_rustop_github::PullRequest {
+            number,
+            title: format!("PR {number}"),
+            url: format!("https://github.com/o/r/pull/{number}"),
+            is_draft: false,
+            author: None,
+            author_avatar: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+            review_decision: None,
+            head_ref: "fix".into(),
+            base_ref: "main".into(),
+            head_repo: Some("fork/r".into()),
+            head_repo_clone_url: Some("https://github.com/fork/r.git".into()),
+            head_repo_ssh_url: Some("git@github.com:fork/r.git".into()),
+            head_owner: Some("fork".into()),
+            is_cross_repository: true,
+            maintainer_can_modify: false,
+            head_oid: head_oid.map(String::from),
+            checks_state: None,
+            checks: Vec::new(),
+        }
+    }
+
+    // R-40: a PR list fetched with the previous account's token never shows
+    // for the account signed in since.
+    #[tokio::test]
+    async fn pr_list_from_a_previous_account_is_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctrl = controller(dir.path());
+        let id = select_github_repo(&ctrl, dir.path(), &[("origin", "https://github.com/o/r.git")]).await;
+        let (stale, fresh) = on_engine(&ctrl, move |e| {
+            let base = ("o".to_string(), "r".to_string());
+            let r = e.repo_mut().unwrap();
+            r.prs.base_repo = Some(base.clone());
+            r.prs.loading = true;
+            let old_gen = e.auth_gen;
+            e.bump_auth_gen();
+            e.finish_pr_refresh(id, old_gen, base.clone(), Ok(vec![test_pr(1, None)]));
+            let r = e.repo().unwrap();
+            let stale = (r.prs.list.len(), r.prs.owner_repo.clone(), r.prs.loading);
+            e.finish_pr_refresh(id, e.auth_gen, base, Ok(vec![test_pr(1, None)]));
+            (stale, e.repo().unwrap().prs.list.len())
+        })
+        .await;
+        assert_eq!(stale, (0, None, false), "the old account's list was applied");
+        assert_eq!(fresh, 1);
+    }
+
+    // R-108: a new push (new head commit) makes re-running worth trying again.
+    #[tokio::test]
+    async fn new_pr_head_clears_rerun_refusal() {
+        use crate::github::RerunOutcome;
+        let dir = tempfile::tempdir().unwrap();
+        let ctrl = controller(dir.path());
+        let id = select_github_repo(&ctrl, dir.path(), &[("origin", "https://github.com/o/r.git")]).await;
+        let denied = on_engine(&ctrl, move |e| {
+            let base = ("o".to_string(), "r".to_string());
+            e.repo_mut().unwrap().prs.base_repo = Some(base.clone());
+            e.finish_pr_refresh(id, e.auth_gen, base.clone(), Ok(vec![test_pr(5, Some("old")), test_pr(6, Some("same"))]));
+            e.finish_rerun(id, 5, RerunOutcome { started: 0, denied: 1, err: None });
+            e.finish_rerun(id, 6, RerunOutcome { started: 0, denied: 1, err: None });
+            let before = e.repo().unwrap().prs.rerun_denied.clone();
+            e.finish_pr_refresh(id, e.auth_gen, base, Ok(vec![test_pr(5, Some("new")), test_pr(6, Some("same"))]));
+            (before, e.repo().unwrap().prs.rerun_denied.clone())
+        })
+        .await;
+        assert_eq!(denied.0, [5, 6].into_iter().collect());
+        assert_eq!(denied.1, [6].into_iter().collect(), "#5 got a new push; #6 didn't");
+    }
+
+    // R-109: a keyring write from a superseded sign-in never runs, and
+    // writes are serialized.
+    #[test]
+    fn keychain_writes_from_superseded_sign_ins_are_skipped() {
+        use crate::github::keychain_write_if_current;
+        use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+        let lock = Arc::new(parking_lot::Mutex::new(()));
+        let live = Arc::new(AtomicU64::new(1));
+        let writes = AtomicUsize::new(0);
+        assert_eq!(keychain_write_if_current(&lock, &live, 1, || writes.fetch_add(1, Ordering::SeqCst)), Some(0));
+        // A newer sign-in started: the older one's save is dropped.
+        live.store(2, Ordering::SeqCst);
+        assert_eq!(keychain_write_if_current(&lock, &live, 1, || writes.fetch_add(1, Ordering::SeqCst)), None);
+        assert_eq!(writes.load(Ordering::SeqCst), 1);
+        // A write waits for one in progress, then sees it was superseded.
+        let guard = lock.lock();
+        let (lock2, live2) = (lock.clone(), live.clone());
+        let t = std::thread::spawn(move || keychain_write_if_current(&lock2, &live2, 2, || "wrote"));
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!t.is_finished(), "the write didn't wait for the lock");
+        live.store(3, Ordering::SeqCst);
+        drop(guard);
+        assert_eq!(t.join().unwrap(), None);
+    }
+
+    // R-109: every auth change reaches the keyring workers' copy.
+    #[tokio::test]
+    async fn auth_changes_update_the_keyring_generation() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctrl = controller(dir.path());
+        let ok = on_engine(&ctrl, |e| {
+            let live = |e: &Engine| e.auth_gen_live.load(std::sync::atomic::Ordering::SeqCst);
+            let mut ok = live(e) == e.auth_gen;
+            e.api_base = Some(closed_api_base());
+            e.sign_in_with_token("tok".into());
+            ok &= live(e) == e.auth_gen;
+            e.cancel_sign_in();
+            ok &= live(e) == e.auth_gen;
+            e.sign_out();
+            ok && live(e) == e.auth_gen
+        })
+        .await;
+        assert!(ok);
+    }
+
+    // R-111: closing the Sign in dialog cancels a token check, whose late
+    // result is then dropped.
+    #[tokio::test]
+    async fn cancel_sign_in_drops_a_running_token_check() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctrl = controller(dir.path());
+        let base = closed_api_base();
+        let stale = on_engine(&ctrl, move |e| {
+            e.api_base = Some(base);
+            e.sign_in_with_token("ghp_test".into());
+            let stale = e.auth_gen;
+            e.state.account.sign_in_error = Some("old".into());
+            stale
+        })
+        .await;
+        ctrl.send(Action::CancelSignIn);
+        let (busy, error, user, gen_changed) = on_engine(&ctrl, move |e| {
+            let changed = e.auth_gen != stale;
+            crate::github::unless_superseded(stale, |e| e.state.account.user = Some(test_user("late")))(e);
+            (e.state.account.sign_in_busy, e.state.account.sign_in_error.clone(), e.state.account.user.clone(), changed)
+        })
+        .await;
+        assert!(!busy);
+        assert_eq!(error, None);
+        assert_eq!(user, None);
+        assert!(gen_changed);
+        // The token check's own (failed) answer is dropped too.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        assert_eq!(ctrl.snapshot().account.sign_in_error, None);
+    }
+
+    // R-39/R-41/R-42: an existing `pr/<n>` with no upstream (e.g. fetched
+    // from another base repo's pull ref) isn't silently reused for this PR.
+    #[tokio::test]
+    async fn checkout_pr_asks_before_reusing_an_untracked_branch() {
+        let dir = tempfile::tempdir().unwrap();
+        let ctrl = controller(dir.path());
+        let branch = |upstream: Option<&str>| gh_rustop_git::refs::Branch {
+            name: "pr/7".into(),
+            full_name: "refs/heads/pr/7".into(),
+            oid: "a".repeat(40),
+            is_remote: false,
+            upstream: upstream.map(String::from),
+            upstream_remote: None,
+            upstream_branch: None,
+            ahead: 0,
+            behind: 0,
+            tip_time: 0,
+            tip_summary: String::new(),
+        };
+        select_test_repo(&ctrl, dir.path(), vec![test_pr(7, Some(&"b".repeat(40)))], "https://github.com/o/r.git");
+        let prompts = on_engine(&ctrl, move |e| {
+            let mut out = Vec::new();
+            for (b, head) in [(branch(None), "b"), (branch(None), "a"), (branch(Some("refs/remotes/gh-rustop-fork-fork/fix")), "b")] {
+                let r = e.repo_mut().unwrap();
+                r.branches = Arc::new(vec![b]);
+                r.prs.list = Arc::new(vec![test_pr(7, Some(&head.repeat(40)))]);
+                e.state.prompt = None;
+                e.checkout_pr(7, None);
+                out.push(matches!(e.state.prompt, Some(Prompt::PrBranchName { number: 7, .. })));
+            }
+            out
+        })
+        .await;
+        // Untracked at another commit: ask. At the PR's head, or tracking the
+        // PR's head branch: reuse.
+        assert_eq!(prompts, vec![true, false, false]);
     }
 }

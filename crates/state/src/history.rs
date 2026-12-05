@@ -75,6 +75,7 @@ impl Engine {
                         loading: HashSet::new(),
                         known: 0,
                         done: false,
+                        walking_all: false,
                         labels,
                         unpushed: Arc::new(HashSet::new()),
                         search: None,
@@ -145,37 +146,67 @@ impl Engine {
         );
     }
 
+    /// Walks the whole history (the `End` key, R-118). The walk runs in
+    /// chunks, so page and search requests aren't stuck behind it, and stops
+    /// when HEAD or the repo changes (R-140).
     pub fn walk_all_history(&mut self) {
         let Some((id, generation, walk)) = self.history_gen() else { return };
+        {
+            let Some(h) = self.history_mut(id, generation) else { return };
+            if h.done || h.walking_all {
+                return;
+            }
+            h.walking_all = true;
+        }
+        if let Some(c) = self.walk_all_cancel.take() {
+            c.store(true, Ordering::Relaxed);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.walk_all_cancel = Some(cancel.clone());
         let tx = self.tx.clone();
         // Report progress while walking.
         let w2 = walk.clone();
-        let done = Arc::new(AtomicBool::new(false));
-        let d2 = done.clone();
+        let finished = Arc::new(AtomicBool::new(false));
+        let (f2, c2) = (finished.clone(), cancel.clone());
         tokio::spawn(async move {
-            while !d2.load(Ordering::Relaxed) {
+            while !f2.load(Ordering::Relaxed) && !c2.load(Ordering::Relaxed) {
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
                 let known = w2.known();
-                let _ = tx.send(Msg::Apply(Box::new(move |e: &mut Engine| {
-                    if let Some(h) = e.history_mut(id, generation) {
-                        h.known = h.known.max(known);
-                    }
-                })));
+                if tx
+                    .send(Msg::Apply(Box::new(move |e: &mut Engine| {
+                        if let Some(h) = e.history_mut(id, generation) {
+                            h.known = h.known.max(known);
+                        }
+                    })))
+                    .is_err()
+                {
+                    break;
+                }
             }
         });
         self.spawn_blocking(
             move || {
-                walk.walk_all();
-                done.store(true, Ordering::Relaxed);
+                walk.walk_all(&cancel);
+                finished.store(true, Ordering::Relaxed);
                 (walk.known(), walk.is_done())
             },
             move |e, (known, done)| {
                 if let Some(h) = e.history_mut(id, generation) {
                     h.known = h.known.max(known);
                     h.done |= done;
+                    h.walking_all = false;
                 }
             },
         );
+    }
+
+    /// Stops everything running for the current history walk: the search
+    /// and a full walk (HEAD or the repo changed).
+    pub fn cancel_history_background(&mut self) {
+        self.cancel_history_search();
+        if let Some(c) = self.walk_all_cancel.take() {
+            c.store(true, Ordering::Relaxed);
+        }
     }
 
     pub fn cancel_history_search(&mut self) {
@@ -200,7 +231,7 @@ impl Engine {
             return;
         }
         if let Some(h) = self.history_mut(id, generation) {
-            h.search = Some(SearchState { query: q.clone(), results: Arc::new(Vec::new()), done: false });
+            h.search = Some(SearchState { query: q.clone(), results: SearchResults::default(), done: false });
         }
         let cancel = Arc::new(AtomicBool::new(false));
         self.search_cancel = Some(cancel.clone());
@@ -209,9 +240,12 @@ impl Engine {
             move || {
                 let _ = walk.search(&q, &cancel, |batch| {
                     let _ = tx.send(Msg::Apply(Box::new(move |e: &mut Engine| {
+                        // R-29: a batch from an earlier search (even one for
+                        // the same text) is dropped, and appending never
+                        // copies the matches found so far.
                         if e.search_gen == search_gen {
                             if let Some(s) = e.history_mut(id, generation).and_then(|h| h.search.as_mut()) {
-                                Arc::make_mut(&mut s.results).extend(batch);
+                                s.results.extend(batch);
                             }
                         }
                     })));
@@ -417,15 +451,33 @@ impl Engine {
         let Some(r) = self.repo() else { return true };
         let dirty = r.status.files.iter().any(|f| f.kind != gh_rustop_git::status::ChangeKind::IndexOnly);
         if dirty {
-            self.set_prompt(Prompt::StashBeforeOperation { label: label.to_string(), then: Box::new(then) }, Some(r.id));
+            let pushed_confirmed = self.pushed_confirmed;
+            self.set_prompt(Prompt::StashBeforeOperation { label: label.to_string(), then: Box::new(then), pushed_confirmed }, Some(r.id));
             return false;
         }
         true
     }
 
     /// F6: warn before rewriting commits that are already on the upstream.
+    /// Separate from the clean-tree check, so confirming "Stash and
+    /// continue" doesn't skip it (R-82).
     fn check_pushed(&mut self, oldest: &str, then: Action) -> bool {
-        if self.confirmed {
+        let Some(o) = oid(oldest) else { return true };
+        self.warn_if_pushed(then, move |paths, up| history::on_upstream(paths, o, up))
+    }
+
+    /// R-83: resetting drops the commits after `target`; warn when any of
+    /// them is already on the upstream.
+    fn check_reset_pushed(&mut self, target: &str, then: Action) -> bool {
+        let Some(t) = oid(target) else { return true };
+        self.warn_if_pushed(then, move |paths, up| history::reset_drops_upstream_commits(paths, t, up))
+    }
+
+    /// Shows [`Prompt::RewritePushed`] (and returns false) when `pushed`
+    /// says the operation would rewrite commits already on the upstream,
+    /// unless the user confirmed that or turned the warning off.
+    fn warn_if_pushed(&mut self, then: Action, pushed: impl FnOnce(&gh_rustop_git::RepoPaths, &str) -> Result<bool, GitError>) -> bool {
+        if self.pushed_confirmed {
             return true;
         }
         let Some(r) = self.repo() else { return false };
@@ -433,18 +485,10 @@ impl Engine {
             return true;
         }
         let Some(up) = r.current_branch_info().and_then(|b| b.upstream.clone()) else { return true };
-        let paths = r.paths.clone();
-        let oldest = oldest.to_string();
-        let pushed = (|| {
-            let repo = paths.open_gix().ok()?;
-            let up_id = repo.find_reference(up.as_str()).ok()?.peel_to_id().ok()?.detach();
-            let o = oid(&oldest)?;
-            let base = repo.merge_base(o, up_id).ok()?.map(|i| i.detach())?;
-            Some(base == o)
-        })()
-        .unwrap_or(false);
-        if pushed {
-            self.set_prompt(Prompt::RewritePushed { then: Box::new(then) }, Some(r.id));
+        let repo_id = r.id;
+        let branch = r.current_branch().map(String::from);
+        if pushed(&r.paths, &up).unwrap_or(false) {
+            self.set_prompt(Prompt::RewritePushed { then: Box::new(then), branch }, Some(repo_id));
             return false;
         }
         true
@@ -464,11 +508,24 @@ impl Engine {
     }
 
     pub fn reset_to_commit(&mut self, c: String) {
+        if !self.check_reset_pushed(&c, Action::ResetToCommit(c.clone())) {
+            return;
+        }
         let Some(branch) = self.current_branch_ref() else { return };
+        let expected_symref = branch.clone();
         self.run_op(
             "Resetting",
             HelperPermissions::default(),
             move |ctx| async move {
+                // R-83: a branch switch queued ahead of this must not get
+                // the reset meant for the branch it was asked on.
+                let live = gh_rustop_git::refs::head(&ctx.paths)?.branch().map(|b| format!("refs/heads/{b}"));
+                if live.as_deref() != Some(expected_symref.as_str()) {
+                    return Err(GitError::new(
+                        GitErrorKind::HeadMoved,
+                        format!("{} is no longer checked out, so it wasn't reset.", expected_symref.trim_start_matches("refs/heads/")),
+                    ));
+                }
                 with_backup(&ctx, "Reset to here", vec![branch], || async {
                     ops::reset(&ctx.runner, ctx.wd(), ops::ResetMode::Mixed, &c).await.map(|_| gh_rustop_git::GitOutput::default())
                 })
@@ -480,7 +537,9 @@ impl Engine {
 
     pub fn reword(&mut self, c: String, message: String) {
         let then = Action::RewordCommit { oid: c.clone(), message: message.clone() };
-        if !self.confirmed && (!self.require_clean("Edit message", then.clone()) || !self.check_pushed(&c, then)) {
+        // The pushed warning first: "Stash and continue" must be the last
+        // question, since its stash runs as the first step of this op (R-82).
+        if !self.check_pushed(&c, then.clone()) || (!self.confirmed && !self.require_clean("Edit message", then)) {
             return;
         }
         let Some(branch) = self.current_branch_ref() else { return };
@@ -498,16 +557,17 @@ impl Engine {
 
     pub fn squash(&mut self, target: String, sources: Vec<String>, message: String) {
         let then = Action::SquashCommits { target: target.clone(), sources: sources.clone(), message: message.clone() };
+        // Any pushed commit among them means a force push later. Asked
+        // before "Stash and continue" (R-82).
+        for c in std::iter::once(&target).chain(sources.iter()) {
+            if !self.check_pushed(c, then.clone()) {
+                return;
+            }
+        }
         if !self.confirmed && !self.require_clean("Squash", then.clone()) {
             return;
         }
         let Some(branch) = self.current_branch_ref() else { return };
-        // Any pushed commit among them means a force push later.
-        for c in std::iter::once(&target).chain(sources.iter()) {
-            if !self.confirmed && !self.check_pushed(c, then.clone()) {
-                return;
-            }
-        }
         self.run_op(
             "Squashing",
             HelperPermissions { editor: true, askpass: true, ..Default::default() },
@@ -528,16 +588,14 @@ impl Engine {
             return;
         }
         let then = Action::MoveCommit { oid: c.clone(), to: to.clone() };
-        if !self.confirmed && !self.require_clean("Reorder", then.clone()) {
+        // Pushed warnings before "Stash and continue" (R-82).
+        if !self.check_pushed(&c, then.clone()) || !self.check_pushed(&to, then.clone()) {
+            return;
+        }
+        if !self.confirmed && !self.require_clean("Reorder", then) {
             return;
         }
         let Some(branch) = self.current_branch_ref() else { return };
-        if !self.confirmed && !self.check_pushed(&c, then.clone()) {
-            return;
-        }
-        if !self.confirmed && !self.check_pushed(&to, then) {
-            return;
-        }
         self.run_op(
             "Reordering",
             HelperPermissions { editor: true, askpass: true, ..Default::default() },
@@ -655,7 +713,6 @@ impl Engine {
     }
 }
 
-/// The oldest (furthest from HEAD) of `oids` on the first-parent chain.
 /// Runs a rebase plan under a backup. The prepared messages folder is
 /// recorded first so Continue/Skip after a conflict can still supply the
 /// reword/squash messages; it is removed as soon as no rebase is paused
@@ -672,22 +729,18 @@ async fn run_rewrite_plan(ctx: &OpCtx, action: &str, branch: String, plan: &reba
     r
 }
 
+/// The oldest (furthest from HEAD) of `oids` on HEAD's first-parent chain.
+/// Streams the chain and stops once all are found, instead of buffering a
+/// `rev-list` of the whole history (R-84).
 async fn oldest_of(ctx: &OpCtx, oids: &[String]) -> Result<String, GitError> {
-    let out = ctx.runner.cmd(ctx.wd()).args(["rev-list", "--first-parent", "HEAD"]).run().await?;
-    let mut last = None;
-    let want: HashSet<&str> = oids.iter().map(String::as_str).collect();
-    let mut found = 0;
-    for line in out.stdout_str().lines() {
-        if want.contains(line) {
-            last = Some(line.to_string());
-            found += 1;
-            if found == want.len() {
-                break;
-            }
-        }
-    }
-    if found < want.len() {
-        return Err(GitError::new(GitErrorKind::InvalidArgument, "Those commits aren't all on the current branch."));
-    }
-    last.ok_or_else(|| GitError::other("no commits"))
+    let not_on_branch = || GitError::new(GitErrorKind::InvalidArgument, "Those commits aren't all on the current branch.");
+    let targets: Vec<ObjectId> = oids.iter().map(|s| oid(s)).collect::<Option<_>>().ok_or_else(not_on_branch)?;
+    let paths = ctx.paths.clone();
+    let found = tokio::task::spawn_blocking(move || -> Result<Option<ObjectId>, GitError> {
+        let head = paths.open_gix()?.head_id().map_err(other)?.detach();
+        history::oldest_on_first_parent(&paths, head, &targets, usize::MAX)
+    })
+    .await
+    .map_err(other)??;
+    found.map(|o| o.to_string()).ok_or_else(not_on_branch)
 }

@@ -93,6 +93,8 @@ impl Engine {
     pub fn startup(&mut self) {
         #[cfg(feature = "bench")]
         gh_rustop_platform::bench_ipc::mark_phase("controller_startup_begin_ms");
+        // R-93: launch links wait for the repo list below.
+        self.startup_pending = true;
         self.check_git();
         let store = self.store.clone();
         let discarded = self.dirs.discarded();
@@ -148,6 +150,13 @@ impl Engine {
                 if let Some(t) = tab {
                     e.state.tab = t;
                 }
+                // R-93: launch arguments and links that arrived while the
+                // list loaded, now that known repos can be recognised. They
+                // go before restoring the last selection, which they replace.
+                e.startup_pending = false;
+                for a in std::mem::take(&mut e.deferred_launch) {
+                    e.handle(a);
+                }
                 let select = last.filter(|id| e.state.repo_entry(*id).is_some()).or_else(|| e.state.repos.first().map(|r| r.record.id));
                 if let (Some(id), None) = (select, e.state.selected) {
                     e.select_repo(id);
@@ -202,26 +211,53 @@ impl Engine {
         );
     }
 
+    /// §10 / R-114: crash reports from earlier runs that haven't been seen
+    /// yet are offered in a notice. They count as seen only once the user
+    /// opens or dismisses them, so closing the app first offers them again.
     fn check_crash_reports(&mut self) {
         let dir = self.dirs.crashes();
-        let Ok(rd) = std::fs::read_dir(&dir) else { return };
-        let mut newest: Option<(std::time::SystemTime, PathBuf)> = None;
-        for ent in rd.flatten() {
-            let p = ent.path();
-            if p.extension().map(|e| e == "txt").unwrap_or(false) && !p.with_extension("seen").exists() {
-                let t = ent.metadata().and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH);
-                if newest.as_ref().map(|(nt, _)| t > *nt).unwrap_or(true) {
-                    newest = Some((t, p));
+        self.spawn_blocking(
+            move || unseen_crash_reports(&dir),
+            |e, reports: Vec<PathBuf>| {
+                let Some(newest) = reports.last().cloned() else { return };
+                let text = match reports.len() {
+                    1 => "gh-rustop closed unexpectedly last time. A crash report was saved on this computer; nothing was sent.".to_string(),
+                    n => format!("gh-rustop closed unexpectedly {n} times. Crash reports were saved on this computer; nothing was sent."),
+                };
+                e.notice(
+                    text,
+                    vec![
+                        ("Show report".into(), Action::ShowCrashReport { report: newest, all: reports.clone() }),
+                        ("Don't show again".into(), Action::AcknowledgeCrashReports(reports)),
+                    ],
+                );
+            },
+        );
+    }
+
+    pub fn show_crash_report(&mut self, report: PathBuf, all: Vec<PathBuf>) {
+        let dir = self.dirs.crashes();
+        if !is_crash_report(&dir, &report) {
+            return;
+        }
+        if let Err(e) = launch::show_in_file_manager(&report) {
+            self.error_text("Couldn't open the file manager", &e.to_string(), None);
+        }
+        self.acknowledge_crash_reports(all);
+    }
+
+    pub fn acknowledge_crash_reports(&mut self, reports: Vec<PathBuf>) {
+        let dir = self.dirs.crashes();
+        self.spawn_blocking(
+            move || {
+                for p in reports.iter().filter(|p| is_crash_report(&dir, p)) {
+                    if let Err(e) = std::fs::write(p.with_extension("seen"), b"") {
+                        tracing::warn!(error = %e, "couldn't mark a crash report as seen");
+                    }
                 }
-            }
-        }
-        if let Some((_, p)) = newest {
-            let _ = std::fs::write(p.with_extension("seen"), b"");
-            self.notice(
-                "gh-rustop closed unexpectedly last time. A crash report was saved; nothing was sent.",
-                vec![("Show report".into(), Action::ShowInFileManager(Some(p.to_string_lossy().into_owned())))],
-            );
-        }
+            },
+            |_, ()| {},
+        );
     }
 
     // ------------------------------------------------------- repo list
@@ -383,6 +419,7 @@ impl Engine {
             }
         }
         self.removed_ids.insert(id);
+        self.fetch_schedule.remove(&id);
         self.summary_refreshed.remove(&id);
         self.followup_attempts.remove(&id);
         self.repo_common_dirs.remove(&id);
@@ -440,7 +477,8 @@ impl Engine {
         self.identity_gen += 1;
         self.co_authors_gen += 1;
         self.compare_gen += 1;
-        self.cancel_history_search();
+        self.fetch_after_refs = None;
+        self.cancel_history_background();
         self.prompt_queue.retain(|(_, repo_id)| repo_id.is_none());
         if self.prompt_repo.is_some() {
             self.take_prompt();
@@ -511,6 +549,9 @@ impl Engine {
                         let git_dir = paths.git_dir.clone();
                         e.repo_common_dirs.insert(id, common_dir.clone());
                         let mut rs = RepoState::new(id, paths, entry.record.name.clone());
+                        let sched = e.fetch_schedule.get(&id).copied().unwrap_or_default();
+                        rs.last_fetch = sched.last;
+                        rs.fetch_failures = sched.failures;
                         rs.is_github = entry.record.remote_keys.iter().any(|k| k.starts_with("github.com/"));
                         rs.format_problem = problem.map(|p| match p {
                             repo::FormatProblem::Reftable => "This repository uses the reftable format, which gh-rustop can't read yet.".to_string(),
@@ -544,10 +585,9 @@ impl Engine {
                         if e.state.tab == Tab::PullRequests {
                             e.refresh_pull_requests(false);
                         }
-                        let stale = e.state.settings.behaviour.fetch_interval_minutes > 0;
-                        if stale {
-                            e.fetch(false);
-                        }
+                        // R-95: the scheduled fetch needs the remotes, which
+                        // come with the refs: it runs once they've loaded.
+                        e.fetch_after_refs = Some(id);
                         for on_open in callbacks {
                             on_open(e, id);
                         }
@@ -784,7 +824,7 @@ impl Engine {
     pub fn on_head_changed(&mut self) {
         self.compare_gen += 1;
         self.co_authors_gen += 1;
-        self.cancel_history_search();
+        self.cancel_history_background();
         let compare_branch = self.repo_mut().and_then(|r| {
             r.history = None;
             r.compare.take().map(|c| (c.branch, c.other_is_remote))
@@ -884,6 +924,10 @@ impl Engine {
         }
         self.update_selected_summary();
         self.update_undo_moved();
+        if self.fetch_after_refs == Some(id) {
+            self.fetch_after_refs = None;
+            self.background_fetch_if_due(Duration::from_secs(600));
+        }
     }
 
     /// R-162: the compared branch moved or was deleted since the comparison
@@ -1044,11 +1088,12 @@ impl Engine {
             return;
         };
         let conflict_files: Vec<PathBuf> = r.conflicts.as_ref().map(|c| c.files.iter().map(|f| r.paths.workdir.join(&f.path)).collect()).unwrap_or_default();
+        let op_active = r.conflicts.is_some();
         let repo_id = r.id;
         let open_gen = self.open_gen;
         let tx = self.tx.clone();
         let pending = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        match crate::watch::RepoWatcher::start(&r.paths, &conflict_files, move || {
+        match crate::watch::RepoWatcher::start(&r.paths, &conflict_files, op_active, move || {
             use std::sync::atomic::Ordering;
             if pending.swap(true, Ordering::AcqRel) {
                 return;
@@ -1067,12 +1112,16 @@ impl Engine {
         }
     }
 
-    /// Re-arms the watcher when the set of conflicted files changes.
+    /// Re-arms the watcher when the set of conflicted files changes, or an
+    /// operation started or ended (R-99): `rebase-merge`/`rebase-apply`
+    /// created by an external `git rebase -i` are only watched once they
+    /// exist.
     fn update_conflict_watch(&mut self) {
         let Some(r) = self.repo() else { return };
         let want: Vec<PathBuf> = r.conflicts.as_ref().map(|c| c.files.iter().map(|f| r.paths.workdir.join(&f.path)).collect()).unwrap_or_default();
-        let have = self.watcher.as_ref().map(|w| w.conflict_files.clone());
-        if have.is_some() && have.as_ref() != Some(&want) {
+        let op_active = r.conflicts.is_some();
+        let Some(w) = self.watcher.as_ref() else { return };
+        if w.conflict_files != want || w.op_active != op_active {
             self.start_watching();
         }
     }
@@ -1538,6 +1587,25 @@ fn scan(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
 }
 
 /// A ref name as shown to the user.
+/// Crash reports in `dir` not yet marked seen, oldest first (R-114).
+fn unseen_crash_reports(dir: &Path) -> Vec<PathBuf> {
+    let Ok(rd) = std::fs::read_dir(dir) else { return Vec::new() };
+    let mut found: Vec<(std::time::SystemTime, PathBuf)> = rd
+        .flatten()
+        .map(|ent| ent.path())
+        .filter(|p| is_crash_report(dir, p) && !p.with_extension("seen").exists())
+        .map(|p| (std::fs::metadata(&p).and_then(|m| m.modified()).unwrap_or(std::time::UNIX_EPOCH), p))
+        .collect();
+    found.sort();
+    found.into_iter().map(|(_, p)| p).collect()
+}
+
+/// A `crash-*.txt` file directly in the crash folder (actions carry paths,
+/// so nothing else is ever revealed or written next to).
+fn is_crash_report(dir: &Path, p: &Path) -> bool {
+    p.parent() == Some(dir) && p.extension().is_some_and(|e| e == "txt") && p.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.starts_with("crash-"))
+}
+
 fn display_ref(name: &str) -> &str {
     name.strip_prefix("refs/heads/").or_else(|| name.strip_prefix("refs/remotes/")).or_else(|| name.strip_prefix("refs/tags/")).unwrap_or(name)
 }
@@ -1581,6 +1649,20 @@ mod tests {
 
     // R-63: a row whose refs couldn't be deleted stays, so the refs aren't
     // orphaned; refs that are already gone don't block deleting the row.
+    // R-114: only unseen `crash-*.txt` reports in the folder are offered.
+    #[test]
+    fn crash_reports_are_listed_until_seen() {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        std::fs::write(d.join("crash-1.txt"), "a").unwrap();
+        std::fs::write(d.join("crash-2.txt"), "b").unwrap();
+        std::fs::write(d.join("crash-2.seen"), "").unwrap();
+        std::fs::write(d.join("notes.txt"), "c").unwrap();
+        assert_eq!(unseen_crash_reports(d), vec![d.join("crash-1.txt")]);
+        assert!(!is_crash_report(d, &d.join("sub").join("crash-3.txt")));
+        assert!(unseen_crash_reports(&d.join("missing")).is_empty());
+    }
+
     #[tokio::test]
     async fn prune_keeps_row_when_refs_fail() {
         let dir = tempfile::tempdir().unwrap();

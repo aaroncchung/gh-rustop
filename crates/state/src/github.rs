@@ -2,6 +2,7 @@
 
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use gh_rustop_git::errors::{GitError, GitErrorKind};
@@ -31,7 +32,167 @@ fn account_key(login: &str) -> String {
     format!("{ENDPOINT}|{login}")
 }
 
+/// Cached answer to "is `origin` a fork, and of what?" (R-42).
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ForkParent {
+    parent: Option<String>,
+}
+
+fn fork_cache_key(origin: &str) -> String {
+    format!("github_fork_parent|{origin}")
+}
+
+/// How long a rate limit with no reset time holds background polls back.
+const DEFAULT_RATE_LIMIT_BACKOFF: Duration = Duration::from_secs(60);
+
+/// Per-repo answer key for F7's base remote override (R-42).
+pub(crate) const PR_BASE_KEY: &str = "pr_base_remote";
+
+/// How long a fork-parent lookup is remembered across restarts (R-42).
+const FORK_PARENT_TTL_SECS: i64 = 7 * 86400;
+
+/// How long after a failed fork-parent lookup it's tried again.
+const FORK_CHECK_RETRY: Duration = Duration::from_secs(600);
+
+/// Wraps a sign-in result so it's dropped if anything signed in, out or
+/// restarted the sign-in after `auth_gen` was taken (R-40).
+pub(crate) fn unless_superseded(auth_gen: u64, f: impl FnOnce(&mut Engine) + Send + 'static) -> crate::controller::Apply {
+    Box::new(move |e: &mut Engine| {
+        if e.auth_gen == auth_gen {
+            f(e);
+        }
+    })
+}
+
+/// Runs a keyring write while holding `lock`, only if no sign-in, sign-out
+/// or cancel happened since `auth_gen` was taken (R-109). Writes are
+/// serialized, so an older one can never land after a newer one.
+pub(crate) fn keychain_write_if_current<T>(lock: &parking_lot::Mutex<()>, live: &AtomicU64, auth_gen: u64, write: impl FnOnce() -> T) -> Option<T> {
+    let _guard = lock.lock();
+    (live.load(Ordering::SeqCst) == auth_gen).then(write)
+}
+
+/// How a Device Flow poll loop ended.
+#[derive(Debug, PartialEq)]
+pub(crate) enum DeviceOutcome {
+    Token(String),
+    Denied,
+    Error(String),
+    Expired,
+}
+
+/// Polls until GitHub answers or `deadline` (measured from when the code
+/// was received, R-135) passes. Never polls at or after the deadline.
+pub(crate) async fn poll_device_flow<F, Fut>(deadline: tokio::time::Instant, interval: u64, mut poll: F) -> DeviceOutcome
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<DevicePoll, ApiError>>,
+{
+    let mut interval = interval.max(5);
+    loop {
+        let wake = tokio::time::Instant::now() + Duration::from_secs(interval);
+        if wake >= deadline {
+            return DeviceOutcome::Expired;
+        }
+        tokio::time::sleep_until(wake).await;
+        match poll().await {
+            Ok(DevicePoll::Pending) | Err(ApiError::Network(_)) => {}
+            Ok(DevicePoll::SlowDown(n)) => interval = n.max(interval + 5),
+            Ok(DevicePoll::Token(t)) => return DeviceOutcome::Token(t),
+            Ok(DevicePoll::Denied) => return DeviceOutcome::Denied,
+            Ok(DevicePoll::Error(msg)) => return DeviceOutcome::Error(msg),
+            Ok(DevicePoll::Expired) => return DeviceOutcome::Expired,
+            Err(err) => return DeviceOutcome::Error(err.to_string()),
+        }
+    }
+}
+
+fn rate_limit_message(wait: Duration) -> String {
+    let mins = wait.as_secs().div_ceil(60).max(1);
+    format!("GitHub's API rate limit was reached. Try again in {mins} minute{}.", if mins == 1 { "" } else { "s" })
+}
+
+/// Which remote's GitHub repo PRs belong to (F7, R-42).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PrBase {
+    /// (owner, repo, remote name).
+    Use(String, String, String),
+    /// `origin` and `upstream` are both on GitHub, and whether `upstream` is
+    /// `origin`'s fork parent isn't known yet. `Use` is the fallback
+    /// (`origin`) until it is.
+    VerifyFork { origin: String, fallback: Box<PrBase> },
+}
+
+impl PrBase {
+    fn resolved(self) -> (String, String, String) {
+        match self {
+            PrBase::Use(o, n, r) => (o, n, r),
+            PrBase::VerifyFork { fallback, .. } => fallback.resolved(),
+        }
+    }
+}
+
+/// F7's base repo: the per-repo override if it names a GitHub remote;
+/// else `upstream` only when GitHub says `origin` is its fork
+/// (`origin_parent`: `None` unknown, `Some(None)` not a fork); else
+/// `origin`; else `upstream` or the first GitHub remote.
+pub(crate) fn choose_pr_base(remotes: &[gh_rustop_git::refs::Remote], override_remote: Option<&str>, origin_parent: Option<Option<&str>>) -> Option<PrBase> {
+    let gh = |x: &gh_rustop_git::refs::Remote| x.fetch_url.as_deref().and_then(url::owner_repo_of).map(|(o, n)| PrBase::Use(o, n, x.name.clone()));
+    let named = |name: &str| remotes.iter().find(|x| x.name == name).and_then(gh);
+    if let Some(b) = override_remote.and_then(named) {
+        return Some(b);
+    }
+    match (named("origin"), named("upstream")) {
+        (Some(PrBase::Use(oo, on, or)), Some(PrBase::Use(uo, un, ur))) if (&oo, &on) != (&uo, &un) => {
+            let origin = format!("{oo}/{on}");
+            let parent_is_upstream = |p: &str| p.eq_ignore_ascii_case(&format!("{uo}/{un}"));
+            match origin_parent {
+                None => Some(PrBase::VerifyFork { origin, fallback: Box::new(PrBase::Use(oo, on, or)) }),
+                Some(Some(p)) if parent_is_upstream(p) => Some(PrBase::Use(uo, un, ur)),
+                Some(_) => Some(PrBase::Use(oo, on, or)),
+            }
+        }
+        (Some(o), _) => Some(o),
+        (None, Some(u)) => Some(u),
+        (None, None) => remotes.iter().find_map(gh),
+    }
+}
+
+/// Failed checks to re-run (R-108): Actions runs, and other providers'
+/// check suites (each once).
+pub(crate) fn rerun_targets(pr: &PullRequest) -> (Vec<u64>, Vec<u64>) {
+    let mut runs = Vec::new();
+    let mut suites = Vec::new();
+    for c in pr.checks.iter().filter(|c| matches!(c.state, CheckState::Failure | CheckState::Error)) {
+        match (c.workflow_run_id, c.check_suite_id) {
+            (Some(run), _) if !runs.contains(&run) => runs.push(run),
+            (None, Some(s)) if !suites.contains(&s) => suites.push(s),
+            _ => {}
+        }
+    }
+    (runs, suites)
+}
+
+/// What a re-run of one PR's failed checks did (R-108).
+#[derive(Debug, Default)]
+pub(crate) struct RerunOutcome {
+    /// Runs and suites GitHub accepted.
+    pub started: usize,
+    /// Runs and suites GitHub refused (no permission).
+    pub denied: usize,
+    pub err: Option<ApiError>,
+}
+
 impl Engine {
+    /// A GitHub client for `token`, against the test server when set.
+    pub(crate) fn gh_client(&self, token: Option<String>) -> GitHub {
+        let gh = GitHub::new(token);
+        match &self.api_base {
+            Some(base) => gh.with_api_base(base),
+            None => gh,
+        }
+    }
+
     pub fn api_error(&mut self, title: &str, e: &ApiError) {
         match e {
             ApiError::Unauthorized => self.error_text(title, "Your GitHub sign-in has expired or was revoked.", Some(ErrorFix::SignInAgain)),
@@ -40,36 +201,83 @@ impl Engine {
                 "This organisation uses SAML single sign-on. Authorise gh-rustop for it, then try again.",
                 Some(ErrorFix::OpenUrl(url.clone())),
             ),
-            ApiError::RateLimited { .. } => self.toast("GitHub's API rate limit was reached. gh-rustop will try again later."),
+            ApiError::RateLimited { .. } => {
+                let wait = self.note_rate_limit(e).unwrap_or(DEFAULT_RATE_LIMIT_BACKOFF);
+                self.toast(rate_limit_message(wait));
+            }
             other => self.error_text(title, &other.to_string(), None),
         }
+    }
+
+    /// Records GitHub's back-off for a rate-limit error (R-107) and returns
+    /// how long it is; `None` for any other error.
+    pub(crate) fn note_rate_limit(&mut self, e: &ApiError) -> Option<Duration> {
+        if !matches!(e, ApiError::RateLimited { .. }) {
+            return None;
+        }
+        let wait = e.retry_after().filter(|d| !d.is_zero()).unwrap_or(DEFAULT_RATE_LIMIT_BACKOFF);
+        let until = Instant::now() + wait;
+        // Never shorten a longer back-off another request reported.
+        self.rate_limited_until = Some(self.rate_limited_until.map_or(until, |u| u.max(until)));
+        Some(wait)
+    }
+
+    /// Time left on the rate-limit back-off (R-107).
+    pub(crate) fn rate_limit_wait(&self) -> Option<Duration> {
+        self.rate_limited_until.and_then(|u| u.checked_duration_since(Instant::now())).filter(|d| !d.is_zero())
     }
 
     // ----------------------------------------------------------- account
 
     pub fn restore_account(&mut self) {
         let Some(saved) = self.store.ui::<SavedAccount>("account").ok().flatten() else { return };
+        let auth_gen = self.auth_gen;
+        // Keyring I/O never runs on the controller task (R-109).
         self.spawn_blocking(
             move || keychain::load_token(&account_key(&saved.login)).map(|t| (saved.login, t)),
-            |e, found| {
+            move |e, found| {
+                // Signed in or out meanwhile: that wins.
+                if e.auth_gen != auth_gen {
+                    return;
+                }
                 let Some((_login, token)) = found else { return };
                 e.set_token(Some(token));
                 let gh = e.github.clone();
-                e.spawn(async move { gh.user().await }, |e, r| match r {
-                    Ok(u) => e.state.account.user = Some(u),
-                    Err(ApiError::Unauthorized) => {
-                        e.set_token(None);
-                        e.notice("Your GitHub sign-in has expired. Sign in again to use GitHub features.", vec![]);
+                e.spawn(async move { gh.user().await }, move |e, r| {
+                    if e.auth_gen != auth_gen {
+                        return;
                     }
-                    Err(err) => tracing::info!(error = %err, "couldn't refresh the GitHub user"),
+                    match r {
+                        Ok(u) => e.state.account.user = Some(u),
+                        Err(ApiError::Unauthorized) => {
+                            e.set_token(None);
+                            e.notice("Your GitHub sign-in has expired. Sign in again to use GitHub features.", vec![]);
+                        }
+                        Err(err) => {
+                            e.note_rate_limit(&err);
+                            tracing::info!(error = %err, "couldn't refresh the GitHub user");
+                        }
+                    }
                 });
             },
         );
     }
 
+    #[cfg(test)]
+    pub(crate) fn set_token_for_test(&mut self, token: &str) {
+        self.set_token(Some(token.into()));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn pr_base_choice_for_test(&self, id: RepoId) -> Option<PrBase> {
+        self.pr_base_choice(id)
+    }
+
     fn set_token(&mut self, token: Option<String>) {
-        self.github = GitHub::new(token.clone());
+        self.github = self.gh_client(token.clone());
         self.token = token;
+        // A new client (or account) starts without the old one's back-off.
+        self.rate_limited_until = None;
     }
 
     pub fn sign_in_with_token(&mut self, token: String) {
@@ -77,37 +285,118 @@ impl Engine {
         if token.is_empty() {
             return;
         }
-        self.state.account.signing_in = true;
+        // R-40: a browser sign-in still waiting must not replace this one.
+        self.cancel_device_flow();
+        self.bump_auth_gen();
+        let auth_gen = self.auth_gen;
+        self.state.account.sign_in_busy = true;
+        self.state.account.sign_in_error = None;
         self.state.account.error = None;
-        let gh = GitHub::new(Some(token.clone()));
-        self.spawn(async move { gh.user().await.map(|u| (u, token)) }, |e, r| {
-            e.state.account.signing_in = false;
+        let gh = self.gh_client(Some(token.clone()));
+        self.spawn(async move { gh.user().await.map(|u| (u, token)) }, move |e, r| {
+            if e.auth_gen != auth_gen {
+                return;
+            }
             match r {
-                Ok((user, token)) => e.finish_sign_in(user, token),
-                Err(ApiError::Unauthorized) => e.state.account.error = Some("GitHub didn't accept that token.".into()),
-                Err(err) => e.state.account.error = Some(err.to_string()),
+                Ok((user, token)) => e.finish_sign_in(user, token, auth_gen),
+                Err(err) => {
+                    e.state.account.sign_in_busy = false;
+                    e.note_rate_limit(&err);
+                    e.state.account.sign_in_error = Some(match err {
+                        ApiError::Unauthorized => "GitHub didn't accept that token.".into(),
+                        err => err.to_string(),
+                    });
+                }
             }
         });
     }
 
-    fn finish_sign_in(&mut self, user: gh_rustop_github::User, token: String) {
+    /// Saves the token in the keyring off the controller task (R-109),
+    /// then signs in — unless something superseded this sign-in meanwhile.
+    fn finish_sign_in(&mut self, user: gh_rustop_github::User, token: String, auth_gen: u64) {
         let key = account_key(&user.login);
-        let memory_only = keychain::store_kind() == keychain::StoreKind::MemoryOnly || keychain::save_token(&key, &token).is_err();
-        if memory_only {
+        let t = token.clone();
+        let (lock, live) = (self.keychain_lock.clone(), self.auth_gen_live.clone());
+        self.spawn_blocking(
+            // R-109: a superseded sign-in never overwrites a newer token.
+            move || {
+                keychain::store_kind() == keychain::StoreKind::Keychain
+                    && keychain_write_if_current(&lock, &live, auth_gen, || keychain::save_token(&key, &t).is_ok()).unwrap_or(false)
+            },
+            move |e, saved| {
+                if e.auth_gen != auth_gen {
+                    // Signed out or replaced while saving: don't leave this
+                    // token behind unless it's the account signed in now.
+                    if saved && e.state.account.user.as_ref().map(|u| &u.login) != Some(&user.login) {
+                        e.delete_token_if_current(account_key(&user.login), Some(token));
+                    }
+                    return;
+                }
+                e.apply_sign_in(user, token, saved);
+            },
+        );
+    }
+
+    /// The account is signed in; `saved` says whether its token is in the
+    /// keyring.
+    pub(crate) fn apply_sign_in(&mut self, user: gh_rustop_github::User, token: String, saved: bool) {
+        if saved {
+            let _ = self.store.set_ui("account", &SavedAccount { endpoint: ENDPOINT.into(), login: user.login.clone() });
+        } else {
+            // R-110: nothing is kept for this account, so a restart must not
+            // bring back the one signed in before it.
+            let _ = self.store.set_ui::<Option<SavedAccount>>("account", &None);
             self.notice(
                 "No keyring (Secret Service) is available, so your GitHub sign-in is kept in memory for this session only. It's never written to disk.",
                 vec![],
             );
-        } else {
-            let _ = self.store.set_ui("account", &SavedAccount { endpoint: ENDPOINT.into(), login: user.login.clone() });
         }
-        self.state.account.memory_only = memory_only;
-        self.state.account.user = Some(user);
-        self.state.account.device_code = None;
+        let acc = &mut self.state.account;
+        acc.memory_only = !saved;
+        acc.user = Some(user);
+        acc.device_code = None;
+        acc.signing_in = false;
+        acc.sign_in_busy = false;
+        acc.sign_in_error = None;
+        acc.error = None;
+        acc.signed_in_gen += 1;
         self.state.errors.retain(|e| e.fix != Some(ErrorFix::SignInAgain));
         self.set_token(Some(token));
+        if let Some(r) = self.repo_mut() {
+            // Another account may see other PRs.
+            r.prs = PrState { base_override: r.prs.base_override.take(), ..PrState::default() };
+        }
         self.refresh_pull_requests(false);
         self.check_protected_branch();
+    }
+
+    /// Every change of account (or of the sign-in in progress) goes through
+    /// here, so keyring writes can tell they were superseded (R-109).
+    pub(crate) fn bump_auth_gen(&mut self) {
+        self.auth_gen += 1;
+        self.auth_gen_live.store(self.auth_gen, Ordering::SeqCst);
+    }
+
+    /// Deletes `key`'s token off the controller task, unless another sign-in
+    /// started meanwhile (it may be saving a token for the same login).
+    /// With `only`, only while the keyring still holds that token, so a
+    /// newer sign-in's token saved before this runs is kept (R-109).
+    fn delete_token_if_current(&self, key: String, only: Option<String>) {
+        let (lock, live, auth_gen) = (self.keychain_lock.clone(), self.auth_gen_live.clone(), self.auth_gen);
+        tokio::task::spawn_blocking(move || {
+            keychain_write_if_current(&lock, &live, auth_gen, || {
+                if only.is_none() || keychain::load_token(&key) == only {
+                    let _ = keychain::delete_token(&key);
+                }
+            });
+        });
+    }
+
+    /// Cancels whatever sign-in is in progress (browser or token) from the
+    /// sign-in dialog, so a late answer can't replace the account (R-111).
+    pub fn cancel_sign_in(&mut self) {
+        self.cancel_device_flow();
+        self.state.account.sign_in_error = None;
     }
 
     pub fn start_device_flow(&mut self) {
@@ -119,13 +408,17 @@ impl Engine {
             return;
         };
         self.cancel_device_flow();
+        let auth_gen = self.auth_gen;
         self.state.account.signing_in = true;
         self.state.account.error = None;
-        let gh = GitHub::new(None);
+        let gh = self.gh_client(None);
+        let api_base = self.api_base.clone();
         let tx = self.tx.clone();
         let task = tokio::spawn(async move {
+            // Every result is dropped once this flow was cancelled or
+            // superseded (R-40).
             let send = |f: Box<dyn FnOnce(&mut Engine) + Send>| {
-                let _ = tx.send(crate::controller::Msg::Apply(f));
+                let _ = tx.send(crate::controller::Msg::Apply(unless_superseded(auth_gen, f)));
             };
             let code = match gh.device_flow_start(&client_id).await {
                 Ok(c) => c,
@@ -138,6 +431,9 @@ impl Engine {
                     return;
                 }
             };
+            // R-135: the code's lifetime starts now, not after the browser
+            // opens or the first wait.
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(code.expires_in);
             let uri = code.verification_uri.clone();
             let c2 = code.clone();
             send(Box::new(move |e| {
@@ -151,86 +447,61 @@ impl Engine {
                     e.state.account.error = Some(msg);
                 }));
             }
-            let mut interval = code.interval.max(5);
-            let deadline = Instant::now() + Duration::from_secs(code.expires_in);
-            while Instant::now() < deadline {
-                tokio::time::sleep(Duration::from_secs(interval)).await;
-                match gh.device_flow_poll(&client_id, &code.device_code).await {
-                    Ok(DevicePoll::Pending) => {}
-                    Ok(DevicePoll::SlowDown(n)) => interval = n.max(interval + 5),
-                    Ok(DevicePoll::Token(t)) => {
-                        let gh2 = GitHub::new(Some(t.clone()));
-                        let user = gh2.user().await;
-                        send(Box::new(move |e| {
-                            e.state.account.signing_in = false;
-                            match user {
-                                Ok(u) => e.finish_sign_in(u, t),
-                                Err(err) => {
-                                    e.state.account.device_code = None;
-                                    e.state.account.error = Some(err.to_string());
-                                }
-                            }
-                        }));
-                        return;
-                    }
-                    Ok(DevicePoll::Denied) => {
-                        send(Box::new(|e| {
-                            e.state.account.signing_in = false;
-                            e.state.account.device_code = None;
-                            e.state.account.error = Some("Sign-in was cancelled on GitHub.".into());
-                        }));
-                        return;
-                    }
-                    Ok(DevicePoll::Error(msg)) => {
-                        send(Box::new(move |e| {
-                            e.state.account.signing_in = false;
-                            e.state.account.device_code = None;
-                            e.state.account.error = Some(msg);
-                        }));
-                        return;
-                    }
-                    Ok(DevicePoll::Expired) => break,
-                    Err(ApiError::Network(_)) => {}
-                    Err(err) => {
-                        let msg = err.to_string();
-                        send(Box::new(move |e| {
-                            e.state.account.signing_in = false;
-                            e.state.account.device_code = None;
-                            e.state.account.error = Some(msg);
-                        }));
-                        return;
-                    }
+            let outcome = poll_device_flow(deadline, code.interval, || gh.device_flow_poll(&client_id, &code.device_code)).await;
+            let fail = |msg: String| -> Box<dyn FnOnce(&mut Engine) + Send> {
+                Box::new(move |e| {
+                    e.state.account.signing_in = false;
+                    e.state.account.device_code = None;
+                    e.state.account.error = Some(msg);
+                })
+            };
+            match outcome {
+                DeviceOutcome::Token(t) => {
+                    let signed_in = GitHub::new(Some(t.clone()));
+                    let signed_in = match &api_base {
+                        Some(b) => signed_in.with_api_base(b),
+                        None => signed_in,
+                    };
+                    let user = signed_in.user().await;
+                    send(Box::new(move |e| match user {
+                        Ok(u) => e.finish_sign_in(u, t, auth_gen),
+                        Err(err) => fail(err.to_string())(e),
+                    }));
                 }
+                DeviceOutcome::Denied => send(fail("Sign-in was cancelled on GitHub.".into())),
+                DeviceOutcome::Error(msg) => send(fail(msg)),
+                DeviceOutcome::Expired => send(fail("The code expired. Start again.".into())),
             }
-            send(Box::new(|e| {
-                e.state.account.signing_in = false;
-                e.state.account.device_code = None;
-                e.state.account.error = Some("The code expired. Start again.".into());
-            }));
         });
         self.device_task = Some(task.abort_handle());
     }
 
+    /// Stops any sign-in in progress (browser or token); whatever it was
+    /// about to report is dropped (R-40).
     pub fn cancel_device_flow(&mut self) {
         if let Some(t) = self.device_task.take() {
             t.abort();
         }
+        self.bump_auth_gen();
         self.state.account.device_code = None;
         self.state.account.signing_in = false;
+        // A token check still running is superseded too; its result is
+        // dropped, so it mustn't leave the dialog busy (R-111).
+        self.state.account.sign_in_busy = false;
     }
 
     pub fn sign_out(&mut self) {
+        // R-40: a browser sign-in finishing later must not sign back in.
+        self.cancel_device_flow();
         if let Some(u) = self.state.account.user.take() {
-            let key = account_key(&u.login);
-            tokio::task::spawn_blocking(move || {
-                let _ = keychain::delete_token(&key);
-            });
+            self.delete_token_if_current(account_key(&u.login), None);
         }
         let _ = self.store.set_ui::<Option<SavedAccount>>("account", &None);
         self.set_token(None);
-        self.state.account = Account::default();
+        let signed_in_gen = self.state.account.signed_in_gen;
+        self.state.account = Account { signed_in_gen, ..Account::default() };
         if let Some(r) = self.repo_mut() {
-            r.prs = PrState::default();
+            r.prs = PrState { base_override: r.prs.base_override.take(), ..PrState::default() };
             r.protected_branch = None;
         }
     }
@@ -429,85 +700,215 @@ impl Engine {
 
     // ------------------------------------------------------- pull requests
 
-    /// Which GitHub repo PRs belong to (F7): the parent via `upstream` if
-    /// it exists, else `origin`.
+    /// F7's base for the selected repo (R-42). While whether `upstream` is
+    /// `origin`'s fork parent isn't known, that's `origin`.
     fn pr_base(&self) -> Option<(String, String, String)> {
-        let r = self.repo()?;
-        let pick = |name: &str| {
-            r.remotes.iter().find(|x| x.name == name).and_then(|x| x.fetch_url.as_deref().and_then(url::owner_repo_of).map(|(o, n)| (o, n, x.name.clone())))
-        };
-        pick("upstream")
-            .or_else(|| pick("origin"))
-            .or_else(|| r.remotes.iter().find_map(|x| x.fetch_url.as_deref().and_then(url::owner_repo_of).map(|(o, n)| (o, n, x.name.clone()))))
+        self.pr_base_choice(self.repo()?.id).map(PrBase::resolved)
+    }
+
+    fn pr_base_choice(&self, id: RepoId) -> Option<PrBase> {
+        let override_remote = self.store.answer(id, PR_BASE_KEY).ok().flatten();
+        let r = self.repo_if(id)?;
+        let parent = r.remote_owner_repo("origin").and_then(|o| self.fork_parent(&o));
+        choose_pr_base(&r.remotes, override_remote.as_deref(), parent.as_ref().map(|p| p.as_deref()))
+    }
+
+    /// What GitHub said about `origin`'s fork parent: in memory, else from
+    /// the cache while it's fresh (R-42).
+    fn fork_parent(&self, origin: &str) -> Option<Option<String>> {
+        if let Some(p) = self.fork_parents.get(origin) {
+            return Some(p.clone());
+        }
+        let (json, _, at) = self.store.cache_get(&fork_cache_key(origin)).ok().flatten()?;
+        if crate::controller::now() - at > FORK_PARENT_TTL_SECS {
+            return None;
+        }
+        serde_json::from_str::<ForkParent>(&json).ok().map(|p| p.parent)
+    }
+
+    /// Asks GitHub whether `origin` (owner/repo) is a fork, then refreshes
+    /// the PR list again. `false` when a recent lookup failed, so the
+    /// fallback base is used for now.
+    fn start_fork_check(&mut self, origin: String, user: bool) -> bool {
+        if self.fork_checks_running.contains(&origin) {
+            return true;
+        }
+        if self.fork_check_failed.get(&origin).is_some_and(|t| t.elapsed() < FORK_CHECK_RETRY) {
+            return false;
+        }
+        let Some((o, n)) = origin.split_once('/').map(|(o, n)| (o.to_string(), n.to_string())) else { return false };
+        self.fork_checks_running.insert(origin.clone());
+        let gh = self.github.clone();
+        let auth_gen = self.auth_gen;
+        self.spawn(async move { gh.repository(&o, &n).await }, move |e, r| {
+            e.fork_checks_running.remove(&origin);
+            // R-40: signed in or out meanwhile. What the old account could
+            // see isn't cached, and the new sign-in refreshes on its own.
+            if e.auth_gen != auth_gen {
+                return;
+            }
+            match r {
+                Ok(repo) => {
+                    let parent = repo.parent.map(|p| p.full_name.to_ascii_lowercase());
+                    if let Ok(json) = serde_json::to_string(&ForkParent { parent: parent.clone() }) {
+                        let _ = e.store.cache_put(&fork_cache_key(&origin), &json, None);
+                    }
+                    e.fork_check_failed.remove(&origin);
+                    e.fork_parents.insert(origin, parent);
+                }
+                Err(err) => {
+                    e.note_rate_limit(&err);
+                    tracing::info!(error = %err, "couldn't tell whether origin is a fork");
+                    e.fork_check_failed.insert(origin, Instant::now());
+                }
+            }
+            e.refresh_pull_requests(user);
+        });
+        true
+    }
+
+    /// F7's per-repo base override (R-42); `None` is automatic.
+    pub fn set_pr_base_remote(&mut self, repo_id: RepoId, remote: Option<String>) {
+        let Some(r) = self.repo_if(repo_id) else { return };
+        if let Some(name) = &remote {
+            if r.remote_owner_repo(name).is_none() {
+                self.error_text("Couldn't change where pull requests come from", &format!("{name} isn't a GitHub remote."), None);
+                return;
+            }
+        }
+        if let Err(err) = self.store.set_answer(repo_id, PR_BASE_KEY, remote.as_deref()) {
+            self.error_text("Couldn't change where pull requests come from", &err.to_string(), None);
+            return;
+        }
+        if let Some(r) = self.repo_mut() {
+            r.prs = PrState { base_override: remote, ..PrState::default() };
+        }
+        self.refresh_pull_requests(true);
     }
 
     pub fn refresh_pull_requests(&mut self, user: bool) {
         if self.token.is_none() || !self.state.focused && !user {
             return;
         }
-        let Some((owner, name, remote)) = self.pr_base() else { return };
-        let Some(r) = self.repo_mut() else { return };
-        if r.prs.loading {
+        // R-107: GitHub said to wait; background polls just skip.
+        if let Some(wait) = self.rate_limit_wait() {
+            if user {
+                self.toast(rate_limit_message(wait));
+            }
             return;
+        }
+        let Some(id) = self.repo().map(|r| r.id) else { return };
+        let override_remote = self.store.answer(id, PR_BASE_KEY).ok().flatten();
+        if let Some(r) = self.repo_mut() {
+            r.prs.base_override = override_remote;
+        }
+        if self.repo().is_some_and(|r| r.prs.loading) {
+            return;
+        }
+        let (owner, name, remote) = match self.pr_base_choice(id) {
+            None => return,
+            Some(PrBase::VerifyFork { origin, fallback }) => {
+                if self.start_fork_check(origin, user) {
+                    return;
+                }
+                fallback.resolved()
+            }
+            Some(b) => b.resolved(),
+        };
+        let Some(r) = self.repo_mut() else { return };
+        let owner_repo = format!("{owner}/{name}");
+        if r.prs.owner_repo.as_deref().is_some_and(|x| x != owner_repo) {
+            // A list from another repo means nothing here (R-39, R-42).
+            r.prs = PrState { base_override: r.prs.base_override.take(), ..PrState::default() };
         }
         r.prs.loading = true;
         r.prs.base_repo = Some((owner.clone(), name.clone()));
         r.prs.base_remote = Some(remote);
-        let id = r.id;
         self.last_pr_refresh = Some(Instant::now());
         let gh = self.github.clone();
-        self.spawn(async move { gh.pull_requests(&owner, &name).await }, move |e, res| {
-            let Some(r) = e.repo_mut().filter(|r| r.id == id) else { return };
-            r.prs.loading = false;
-            match res {
-                Ok(list) => {
-                    r.prs.list = Arc::new(list);
-                    r.prs.fetched_at = Some(Instant::now());
-                    r.prs.error = None;
-                }
-                Err(ApiError::RateLimited { .. }) => {
-                    r.prs.error = Some("GitHub's API rate limit was reached. Trying again later.".into());
-                }
-                Err(err) => {
-                    r.prs.error = Some(err.to_string());
-                    if matches!(err, ApiError::Unauthorized | ApiError::SsoRequired { .. }) {
-                        e.api_error("Couldn't load pull requests", &err);
-                    }
+        let (o2, n2) = (owner.clone(), name.clone());
+        let auth_gen = self.auth_gen;
+        self.spawn(async move { gh.pull_requests(&o2, &n2).await }, move |e, res| e.finish_pr_refresh(id, auth_gen, (owner, name), res));
+    }
+
+    /// Applies a PR list fetched for `id`'s `base` while `auth_gen` was
+    /// current.
+    pub(crate) fn finish_pr_refresh(&mut self, id: RepoId, auth_gen: u64, base: (String, String), res: Result<Vec<PullRequest>, ApiError>) {
+        let owner_repo = format!("{}/{}", base.0, base.1);
+        // R-40: a list fetched with a previous account's token must never
+        // show for the new one. Only stop the spinner for it.
+        if self.auth_gen != auth_gen {
+            if let Some(r) = self.repo_mut().filter(|r| r.id == id && r.prs.base_repo.as_ref() == Some(&base)) {
+                r.prs.loading = false;
+            }
+            return;
+        }
+        if let Err(err) = &res {
+            self.note_rate_limit(err);
+        }
+        let wait = self.rate_limit_wait().unwrap_or(DEFAULT_RATE_LIMIT_BACKOFF);
+        let Some(r) = self.repo_mut().filter(|r| r.id == id) else { return };
+        // The base changed while this loaded: it isn't this list (R-42).
+        if r.prs.base_repo.as_ref() != Some(&base) {
+            return;
+        }
+        r.prs.loading = false;
+        match res {
+            Ok(list) => {
+                // R-108: a new push gets new check runs, which may be
+                // re-runnable even if the old ones weren't.
+                let old = Arc::clone(&r.prs.list);
+                r.prs.rerun_denied.retain(|n| {
+                    let head = |l: &[PullRequest]| l.iter().find(|p| p.number == *n).map(|p| p.head_oid.clone());
+                    head(&old) == head(&list)
+                });
+                r.prs.list = Arc::new(list);
+                r.prs.owner_repo = Some(owner_repo);
+                r.prs.fetched_at = Some(Instant::now());
+                r.prs.error = None;
+            }
+            Err(ApiError::RateLimited { .. }) => {
+                r.prs.error = Some(rate_limit_message(wait));
+            }
+            Err(err) => {
+                r.prs.error = Some(err.to_string());
+                if matches!(err, ApiError::Unauthorized | ApiError::SsoRequired { .. }) {
+                    self.api_error("Couldn't load pull requests", &err);
                 }
             }
-        });
+        }
     }
 
     /// Check out a PR (F7): same-repo PRs track `<base remote>/<head>`;
     /// fork PRs get a `gh-rustop-fork-<owner>` remote and `pr/<n>`;
     /// deleted forks fetch `refs/pull/<n>/head`.
-    pub fn checkout_pr(&mut self, number: u64, name_override: Option<String>) {
+    pub fn checkout_pr(&mut self, number: u64, name_override: Option<String>) -> CheckoutStart {
         let title = "Couldn't check out the pull request";
-        let Some(r) = self.repo() else { return };
+        let Some(r) = self.repo() else { return CheckoutStart::Refused };
         let Some(pr) = r.prs.list.iter().find(|p| p.number == number).cloned() else {
             self.error_text(title, &format!("Pull request #{number} wasn't found. Refresh the list and try again."), None);
-            return;
+            return CheckoutStart::Refused;
         };
         if !url::valid_branch_name(&pr.head_ref) {
             self.error_text(title, "GitHub returned an invalid branch name for the pull request.", None);
-            return;
+            return CheckoutStart::Refused;
         }
-        let Some(base_remote) = r.prs.base_remote.clone() else { return };
+        let Some(base_remote) = r.prs.base_remote.clone() else { return CheckoutStart::Refused };
         let base_url = r.remotes.iter().find(|x| x.name == base_remote).and_then(|x| x.fetch_url.clone()).unwrap_or_default();
         let ssh = base_url.starts_with("git@") || base_url.starts_with("ssh://");
         let fork = if pr.is_cross_repository && pr.head_repo.is_some() {
             let Some(owner) = pr.head_owner.as_deref().filter(|o| url::valid_name_component(o)) else {
                 self.error_text(title, "GitHub returned an invalid repository owner for the fork.", None);
-                return;
+                return CheckoutStart::Refused;
             };
             let fork_url = if ssh { &pr.head_repo_ssh_url } else { &pr.head_repo_clone_url };
             let Some(fork_url) = fork_url else {
                 self.error_text(title, "The fork's URL is unknown.", None);
-                return;
+                return CheckoutStart::Refused;
             };
             if !url::valid_github_clone_url(fork_url) {
                 self.error_text(title, "GitHub returned an invalid clone URL for the fork.", None);
-                return;
+                return CheckoutStart::Refused;
             }
             let fork_url = if !ssh && !fork_url.ends_with(".git") { format!("{fork_url}.git") } else { fork_url.clone() };
             Some((format!("gh-rustop-fork-{owner}"), fork_url))
@@ -521,18 +922,22 @@ impl Engine {
         } else {
             Some(format!("refs/remotes/{base_remote}/{}", pr.head_ref))
         };
+        let link = self.current_link(r.id);
         if let Some(existing) = r.branches.iter().find(|b| !b.is_remote && b.name == local) {
-            if existing.upstream.is_some() && existing.upstream != expected_upstream && name_override.is_none() {
-                self.set_prompt(Prompt::PrBranchName { number, suggestion: format!("{local}-2") }, Some(r.id));
-                return;
+            // R-39/R-41/R-42: reuse it only if it's this PR's branch. One
+            // with no upstream (e.g. an earlier `pr/<n>` from another base
+            // repo's pull ref) counts only when it's at the PR's head, or
+            // for a deleted fork when there's only one GitHub repo it could
+            // have come from.
+            let is_this_pr = match &existing.upstream {
+                Some(_) => existing.upstream == expected_upstream,
+                None => pr.head_oid.as_deref() == Some(existing.oid.as_str()) || (expected_upstream.is_none() && r.github_remotes().len() <= 1),
+            };
+            if !is_this_pr && name_override.is_none() {
+                self.set_prompt(Prompt::PrBranchName { number, suggestion: format!("{local}-2"), link }, Some(r.id));
+                return CheckoutStart::Queued;
             }
-            if r.current_branch() != Some(local.as_str()) {
-                self.switch_to(SwitchTarget::Branch(local), None);
-            }
-            return;
-        }
-        if r.status.files.iter().any(|f| f.kind != gh_rustop_git::status::ChangeKind::IndexOnly) && !self.confirmed {
-            // Make sure the fetch happens first; switching then asks about changes.
+            return self.switch_to(SwitchTarget::Branch(local), None);
         }
         let net = self.network_config();
         let store = self.store.clone();
@@ -577,19 +982,25 @@ impl Engine {
             move |e, repo_id, r| match r {
                 Ok((target, fetched, paths)) => {
                     if e.is_current(repo_id) {
-                        e.switch_to(target, None);
+                        let start = e.with_link(link, |e| e.switch_to(target, None));
+                        e.after_link_switch_started(repo_id, link, start);
                     } else if e.state.repo_entry(repo_id).is_none() {
                         // R-157: removed from the list while fetching.
                         tracing::info!(repo_id, "dropped a pull request checkout for a removed repo");
                     } else {
                         // R-157: the user switched repos meanwhile. Finish on
                         // this repo, never the one selected now.
+                        e.take_link_file(repo_id, link);
                         e.switch_unselected_repo(repo_id, paths, target, fetched, number);
                     }
                 }
-                Err(err) => e.network_error(repo_id, title, &err),
+                Err(err) => {
+                    e.take_link_file(repo_id, link);
+                    e.network_error(repo_id, title, &err)
+                }
             },
         );
+        CheckoutStart::Queued
     }
 
     /// Checks out a fetched pull request's branch in `repo_id`, a repo that
@@ -662,47 +1073,67 @@ impl Engine {
         let Some(pr) = r.prs.list.iter().find(|p| p.number == number).cloned() else { return };
         let Some((owner, name)) = r.prs.base_repo.clone() else { return };
         let id = r.id;
+        if let Some(wait) = self.rate_limit_wait() {
+            self.toast(rate_limit_message(wait));
+            return;
+        }
+        let (runs, suites) = rerun_targets(&pr);
+        if runs.is_empty() && suites.is_empty() {
+            self.toast("None of the failed checks can be re-run from gh-rustop");
+            return;
+        }
         let gh = self.github.clone();
         self.spawn(
             async move {
-                let mut runs = Vec::new();
-                let mut suites = Vec::new();
-                for c in pr.checks.iter().filter(|c| matches!(c.state, CheckState::Failure | CheckState::Error)) {
-                    match (c.workflow_run_id, c.check_suite_id) {
-                        (Some(run), _) if !runs.contains(&run) => runs.push(run),
-                        (None, Some(s)) if !suites.contains(&s) => suites.push(s),
-                        _ => {}
-                    }
-                }
-                let mut denied = Vec::new();
-                let mut err = None;
+                let mut out = RerunOutcome::default();
+                let record = |r: Result<(), ApiError>, out: &mut RerunOutcome| match r {
+                    Ok(()) => out.started += 1,
+                    // No permission to re-run it (or it can't be seen).
+                    Err(ApiError::Forbidden(_) | ApiError::NotFound) => out.denied += 1,
+                    Err(e) => out.err = Some(e),
+                };
                 for run in runs {
-                    if let Err(e) = gh.rerun_failed_jobs(&owner, &name, run).await {
-                        err = Some(e);
-                    }
+                    let r = gh.rerun_failed_jobs(&owner, &name, run).await;
+                    record(r, &mut out);
                 }
                 for s in suites {
-                    match gh.rerequest_check_suite(&owner, &name, s).await {
-                        Ok(()) => {}
-                        Err(ApiError::Forbidden(_) | ApiError::NotFound) => denied.push(s),
-                        Err(e) => err = Some(e),
-                    }
+                    let r = gh.rerequest_check_suite(&owner, &name, s).await;
+                    record(r, &mut out);
                 }
-                (denied, err)
+                out
             },
-            move |e, (denied, err)| {
-                if let Some(r) = e.repo_mut().filter(|r| r.id == id) {
-                    r.prs.rerun_denied.extend(denied);
-                }
-                match err {
-                    Some(err) => e.api_error("Couldn't re-run the checks", &err),
-                    None => e.toast("Re-running failed checks"),
-                }
-                if e.is_current(id) {
-                    e.refresh_pull_requests(true);
-                }
-            },
+            move |e, out| e.finish_rerun(id, number, out),
         );
+    }
+
+    /// Records a re-run's refusals by PR number, which is what the Checks
+    /// dialog looks up, and says what happened (R-108).
+    pub(crate) fn finish_rerun(&mut self, id: RepoId, number: u64, out: RerunOutcome) {
+        if let Some(r) = self.repo_mut().filter(|r| r.id == id) {
+            // R-108: only a PR none of whose checks could be re-run is
+            // marked; a partial success keeps re-runs available.
+            if out.started > 0 {
+                r.prs.rerun_denied.remove(&number);
+            } else if out.denied > 0 {
+                r.prs.rerun_denied.insert(number);
+            }
+        }
+        let plural = |n: usize| if n == 1 { "" } else { "s" };
+        match (&out.err, out.started, out.denied) {
+            (Some(err), 0, _) => self.api_error("Couldn't re-run the checks", err),
+            (Some(err), started, _) => {
+                self.note_rate_limit(err);
+                self.toast(format!("Re-running {started} failed check{} of #{number}; others couldn't be re-run: {err}", plural(started)));
+            }
+            (None, 0, _) => self.toast(format!("GitHub didn't allow re-running the failed checks of #{number}")),
+            (None, started, 0) => self.toast(format!("Re-running {started} failed check{} of #{number}", plural(started))),
+            (None, started, denied) => {
+                self.toast(format!("Re-running {started} failed check{} of #{number}; GitHub didn't allow re-running {denied}", plural(started)))
+            }
+        }
+        if self.is_current(id) && self.rate_limit_wait().is_none() {
+            self.refresh_pull_requests(true);
+        }
     }
 
     /// Opens GitHub's compare page, publishing the branch first (F7).
@@ -738,7 +1169,8 @@ impl Engine {
 
     /// F2: warn before committing to a protected branch.
     pub fn check_protected_branch(&mut self) {
-        if self.token.is_none() {
+        // A background check: skipped while rate limited (R-107).
+        if self.token.is_none() || self.rate_limit_wait().is_some() {
             return;
         }
         let Some(r) = self.repo() else { return };
@@ -749,7 +1181,15 @@ impl Engine {
         let id = r.id;
         let local = info.name.clone();
         let gh = self.github.clone();
+        let auth_gen = self.auth_gen;
         self.spawn(async move { gh.is_branch_protected(&o, &n, &branch).await }, move |e, res| {
+            // R-40: another account's answer means nothing now.
+            if e.auth_gen != auth_gen {
+                return;
+            }
+            if let Err(err) = &res {
+                e.note_rate_limit(err);
+            }
             if let Some(r) = e.repo_mut().filter(|r| r.id == id && r.current_branch() == Some(local.as_str())) {
                 r.protected_branch = res.ok();
             }
@@ -837,17 +1277,145 @@ pub fn version_newer(a: &str, b: &str) -> bool {
     parse(a) > parse(b)
 }
 
-#[allow(dead_code)]
-fn pr_matches(pr: &PullRequest, branch: &str) -> bool {
-    pr.head_ref == branch
-}
-
 #[cfg(test)]
 mod tests {
+    use super::*;
+    use gh_rustop_git::refs::Remote;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
     #[test]
     fn versions() {
         assert!(super::version_newer("0.2.0", "0.1.9"));
         assert!(!super::version_newer("0.1.0", "0.1.0"));
         assert!(super::version_newer("1.0.0", "0.9.12"));
+    }
+
+    fn remote(name: &str, u: &str) -> Remote {
+        Remote { name: name.into(), fetch_url: Some(u.into()), push_url: None }
+    }
+
+    fn base(o: &str, n: &str, r: &str) -> PrBase {
+        PrBase::Use(o.into(), n.into(), r.into())
+    }
+
+    // R-42: `upstream` is the PR base only when GitHub says `origin` is its
+    // fork; a per-repo override wins.
+    #[test]
+    fn pr_base_uses_upstream_only_for_a_confirmed_fork_parent() {
+        let remotes = vec![remote("origin", "https://github.com/Me/Tool.git"), remote("upstream", "git@github.com:Parent/Tool.git")];
+        // Unknown yet: verify, with origin meanwhile.
+        assert_eq!(
+            choose_pr_base(&remotes, None, None),
+            Some(PrBase::VerifyFork { origin: "me/tool".into(), fallback: Box::new(base("me", "tool", "origin")) })
+        );
+        // Not a fork: an unrelated `upstream` is ignored.
+        assert_eq!(choose_pr_base(&remotes, None, Some(None)), Some(base("me", "tool", "origin")));
+        // A fork of something else.
+        assert_eq!(choose_pr_base(&remotes, None, Some(Some("someone/else"))), Some(base("me", "tool", "origin")));
+        // Confirmed fork of `upstream` (case-insensitively).
+        assert_eq!(choose_pr_base(&remotes, None, Some(Some("parent/tool"))), Some(base("parent", "tool", "upstream")));
+        // The user's choice wins either way.
+        assert_eq!(choose_pr_base(&remotes, Some("origin"), Some(Some("parent/tool"))), Some(base("me", "tool", "origin")));
+        assert_eq!(choose_pr_base(&remotes, Some("upstream"), Some(None)), Some(base("parent", "tool", "upstream")));
+        // An override naming a missing or non-GitHub remote is ignored.
+        let mut more = remotes.clone();
+        more.push(remote("mirror", "https://gitlab.com/me/tool.git"));
+        assert_eq!(choose_pr_base(&more, Some("mirror"), Some(None)), Some(base("me", "tool", "origin")));
+        assert_eq!(choose_pr_base(&more, Some("gone"), Some(None)), Some(base("me", "tool", "origin")));
+        // Only one GitHub remote: no question to ask.
+        assert_eq!(choose_pr_base(&[remote("upstream", "https://github.com/p/t")], None, None), Some(base("p", "t", "upstream")));
+        assert_eq!(choose_pr_base(&[remote("fork", "https://github.com/p/t")], None, None), Some(base("p", "t", "fork")));
+        assert_eq!(choose_pr_base(&[remote("origin", "https://gitlab.com/p/t")], None, None), None);
+    }
+
+    // R-135: the deadline counts from when the code arrived, and nothing is
+    // polled at or after it.
+    #[tokio::test(start_paused = true)]
+    async fn device_flow_stops_polling_at_the_deadline() {
+        let polls = Arc::new(AtomicUsize::new(0));
+        let start = tokio::time::Instant::now();
+        let deadline = start + Duration::from_secs(12);
+        let p = polls.clone();
+        let out = poll_device_flow(deadline, 5, move || {
+            p.fetch_add(1, Ordering::SeqCst);
+            async { Ok(DevicePoll::Pending) }
+        })
+        .await;
+        assert_eq!(out, DeviceOutcome::Expired);
+        assert_eq!(polls.load(Ordering::SeqCst), 2, "polls at 5 s and 10 s only");
+        assert!(tokio::time::Instant::now() < deadline);
+
+        // Already too late for one interval (e.g. the browser took long to
+        // open): no poll at all.
+        let p = polls.clone();
+        let out = poll_device_flow(tokio::time::Instant::now() + Duration::from_secs(3), 5, move || {
+            p.fetch_add(1, Ordering::SeqCst);
+            async { Ok(DevicePoll::Pending) }
+        })
+        .await;
+        assert_eq!(out, DeviceOutcome::Expired);
+        assert_eq!(polls.load(Ordering::SeqCst), 2);
+
+        // slow_down stretches the interval; a token ends it.
+        let n = Arc::new(AtomicUsize::new(0));
+        let n2 = n.clone();
+        let t0 = tokio::time::Instant::now();
+        let out = poll_device_flow(t0 + Duration::from_secs(900), 5, move || {
+            let i = n2.fetch_add(1, Ordering::SeqCst);
+            async move { Ok(if i == 0 { DevicePoll::SlowDown(10) } else { DevicePoll::Token("t".into()) }) }
+        })
+        .await;
+        assert_eq!(out, DeviceOutcome::Token("t".into()));
+        assert_eq!(tokio::time::Instant::now() - t0, Duration::from_secs(15));
+    }
+
+    #[test]
+    fn rerun_targets_dedupe_runs_and_suites() {
+        let check = |state, run, suite| gh_rustop_github::Check {
+            name: "c".into(),
+            state,
+            details_url: None,
+            started_at: None,
+            completed_at: None,
+            workflow_run_id: run,
+            check_suite_id: suite,
+            app: None,
+        };
+        let pr = PullRequest {
+            number: 7,
+            title: String::new(),
+            url: String::new(),
+            is_draft: false,
+            author: None,
+            author_avatar: None,
+            created_at: String::new(),
+            updated_at: String::new(),
+            review_decision: None,
+            head_ref: "b".into(),
+            base_ref: "main".into(),
+            head_repo: None,
+            head_repo_clone_url: None,
+            head_repo_ssh_url: None,
+            head_owner: None,
+            is_cross_repository: false,
+            maintainer_can_modify: false,
+            head_oid: None,
+            checks_state: None,
+            checks: vec![
+                check(CheckState::Failure, Some(1), Some(10)),
+                check(CheckState::Failure, Some(1), Some(10)),
+                check(CheckState::Error, None, Some(20)),
+                check(CheckState::Failure, None, Some(20)),
+                check(CheckState::Success, Some(2), Some(30)),
+                check(CheckState::Failure, None, None),
+            ],
+        };
+        assert_eq!(rerun_targets(&pr), (vec![1], vec![20]));
+    }
+
+    #[test]
+    fn rate_limit_messages_round_up() {
+        assert!(rate_limit_message(Duration::from_secs(1)).ends_with("in 1 minute."));
+        assert!(rate_limit_message(Duration::from_secs(61)).ends_with("in 2 minutes."));
     }
 }
