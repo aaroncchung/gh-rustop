@@ -60,6 +60,7 @@ cargo deb -p gh-rustop         # Ubuntu package (needs `cargo install cargo-deb`
 | `GH_RUSTOP_NO_OS_INTEGRATION=1` | Skip URL-scheme registration, keychain and the update check |
 | `GH_RUSTOP_LOG=<filter>` | Log filter (e.g. `debug`), overriding Settings › Advanced |
 | `GH_RUSTOP_LOG_STDERR=1` | Also print log lines to stderr |
+| `GH_RUSTOP_OAUTH_CLIENT_ID=<id>` | Use your own GitHub OAuth App (Device Flow enabled) for browser sign-in instead of gh-rustop's. Read at build time, then at runtime |
 
 ## Layout
 

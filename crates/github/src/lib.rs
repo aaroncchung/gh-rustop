@@ -15,15 +15,19 @@ pub const WEB: &str = "https://github.com";
 /// Scopes requested by Device Flow (§8.1). Not `user`.
 pub const SCOPES: &str = "repo read:org workflow";
 
-/// gh-rustop's own OAuth App client ID, embedded at build time or supplied at
-/// runtime via `GH_RUSTOP_OAUTH_CLIENT_ID`. Without it only personal access
-/// tokens are offered.
+/// gh-rustop's own OAuth App (Device Flow only). A client ID is public; no
+/// client secret exists or ships.
+const DEFAULT_OAUTH_CLIENT_ID: &str = "Ov23lipFwS3Y1uOo2i6J";
+
+/// The OAuth App client ID: `GH_RUSTOP_OAUTH_CLIENT_ID` at build time, then at
+/// runtime, then gh-rustop's own app. Forks can point it at their own app.
 pub fn oauth_client_id() -> Option<String> {
     option_env!("GH_RUSTOP_OAUTH_CLIENT_ID")
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .or_else(|| std::env::var("GH_RUSTOP_OAUTH_CLIENT_ID").ok().map(|s| s.trim().to_string()).filter(|s| !s.is_empty()))
+        .or_else(|| Some(DEFAULT_OAUTH_CLIENT_ID.to_string()))
 }
 
 #[derive(Debug, Clone, thiserror::Error)]
