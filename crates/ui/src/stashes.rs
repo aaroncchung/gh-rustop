@@ -70,6 +70,7 @@ impl AppView {
         let p = self.palette(cx);
         let m = self.metrics();
         let Some(r) = self.repo() else { return div().into_any_element() };
+        let repo_id = r.id;
         let busy = r.busy.is_some();
         let branch_stash = r.branch_stash().map(|s| s.oid.clone());
         let Some(s) = self.shown_stash().cloned() else {
@@ -88,7 +89,7 @@ impl AppView {
                     .label("Restore")
                     .tooltip("Put the changes back and remove the stash")
                     .disabled(busy)
-                    .on_click(cx.listener(move |this, _, _, _| this.send_for_shown_repo(Action::StashApply { oid: o0.clone(), pop: true }))),
+                    .on_click(cx.listener(move |this, _, _, _| this.send_for_repo(repo_id, Action::StashApply { oid: o0.clone(), pop: true }))),
             );
         } else {
             actions = actions
@@ -99,7 +100,7 @@ impl AppView {
                         .label("Restore")
                         .tooltip("Apply and remove the stash")
                         .disabled(busy)
-                        .on_click(cx.listener(move |this, _, _, _| this.send_for_shown_repo(Action::StashApply { oid: o1.clone(), pop: true }))),
+                        .on_click(cx.listener(move |this, _, _, _| this.send_for_repo(repo_id, Action::StashApply { oid: o1.clone(), pop: true }))),
                 )
                 .child(
                     Button::new("st-apply")
@@ -107,7 +108,7 @@ impl AppView {
                         .label("Apply")
                         .tooltip("Apply and keep the stash")
                         .disabled(busy)
-                        .on_click(cx.listener(move |this, _, _, _| this.send_for_shown_repo(Action::StashApply { oid: o2.clone(), pop: false }))),
+                        .on_click(cx.listener(move |this, _, _, _| this.send_for_repo(repo_id, Action::StashApply { oid: o2.clone(), pop: false }))),
                 );
         }
         actions = actions.child(

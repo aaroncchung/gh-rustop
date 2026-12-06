@@ -153,6 +153,7 @@ impl AppView {
         let p = self.palette(cx);
         let m = self.metrics();
         let Some(r) = self.repo() else { return div().into_any_element() };
+        let repo_id = r.id;
         let busy = r.busy.is_some();
         let current = r.pr_for_current_branch().map(|c| c.number);
         let denied_list = r.prs.rerun_denied.clone();
@@ -207,7 +208,7 @@ impl AppView {
                             .primary()
                             .label(if is_current { "Checked out" } else { "Check out" })
                             .disabled(is_current || busy)
-                            .on_click(cx.listener(move |this, _, _, _| this.send_for_shown_repo(Action::CheckoutPullRequest(n)))),
+                            .on_click(cx.listener(move |this, _, _, _| this.send_for_repo(repo_id, Action::CheckoutPullRequest(n)))),
                     )
                     .child(
                         Button::new("pr-open")
@@ -223,7 +224,7 @@ impl AppView {
                                 .label("Re-run failed checks")
                                 .disabled(denied)
                                 .when(denied, |b| b.tooltip("GitHub didn't allow re-running these checks"))
-                                .on_click(cx.listener(move |this, _, _, _| this.send_for_shown_repo(Action::RerunFailedChecks(n)))),
+                                .on_click(cx.listener(move |this, _, _, _| this.send_for_repo(repo_id, Action::RerunFailedChecks(n)))),
                         )
                     }),
             );

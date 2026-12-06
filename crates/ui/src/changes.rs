@@ -296,6 +296,7 @@ impl AppView {
         let m = self.metrics();
         let (summary, _) = self.check_states();
         let Some(r) = self.repo() else { return div().into_any_element() };
+        let repo_id = r.id;
         let n = r.status.files.len();
         let busy = r.busy.is_some();
         let flat = self.state.settings.appearance.flat_file_list;
@@ -378,7 +379,7 @@ impl AppView {
                         .child(div().flex_1().min_w_0().truncate().text_color(p.muted).child(format!("Stashed changes · {}", util::relative_time(s.time))))
                         .child(Button::new("stash-restore").xsmall().primary().label("Restore").disabled(busy).on_click(cx.listener({
                             let oid = s.oid.clone();
-                            move |this, _, _, _| this.send_for_shown_repo(Action::StashApply { oid: oid.clone(), pop: true })
+                            move |this, _, _, _| this.send_for_repo(repo_id, Action::StashApply { oid: oid.clone(), pop: true })
                         })))
                         .child(kit::icon_button("stash-discard", Ico::Close, self.tip("Discard the stash (a backup is kept)")).on_click(
                             cx.listener(move |this, _, w, cx| this.open_modal(Modal::ConfirmDropStash { oid: s.oid.clone(), label: s.message.clone() }, w, cx)),

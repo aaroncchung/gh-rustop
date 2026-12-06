@@ -129,6 +129,7 @@ impl AppView {
                 .into_any_element();
         };
         let Some(r) = self.repo() else { return div().into_any_element() };
+        let repo_id = r.id;
         let name = label.to_string();
         let remote = self.branch_rows_cache.as_ref().and_then(|c| c.remote.get(*ix).copied()).unwrap_or(false);
         let current = !remote && r.current_branch() == Some(name.as_str());
@@ -142,7 +143,7 @@ impl AppView {
             .px_3()
             .on_click(cx.listener(move |this, ev: &ClickEvent, _, cx| {
                 if ev.click_count() >= 2 {
-                    this.send(Action::SwitchBranch(n1.clone()));
+                    this.send_for_repo(repo_id, Action::SwitchBranch(n1.clone()));
                 } else {
                     this.select_branch(&n1, cx);
                 }
@@ -203,6 +204,7 @@ impl AppView {
         let p = self.palette(cx);
         let m = self.metrics();
         let Some(r) = self.repo() else { return div().into_any_element() };
+        let repo_id = r.id;
         let cur = r.current_branch().unwrap_or("HEAD").to_string();
         let busy = r.busy.is_some();
         let Some(name) = self.selected_branch.clone().filter(|n| *n != cur && r.branches.iter().any(|b| &b.name == n)) else {
@@ -285,14 +287,14 @@ impl AppView {
                             .icon(icon(Ico::GitMerge))
                             .label(format!("Merge into {cur}"))
                             .disabled(busy || incoming == 0)
-                            .on_click(cx.listener(move |this, _, _, _| this.send_for_shown_repo(Action::MergeBranch { branch: n1.clone(), squash: false }))),
+                            .on_click(cx.listener(move |this, _, _, _| this.send_for_repo(repo_id, Action::MergeBranch { branch: n1.clone(), squash: false }))),
                     )
                     .child(
                         Button::new("cmp-rebase")
                             .small()
                             .label(format!("Rebase {cur} onto it"))
                             .disabled(busy || incoming == 0)
-                            .on_click(cx.listener(move |this, _, _, _| this.send_for_shown_repo(Action::RebaseOnto(n2.clone())))),
+                            .on_click(cx.listener(move |this, _, _, _| this.send_for_repo(repo_id, Action::RebaseOnto(n2.clone())))),
                     )
                     .child(
                         Button::new("cmp-switch")
@@ -300,7 +302,7 @@ impl AppView {
                             .icon(icon(Ico::GitBranch))
                             .label("Switch to it")
                             .disabled(busy)
-                            .on_click(cx.listener(move |this, _, _, _| this.send_for_shown_repo(Action::SwitchBranch(n3.clone())))),
+                            .on_click(cx.listener(move |this, _, _, _| this.send_for_repo(repo_id, Action::SwitchBranch(n3.clone())))),
                     ),
             )
             .into_any_element()

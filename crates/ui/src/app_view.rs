@@ -292,12 +292,10 @@ impl AppView {
         self.ctrl.send(a);
     }
 
-    /// Sends `a` for the repo on screen: the controller drops it if another
-    /// repo was selected before it arrives (R-159).
-    pub fn send_for_shown_repo(&self, a: Action) {
-        if let Some(repo_id) = self.state.selected {
-            self.ctrl.send(Action::ForRepo { repo_id, action: Box::new(a) });
-        }
+    /// Sends `a` for `repo_id`, captured when the control was rendered: the
+    /// controller drops it if another repo is selected by then (R-159).
+    pub fn send_for_repo(&self, repo_id: gh_rustop_state::store::RepoId, a: Action) {
+        self.ctrl.send(Action::ForRepo { repo_id, action: Box::new(a) });
     }
 
     fn on_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -665,9 +663,12 @@ impl Render for AppView {
         let has_repo = self.repo().is_some();
         let title = self.repo().map(|r| format!("{} — gh-rustop", r.name)).unwrap_or_else(|| "gh-rustop".into());
         window.set_window_title(&title);
-        // An input in a panel that's no longer shown must not keep the focus:
-        // key events would go nowhere and the app's shortcuts stop working.
-        let panel = self.sidebar_open.then(|| self.panel());
+        // Focus held by something no longer shown (a panel's input, the file
+        // list, the diff) moves to the workspace: key events would go nowhere
+        // and the app's shortcuts stop working.
+        let shown = self.panel();
+        let side = self.sidebar_open.then_some(shown);
+        let has_diff = matches!(shown, Panel::Changes | Panel::History);
         let hidden_input_focused = [
             (&self.branch_filter, Panel::Branches),
             (&self.history_search, Panel::History),
@@ -675,8 +676,9 @@ impl Render for AppView {
             (&self.description, Panel::Changes),
         ]
         .into_iter()
-        .any(|(input, shown_in)| panel != Some(shown_in) && input.read(cx).focus_handle(cx).is_focused(window));
-        if hidden_input_focused {
+        .any(|(input, shown_in)| side != Some(shown_in) && input.read(cx).focus_handle(cx).is_focused(window));
+        let hidden_list_focused = (!has_diff || side.is_none()) && self.list_focus.is_focused(window);
+        if hidden_input_focused || hidden_list_focused || (!has_diff && self.diff_focus.is_focused(window)) {
             self.focus.focus(window);
         }
         let p = self.palette(cx);
