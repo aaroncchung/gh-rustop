@@ -261,7 +261,11 @@ fn cmd_run(args: &[String], dir: &Path) -> i32 {
                 gui::run_all(&mut report, &repos, &opts, &sel);
             }
             None => {
-                report.notes.push(format!("app binary not found; build with `cargo build --profile {profile} -p gh-rustop --features bench` or pass --app"));
+                let msg = format!("app binary not found; build with `cargo build --profile {profile} -p gh-rustop --features bench` or pass --app");
+                if sel.wants_any(scenarios::GUI) {
+                    report.record_invariant("invariant.gui.app_found", false, msg.clone());
+                }
+                report.notes.push(msg);
             }
         }
     }
@@ -425,7 +429,16 @@ fn cmd_ab(args: &[String]) -> i32 {
             eprintln!("ab round {}/{rounds}: {side}", round + 1);
             // Never read a report left over from an earlier `ab` in the same --out-dir.
             let _ = std::fs::remove_file(&out);
-            let status = Command::new(&harness).arg("run").args(&forwarded).arg("--app").arg(app).arg("--out").arg(&out).arg("--quiet").status();
+            let status = Command::new(&harness)
+                .arg("run")
+                .args(&forwarded)
+                .arg("--app")
+                .arg(app)
+                .arg("--out")
+                .arg(&out)
+                .arg("--quiet")
+                .stdout(std::process::Stdio::null())
+                .status();
             // Exit 3 (failed invariants) still wrote a report, which compare
             // vetoes; any other non-zero exit is a failed run.
             if !matches!(status.as_ref().map(|s| s.code()), Ok(Some(0 | 3))) {
@@ -439,6 +452,10 @@ fn cmd_ab(args: &[String]) -> i32 {
                     return 1;
                 }
             };
+            if rep.only != sel.names() {
+                eprintln!("error: the {side} harness ignored --only (its report has {:?}); use a harness that supports --only", rep.only);
+                return 1;
+            }
             let acc = if is_cand { &mut cand } else { &mut base };
             match acc {
                 Some(a) => a.absorb(rep),

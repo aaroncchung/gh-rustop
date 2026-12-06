@@ -117,6 +117,9 @@ pub fn compare(base: &EvalReport, cand: &EvalReport, min_pct: f64, max_regressio
         let c = &cand.metrics[&k];
         let (delta_abs, delta_pct, p_value, verdict) = classify_delta(b, c, min_pct);
         let (bv, cv) = compared_values(b, c);
+        if b.gate_stat != c.gate_stat {
+            warnings.push(format!("{k}: baseline gated on {} but candidate on {}; use a baseline from the same harness version", stat_name(b), stat_name(c)));
+        }
         let budget_regressed = b.budget_pass == Some(true) && c.budget_pass == Some(false);
         let gate_metric = !memory_only || b.category == MetricCategory::Memory;
         if gate_metric {
@@ -143,7 +146,7 @@ pub fn compare(base: &EvalReport, cand: &EvalReport, min_pct: f64, max_regressio
             cand_median: c.median,
             base_value: bv,
             cand_value: cv,
-            stat: if uses_rounds(b, c) { "p95 (median of rounds)" } else { stat_name(b) },
+            stat: if uses_rounds(b, c) { "p95 (median of rounds)" } else { stat_name(c) },
             delta_abs,
             delta_pct,
             p_value,

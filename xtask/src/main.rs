@@ -106,6 +106,10 @@ fn main() -> ExitCode {
             run_code(c)
         }
         Some("eval-ab") => {
+            if arg_value(&rest, "--tier").as_deref() == Some("micro") && arg_value(&rest, "--profile").is_some_and(|p| p != "bench-fast") {
+                eprintln!("error: the micro tier measures the bench-fast harness itself; --profile only applies to the app (gui/full tiers)");
+                std::process::exit(2);
+            }
             let mut c = cargo();
             c.args(["run", "--profile", "bench-fast", "-p", "gh-rustop-bench", "--", "ab"]).args(&rest);
             run_code(c)
