@@ -391,9 +391,13 @@ fn graph_follows_options_and_ref_changes() {
     e.git(&["tag", "v1"]);
     e.write("a.txt", "main\n");
     e.git(&["commit", "-q", "-am", "main work"]);
+    // Add a remote-tracking ref on main so we can check the Remotes toggle too.
+    let head_oid = e.git(&["rev-parse", "HEAD"]);
+    e.git(&["update-ref", "refs/remotes/origin/main", head_oid.trim()]);
     e.open();
     let graph = |s: &AppState| s.repo.as_ref().and_then(|r| r.graph.clone());
     let rows = |s: &AppState| graph(s).map(|g| (0..g.rows).filter_map(|i| g.row(i).map(|(c, r)| c.summary(r).to_string())).collect::<Vec<_>>());
+    let has_label = |s: &AppState, name: &str| graph(s).is_some_and(|g| g.labels.by_commit.values().flatten().any(|l| l.name == name));
 
     e.ctrl.send(Action::LoadGraph);
     e.wait("graph", |s| graph(s).is_some_and(|g| g.done));
@@ -403,13 +407,28 @@ fn graph_follows_options_and_ref_changes() {
     assert_eq!(all, ["feature work", "first", "main work"]);
     let g = graph(&s).unwrap();
     assert!(g.lanes >= 2);
-    assert!(g.labels.by_commit.values().flatten().any(|l| l.name == "v1"));
+    assert!(has_label(&s, "v1"));
+    assert!(has_label(&s, "origin/main"));
     assert!(!s.repo.as_ref().unwrap().graph_wanted());
 
-    // Current only: the feature branch drops out.
+    // Turning off Remotes and Tags hides their badges on commits that stay in the graph.
+    e.ctrl.send(Action::SetGraphOptions(GraphOptions { current_only: false, remotes: false, tags: false }));
+    e.wait("no remotes/tags", |s| graph(s).is_some_and(|g| !g.options.remotes && !g.options.tags && g.done));
+    let s = e.ctrl.snapshot();
+    assert!(!has_label(&s, "v1"));
+    assert!(!has_label(&s, "origin/main"));
+    assert!(has_label(&s, "main"));
+
+    // Current only: the feature branch drops out of both the graph and the local sidebar scope.
     e.ctrl.send(Action::SetGraphOptions(GraphOptions { current_only: true, ..GraphOptions::default() }));
     e.wait("current only", |s| graph(s).is_some_and(|g| g.options.current_only && g.done));
-    assert_eq!(rows(&e.ctrl.snapshot()).unwrap(), ["main work", "first"]);
+    let s = e.ctrl.snapshot();
+    assert_eq!(rows(&s).unwrap(), ["main work", "first"]);
+    assert!(!has_label(&s, "v1"));
+    assert!(!has_label(&s, "feature"));
+    let r = s.repo.as_ref().unwrap();
+    let shown_locals: Vec<&str> = r.branches.iter().filter(|b| r.graph_includes_local(b)).map(|b| b.name.as_str()).collect();
+    assert_eq!(shown_locals, ["main"]);
 
     // A new branch made outside gh-rustop marks the graph stale; the
     // rebuild shows it.

@@ -110,15 +110,23 @@ enum SideItem<'a> {
     Tag(&'a Tag),
 }
 
-/// The sections shown and how many items each has. Remote branches and
-/// tags follow the graph's options.
+fn show_pr(r: &RepoState, pr: &PullRequest) -> bool {
+    let Some(head) = pr.head_oid.as_deref() else { return false };
+    if !r.graph_options.current_only {
+        return true;
+    }
+    r.current_branch_info().is_some_and(|b| b.oid == head)
+}
+
+/// The sections shown and how many items each has. All sections follow the
+/// graph's options so the sidebar only offers refs that are in the graph.
 fn sections(r: &RepoState) -> [(Sec, usize); 4] {
     let o = r.graph_options;
     let all = !o.current_only;
     [
-        (Sec::Local, r.branches.iter().filter(|b| !b.is_remote).count()),
+        (Sec::Local, r.branches.iter().filter(|b| r.graph_includes_local(b)).count()),
         (Sec::Remote, if all && o.remotes { r.branches.iter().filter(|b| b.is_remote).count() } else { 0 }),
-        (Sec::Prs, r.prs.list.iter().filter(|p| p.head_oid.is_some()).count()),
+        (Sec::Prs, r.prs.list.iter().filter(|p| show_pr(r, p)).count()),
         (Sec::Tags, if all && o.tags { r.tags.len() } else { 0 }),
     ]
 }
@@ -136,9 +144,9 @@ fn side_item(r: &RepoState, mut i: usize) -> Option<SideItem<'_>> {
         if i <= n {
             let k = i - 1;
             return match sec {
-                Sec::Local => r.branches.iter().filter(|b| !b.is_remote).nth(k).map(SideItem::Branch),
+                Sec::Local => r.branches.iter().filter(|b| r.graph_includes_local(b)).nth(k).map(SideItem::Branch),
                 Sec::Remote => r.branches.iter().filter(|b| b.is_remote).nth(k).map(SideItem::Branch),
-                Sec::Prs => r.prs.list.iter().filter(|p| p.head_oid.is_some()).nth(k).map(SideItem::Pr),
+                Sec::Prs => r.prs.list.iter().filter(|p| show_pr(r, p)).nth(k).map(SideItem::Pr),
                 Sec::Tags => r.tags.get(k).map(SideItem::Tag),
             };
         }
@@ -172,7 +180,8 @@ fn label_rank(l: &RefLabel, current: Option<&str>) -> u8 {
 
 fn current_chip(name: String, p: Palette, m: Metrics) -> Div {
     div()
-        .flex_none()
+        .flex_initial()
+        .min_w_0()
         .max_w(px(160.))
         .h(px(16.))
         .px_1()
@@ -183,7 +192,7 @@ fn current_chip(name: String, p: Palette, m: Metrics) -> Div {
         .text_color(p.accent_fg)
         .text_size(m.caption)
         .font_weight(FontWeight::SEMIBOLD)
-        .child(div().truncate().child(name))
+        .child(div().min_w_0().truncate().child(name))
 }
 
 impl AppView {
@@ -219,7 +228,7 @@ impl AppView {
             .w_full()
             .px_2()
             .py_1p5()
-            .gap_3()
+            .gap_2()
             .border_b_1()
             .border_color(p.border)
             .child(kit::segmented("graph-scope", &["All", "Current"], usize::from(o.current_only), p, m, move |i, _, cx| {
@@ -237,7 +246,11 @@ impl AppView {
             .size_full()
             .child(kit::panel_header("Graph", p, m))
             .child(options)
-            .child(if n == 0 { kit::empty_state(Ico::GitBranch, "No branches yet", None, p, m).into_any_element() } else { list.into_any_element() })
+            .child(v_flex().flex_1().min_h_0().child(if n == 0 {
+                kit::empty_state(Ico::GitBranch, "No branches yet", None, p, m).into_any_element()
+            } else {
+                list.into_any_element()
+            }))
             .into_any_element()
     }
 
@@ -399,7 +412,9 @@ impl AppView {
         let detail = self.render_commit_detail(false, window, cx);
         v_resizable("graph-split")
             .child(resizable_panel().child(list_wrap))
-            .child(resizable_panel().size(px(300.)).size_range(px(120.)..px(900.)).child(div().size_full().border_t_1().border_color(p.border).child(detail)))
+            .child(
+                resizable_panel().size(px(300.)).size_range(px(120.)..px(900.)).child(v_flex().size_full().border_t_1().border_color(p.border).child(detail)),
+            )
             .into_any_element()
     }
 
@@ -429,21 +444,36 @@ impl AppView {
         let selected = r.history.as_ref().and_then(|h| h.selected) == Some(oid);
         let head = r.head.as_ref().and_then(|h| h.oid()) == Some(hex.as_str());
         let current = r.current_branch();
-        let mut labels: Vec<&RefLabel> = g.labels.by_commit.get(&oid).map(|v| v.iter().collect()).unwrap_or_default();
+        let o = r.graph_options;
+        let mut labels: Vec<&RefLabel> = g
+            .labels
+            .by_commit
+            .get(&oid)
+            .map(|v| {
+                v.iter()
+                    .filter(|l| match l.kind {
+                        RefLabelKind::Local => true,
+                        RefLabelKind::Remote => o.current_only || o.remotes,
+                        RefLabelKind::Tag => !o.current_only && o.tags,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
         labels.sort_by_key(|l| label_rank(l, current));
-        let prs: Vec<&PullRequest> = r.prs.list.iter().filter(|pr| pr.head_oid.as_deref() == Some(hex.as_str())).collect();
-        let hidden = (labels.len() + prs.len()).saturating_sub(MAX_CHIPS);
+        let prs: Vec<&PullRequest> = r.prs.list.iter().filter(|pr| show_pr(r, pr) && pr.head_oid.as_deref() == Some(hex.as_str())).collect();
+        let max_chips = if narrow { 2 } else { MAX_CHIPS };
+        let hidden = (labels.len() + prs.len()).saturating_sub(max_chips);
         let mut chips: Vec<AnyElement> = labels
             .iter()
-            .take(MAX_CHIPS)
+            .take(max_chips)
             .map(|l| match l.kind {
                 RefLabelKind::Local if Some(l.name.as_str()) == current => current_chip(l.name.clone(), p, m).into_any_element(),
-                RefLabelKind::Local => kit::ref_tag(l.name.clone(), p.accent, m).into_any_element(),
-                RefLabelKind::Remote => kit::ref_tag(l.name.clone(), p.muted, m).into_any_element(),
-                RefLabelKind::Tag => kit::ref_tag(l.name.clone(), p.warn, m).into_any_element(),
+                RefLabelKind::Local => kit::ref_tag(l.name.clone(), p.accent, m).flex_initial().min_w_0().into_any_element(),
+                RefLabelKind::Remote => kit::ref_tag(l.name.clone(), p.muted, m).flex_initial().min_w_0().into_any_element(),
+                RefLabelKind::Tag => kit::ref_tag(l.name.clone(), p.warn, m).flex_initial().min_w_0().into_any_element(),
             })
             .collect();
-        for pr in prs.iter().take(MAX_CHIPS.saturating_sub(chips.len())) {
+        for pr in prs.iter().take(max_chips.saturating_sub(chips.len())) {
             let n = pr.number;
             let c = if pr.is_draft { p.muted } else { p.ok };
             let tip = self.tip(format!("#{n} {}{}", pr.title, if pr.is_draft { " (draft)" } else { "" }));
@@ -480,12 +510,34 @@ impl AppView {
         let mono = cx.theme().mono_font_family.clone();
         let view = cx.entity().downgrade();
         let is_github = r.is_github;
+        let has_chips = !chips.is_empty();
+        // Reserve space for the summary, time and SHA before laying out ref labels
+        // so long branch names truncate rather than crowding out commit metadata.
+        let middle = h_flex()
+            .flex_1()
+            .min_w_0()
+            .overflow_hidden()
+            .gap_2()
+            .when(has_chips, |el| {
+                el.child(
+                    h_flex()
+                        .flex_initial()
+                        .min_w_0()
+                        .max_w(relative(if narrow { 0.45 } else { 0.55 }))
+                        .overflow_hidden()
+                        .gap_1()
+                        .children(chips)
+                        .when(hidden > 0, |el| el.child(div().flex_none().text_size(m.caption).text_color(p.faint).child(format!("+{hidden}")))),
+                )
+            })
+            .child(div().flex_1().min_w_0().truncate().when(merge, |el| el.text_color(p.muted)).child(summary));
         h_flex()
             .id(("graph-row", i))
             .w_full()
             .h(m.row)
             .pr_3()
             .gap_2()
+            .overflow_hidden()
             .text_size(m.body)
             .cursor_pointer()
             .when(selected, |el| el.bg(p.sel))
@@ -495,9 +547,7 @@ impl AppView {
                 this.send(Action::SelectCommit(Some(oid)));
             }))
             .child(graph)
-            .children(chips)
-            .when(hidden > 0, |el| el.child(div().flex_none().text_size(m.caption).text_color(p.faint).child(format!("+{hidden}"))))
-            .child(div().flex_1().min_w_0().truncate().when(merge, |el| el.text_color(p.muted)).child(summary))
+            .child(middle)
             .when(!narrow, |el| el.child(div().flex_none().w(px(120.)).truncate().text_size(m.small).text_color(p.muted).child(author)))
             .child(div().flex_none().w(px(76.)).truncate().text_size(m.caption).text_color(p.faint).child(util::relative_time(row.time)))
             .child(div().flex_none().w(px(56.)).font_family(mono).text_size(m.caption).text_color(p.faint).child(util::short(&hex).to_string()))

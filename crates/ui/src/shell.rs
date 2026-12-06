@@ -368,7 +368,7 @@ impl AppView {
             Panel::Branches => (self.render_branches_side(window, cx), self.render_branches_main(cx)),
             Panel::Stashes => (self.render_stashes_side(cx), self.render_stashes_main(cx)),
         };
-        let main = div().size_full().min_w_0().bg(p.s0).child(main);
+        let main = v_flex().size_full().min_w_0().bg(p.s0).child(main);
         if !self.sidebar_open {
             return main.into_any_element();
         }

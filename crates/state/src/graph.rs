@@ -6,13 +6,13 @@ use std::sync::Arc;
 use gh_rustop_git::ObjectId;
 use gh_rustop_git::errors::GitError;
 use gh_rustop_git::graph::GraphWalk;
-use gh_rustop_git::refs::{self, RefLabel, RefLabelKind};
+use gh_rustop_git::refs::{self, Branch, RefLabel, RefLabelKind};
 
 use crate::controller::Engine;
 use crate::model::*;
 
-/// Whether the graph walks from this ref. `keep` (Current only) lists the
-/// branch names to walk from instead of the options.
+/// Whether the graph walks from (and shows badges for) this ref. `keep`
+/// (Current only) lists the branch names to include instead of the options.
 fn wanted(l: &RefLabel, o: GraphOptions, keep: Option<&[String]>) -> bool {
     match keep {
         Some(k) => l.kind != RefLabelKind::Tag && k.contains(&l.name),
@@ -21,6 +21,40 @@ fn wanted(l: &RefLabel, o: GraphOptions, keep: Option<&[String]>) -> bool {
             RefLabelKind::Remote => o.remotes,
             RefLabelKind::Tag => o.tags,
         },
+    }
+}
+
+impl RepoState {
+    /// Branch names (local and remote) walked in Graph's Current-only mode:
+    /// HEAD's branch and its upstream, plus the default branch locally and
+    /// on the remote.
+    pub fn graph_current_names(&self) -> Vec<String> {
+        let mut names = Vec::new();
+        if let Some(b) = self.current_branch_info() {
+            names.push(b.name.clone());
+            names.extend(b.upstream_short());
+        }
+        if let Some(d) = self.default_branch.clone() {
+            for b in self.branches.iter().filter(|b| b.name == d || b.upstream_short().as_deref() == Some(d.as_str())) {
+                names.push(b.name.clone());
+                names.extend(b.upstream_short());
+            }
+            names.push(d);
+        }
+        names
+    }
+
+    /// Whether a local branch is included in the current Graph scope.
+    pub fn graph_includes_local(&self, b: &Branch) -> bool {
+        if b.is_remote {
+            return false;
+        }
+        if !self.graph_options.current_only {
+            return true;
+        }
+        self.current_branch() == Some(b.name.as_str())
+            || self.default_branch.as_deref() == Some(b.name.as_str())
+            || (self.default_branch.is_some() && b.upstream_short().as_deref() == self.default_branch.as_deref())
     }
 }
 
@@ -43,23 +77,7 @@ impl Engine {
         let paths = r.paths.clone();
         let options = r.graph_options;
         let head = r.head.as_ref().and_then(|h| h.oid()).and_then(|o| ObjectId::from_hex(o.as_bytes()).ok());
-        // Current only: HEAD's branch and its upstream, and the default
-        // branch both locally and on the remote.
-        let keep = options.current_only.then(|| {
-            let mut names = Vec::new();
-            if let Some(b) = r.current_branch_info() {
-                names.push(b.name.clone());
-                names.extend(b.upstream_short());
-            }
-            if let Some(d) = r.default_branch.clone() {
-                for b in r.branches.iter().filter(|b| b.name == d || b.upstream_short().as_deref() == Some(d.as_str())) {
-                    names.push(b.name.clone());
-                    names.extend(b.upstream_short());
-                }
-                names.push(d);
-            }
-            names
-        });
+        let keep = options.current_only.then(|| r.graph_current_names());
         let fetch_prs = r.is_github && r.prs.fetched_at.is_none() && !r.prs.loading;
         let generation = self.id();
         if let Some(r) = self.repo_mut() {
@@ -67,9 +85,13 @@ impl Engine {
         }
         self.spawn_blocking(
             move || -> Result<_, GitError> {
-                let labels = refs::ref_labels(&paths)?;
+                let mut labels = refs::ref_labels(&paths)?;
+                labels.by_commit.retain(|_, ls| {
+                    ls.retain(|l| wanted(l, options, keep.as_deref()));
+                    !ls.is_empty()
+                });
                 let mut tips: Vec<ObjectId> = head.into_iter().collect();
-                tips.extend(labels.by_commit.iter().filter(|(_, ls)| ls.iter().any(|l| wanted(l, options, keep.as_deref()))).map(|(c, _)| *c));
+                tips.extend(labels.by_commit.keys().copied());
                 let walk = GraphWalk::start(&paths, tips)?;
                 let (first, done) = walk.next_chunk(0)?;
                 Ok((walk, labels, first, done))

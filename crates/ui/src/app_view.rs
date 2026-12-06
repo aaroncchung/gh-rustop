@@ -782,7 +782,13 @@ impl Render for AppView {
             // `TitleBar` don't call `window.prevent_default()` and block Windows
             // non-client hit testing (minimize, maximize, close, caption drag).
             .child(
-                h_flex().flex_1().min_h_0().w_full().track_focus(&self.focus).child(self.render_rail(cx)).child(div().flex_1().min_w_0().h_full().child(main)),
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .track_focus(&self.focus)
+                    .child(self.render_rail(cx))
+                    .child(v_flex().flex_1().min_w_0().h_full().child(main)),
             )
             .child(self.render_status_bar(window, cx))
             .child(self.render_toasts(cx))

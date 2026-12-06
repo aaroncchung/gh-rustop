@@ -96,7 +96,7 @@ pub fn ref_tag(name: impl Into<SharedString>, color: Hsla, m: Metrics) -> Div {
         .border_color(color.opacity(0.6))
         .text_color(color)
         .text_size(m.caption)
-        .child(div().truncate().child(name.into()))
+        .child(div().min_w_0().truncate().child(name.into()))
 }
 
 /// Up to two initials of a name: "Ada Lovelace" → "AL".
