@@ -8,6 +8,31 @@ use std::process::{Command, Stdio};
 
 pub type Result<T> = std::result::Result<T, String>;
 
+/// Bump when a generator changes so existing fixtures are rebuilt.
+const FIXTURE_VERSION: &str = "1";
+
+/// Written next to (not inside) each fixture once it is fully generated, so
+/// an interrupted or outdated fixture is rebuilt instead of skewing results.
+fn stamp_path(root: &Path, name: &str) -> PathBuf {
+    root.join(format!("{name}.stamp"))
+}
+
+fn generate(root: &Path, name: &str) -> Result<PathBuf> {
+    let p = root.join(name);
+    let stamp = stamp_path(root, name);
+    let _ = std::fs::remove_file(&stamp);
+    match name {
+        "small" => small(&p)?,
+        "dirty" => dirty(&p)?,
+        "conflict" => conflict(&p)?,
+        "busy" => busy(&p)?,
+        "medium_synth" => medium_synth(&p)?,
+        other => return Err(format!("unknown synthetic fixture '{other}'")),
+    }
+    std::fs::write(&stamp, FIXTURE_VERSION).map_err(|e| e.to_string())?;
+    Ok(p)
+}
+
 fn git(dir: &Path, args: &[&str]) -> Result<String> {
     let out = Command::new("git")
         .current_dir(dir)
@@ -192,30 +217,24 @@ pub fn medium_synth(dir: &Path) -> Result<()> {
     Ok(())
 }
 
+pub const NAMES: [&str; 5] = ["small", "dirty", "conflict", "busy", "medium_synth"];
+
 pub fn ensure_synthetic(root: &Path, name: &str) -> Result<PathBuf> {
     let p = root.join(name);
-    let ready = p.join(".git").join("refs/heads/main").exists() || p.join(".git").join("packed-refs").exists();
-    if !ready {
-        eprintln!("generating synthetic fixture '{name}' in {}...", p.display());
-        match name {
-            "small" => small(&p)?,
-            "dirty" => dirty(&p)?,
-            "conflict" => conflict(&p)?,
-            "busy" => busy(&p)?,
-            "medium_synth" => medium_synth(&p)?,
-            other => return Err(format!("unknown synthetic fixture '{other}'")),
-        }
+    if std::fs::read_to_string(stamp_path(root, name)).is_ok_and(|v| v == FIXTURE_VERSION) {
+        return Ok(p);
     }
-    Ok(p)
+    eprintln!("generating synthetic fixture '{name}' in {}...", p.display());
+    std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
+    generate(root, name)
 }
 
 pub fn generate_all(root: &Path) -> Result<Vec<(String, PathBuf)>> {
+    std::fs::create_dir_all(root).map_err(|e| e.to_string())?;
     let mut out = Vec::new();
-    for (name, f) in [("small", small as fn(&Path) -> Result<()>), ("dirty", dirty), ("conflict", conflict), ("busy", busy), ("medium_synth", medium_synth)] {
-        let p = root.join(name);
-        eprintln!("generating {name} in {}", p.display());
-        f(&p)?;
-        out.push((name.to_string(), p));
+    for name in NAMES {
+        eprintln!("generating {name} in {}", root.join(name).display());
+        out.push((name.to_string(), generate(root, name)?));
     }
     Ok(out)
 }

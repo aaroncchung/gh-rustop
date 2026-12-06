@@ -86,7 +86,7 @@ pub struct ResourceSample {
     pub user_objects: u32,
     /// Cumulative context switches (Linux voluntary + nonvoluntary; 0 on Windows).
     pub context_switches: u64,
-    /// Total processes spawned in the Job Object (Windows) or observed peak PIDs.
+    /// Total processes spawned in the Job Object (Windows only; 0 on Linux).
     pub total_processes_spawned: u32,
 }
 

@@ -38,6 +38,12 @@ Options:
   -V, --version    Show the version
 ";
 
+// Bench builds count per-thread allocations so the perf eval can report
+// UI-thread allocations per frame (`crates/platform/src/bench_alloc.rs`).
+#[cfg(feature = "bench")]
+#[global_allocator]
+static BENCH_ALLOC: gh_rustop_platform::bench_alloc::ThreadCountingAlloc = gh_rustop_platform::bench_alloc::ThreadCountingAlloc;
+
 fn main() {
     let start = Instant::now();
     #[cfg(feature = "bench")]

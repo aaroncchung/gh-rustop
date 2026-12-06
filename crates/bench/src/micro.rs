@@ -13,8 +13,9 @@ use gh_rustop_platform::dirs::AppDirs;
 use gh_rustop_state::{Action, Controller, ControllerConfig};
 use gh_rustop_store::Settings;
 
-use crate::alloc::measure_alloc;
+use crate::alloc::{AllocStats, measure_alloc};
 use crate::report::EvalReport;
+use crate::scenarios::Selection;
 use crate::stats::{MetricCategory, MetricSummary, MetricUnit, spec_budget};
 
 fn ms(d: Duration) -> f64 {
@@ -29,206 +30,178 @@ fn runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().expect("tokio runtime")
 }
 
-pub fn run_all(report: &mut EvalReport, repos: &BTreeMap<String, PathBuf>, runs: usize) {
+/// In-process `git` counters (this harness links `gh-rustop-git` with `bench`).
+fn git_counters() -> Option<(u64, f64)> {
+    Some(gh_rustop_git::runner::bench_counters::snapshot())
+}
+
+/// One warmup, `runs` timed samples, then one extra run under the counting
+/// allocator. The allocation run isn't a timing sample, so counter overhead
+/// never biases the timings. `once` returns `(elapsed_ms, value)`.
+fn sample<T>(runs: usize, mut once: impl FnMut() -> Result<(f64, T), String>) -> Result<(Vec<f64>, T, AllocStats), String> {
+    once()?;
+    let mut samples = Vec::with_capacity(runs);
+    for _ in 0..runs {
+        samples.push(once()?.0);
+    }
+    let (res, alloc) = measure_alloc(&mut once);
+    let (_, value) = res?;
+    Ok((samples, value, alloc))
+}
+
+fn latency(samples: Vec<f64>, budget: Option<f64>, alloc: Option<AllocStats>) -> MetricSummary {
+    MetricSummary::from_samples(samples, MetricUnit::Ms, MetricCategory::Latency, budget, alloc)
+}
+
+pub fn run_all(report: &mut EvalReport, repos: &BTreeMap<String, PathBuf>, runs: usize, sel: &Selection) {
+    if !sel.wants_any(crate::scenarios::MICRO) {
+        return;
+    }
     let rt = runtime();
     let Some(runner) = GitRunner::find(None) else {
         report.record_invariant("git_available", false, "git binary not found");
         return;
     };
 
-    // 1. P7 (git layer): status across every fixture repo.
-    for (name, path) in repos {
-        match bench_status(&rt, &runner, path, runs) {
-            Ok((summary, file_count)) => {
-                let key = format!("P7.status_ms.{name}");
-                report.record_metric(key, summary);
+    // P7 (git layer): status across every repo, plus the bare `git status`
+    // floor so the parse/pipeline overhead above Git is visible.
+    if sel.wants("status") {
+        report.run_scenario("status", &git_counters, |report| {
+            for (name, path) in repos {
+                let (samples, files, alloc) = sample(runs, || {
+                    let t = Instant::now();
+                    let st = rt.block_on(gh_rustop_git::status::status(&runner, path)).map_err(|e| format!("status {name}: {e}"))?;
+                    Ok((ms(t.elapsed()), st.files.len()))
+                })?;
+                report.record_metric(format!("P7.status_ms.{name}"), latency(samples, spec_budget(&format!("P7.status_ms.{name}")), Some(alloc)));
                 match name.as_str() {
-                    "dirty" => report.record_invariant("invariant.status.dirty_files", file_count == 12_000, format!("expected 12000, got {file_count}")),
-                    "conflict" => report.record_invariant("invariant.status.conflict_files", file_count == 200, format!("expected 200, got {file_count}")),
-                    "small" => report.record_invariant("invariant.status.small_files", file_count == 1, format!("expected 1, got {file_count}")),
+                    "dirty" => report.record_invariant("invariant.status.dirty_files", files == 12_000, format!("expected 12000, got {files}")),
+                    "conflict" => report.record_invariant("invariant.status.conflict_files", files == 200, format!("expected 200, got {files}")),
+                    "small" => report.record_invariant("invariant.status.small_files", files == 1, format!("expected 1, got {files}")),
                     _ => {}
                 }
+                let (floor, _, _) = sample(runs, || {
+                    let t = Instant::now();
+                    rt.block_on(
+                        runner
+                            .cmd(path)
+                            .env("GIT_OPTIONAL_LOCKS", "0")
+                            .args(["status", "--porcelain=v2", "-z", "--branch", "--untracked-files=all", "--ignore-submodules=none"])
+                            .run(),
+                    )
+                    .map_err(|e| format!("git status {name}: {e}"))?;
+                    Ok((ms(t.elapsed()), ()))
+                })?;
+                report.record_metric(format!("micro.status_git_only_ms.{name}"), latency(floor, None, None));
             }
-            Err(e) => report.notes.push(format!("status {name}: {e}")),
-        }
+            Ok(())
+        });
     }
 
-    // 2. P8 (git layer): history first page (500 commits) & multi-page walk.
-    for (name, path) in repos {
-        if name == "conflict" {
-            continue;
-        }
-        match bench_history_first_page(path, runs) {
-            Ok((summary, rows)) => {
-                let key = format!("P8.history_first_page_ms.{name}");
-                report.record_metric(key, summary);
+    // P8 (git layer): history first page (500 commits) & multi-page walk.
+    if sel.wants("history") {
+        report.run_scenario("history", &git_counters, |report| {
+            for (name, path) in repos {
+                if name == "conflict" {
+                    continue;
+                }
+                let (paths, oid) = head_oid(path).map_err(|e| format!("history {name}: {e}"))?;
+                let (samples, rows, alloc) = sample(runs, || {
+                    let t = Instant::now();
+                    let walk = HistoryWalk::start(&paths, vec![oid]).map_err(|e| e.to_string())?;
+                    let page = walk.page(0).map_err(|e| e.to_string())?;
+                    Ok((ms(t.elapsed()), page.rows.len()))
+                })?;
+                report.record_metric(
+                    format!("P8.history_first_page_ms.{name}"),
+                    latency(samples, spec_budget(&format!("P8.history_first_page_ms.{name}")), Some(alloc)),
+                );
                 if matches!(name.as_str(), "small" | "medium_synth" | "medium" | "large") {
                     report.record_invariant(format!("invariant.history_page0.{name}"), rows == 500, format!("expected 500 rows, got {rows}"));
                 }
-            }
-            Err(e) => report.notes.push(format!("history {name}: {e}")),
-        }
-        if matches!(name.as_str(), "medium_synth" | "medium" | "large") {
-            match bench_history_walk_pages(path, 10, runs.min(5)) {
-                Ok((summary, total_rows)) => {
-                    report.record_metric(format!("micro.history_10pages_ms.{name}"), summary);
-                    report.record_invariant(format!("invariant.history_10pages.{name}"), total_rows == 5_000, format!("expected 5000 rows, got {total_rows}"));
+                if matches!(name.as_str(), "medium_synth" | "medium" | "large") {
+                    let (samples, total, alloc) = sample(runs.min(5), || {
+                        let t = Instant::now();
+                        let walk = HistoryWalk::start(&paths, vec![oid]).map_err(|e| e.to_string())?;
+                        let mut count = 0usize;
+                        for p in 0..10 {
+                            let page = walk.page(p).map_err(|e| e.to_string())?;
+                            count += page.rows.len();
+                            if page.rows.is_empty() {
+                                break;
+                            }
+                        }
+                        Ok((ms(t.elapsed()), count))
+                    })?;
+                    report.record_metric(format!("micro.history_10pages_ms.{name}"), latency(samples, None, Some(alloc)));
+                    report.record_invariant(format!("invariant.history_10pages.{name}"), total == 5_000, format!("expected 5000 rows, got {total}"));
                 }
-                Err(e) => report.notes.push(format!("history 10p {name}: {e}")),
             }
-        }
+            Ok(())
+        });
     }
 
-    // 3. P10 (git layer): 5k plain diff, 20k plain diff, and word_diff hotspot.
-    if let Some(small) = repos.get("small") {
-        match bench_diff(&rt, &runner, small, "diff5k.rs", false, runs) {
-            Ok((summary, lines)) => {
-                report.record_metric("P10.diff_plain_ms.5k", summary);
+    // P10 (git layer): 5k plain diff, 20k plain diff, and word_diff hotspot.
+    if sel.wants("diff") {
+        report.run_scenario("diff", &git_counters, |report| {
+            if let Some(small) = repos.get("small") {
+                let (samples, lines, alloc) = bench_diff(&rt, &runner, small, "diff5k.rs", false, runs)?;
+                report.record_metric("P10.diff_plain_ms.5k", latency(samples, spec_budget("P10.diff_plain_ms.5k"), Some(alloc)));
                 report.record_metric("P10.diff_lines.5k", MetricSummary::single(lines as f64, MetricUnit::Count, MetricCategory::Resource, None));
                 report.record_invariant("invariant.diff5k.lines", lines == 5_001, format!("expected 5001 lines, got {lines}"));
-            }
-            Err(e) => report.notes.push(format!("diff 5k: {e}")),
-        }
-        match bench_word_diff(&rt, &runner, small, "diff5k.rs", runs) {
-            Ok((summary, pairs)) => {
-                report.record_metric("micro.word_diff_500pairs_ms", summary);
+                let (samples, pairs, alloc) = bench_word_diff(&rt, &runner, small, "diff5k.rs", runs)?;
+                report.record_metric("micro.word_diff_500pairs_ms", latency(samples, None, Some(alloc)));
                 report.record_invariant("invariant.word_diff.pairs", pairs >= 500, format!("expected >=500 pairs, got {pairs}"));
             }
-            Err(e) => report.notes.push(format!("word_diff: {e}")),
-        }
-    }
-    if let Some(busy) = repos.get("busy") {
-        match bench_diff(&rt, &runner, busy, "diff20k.rs", true, runs.min(5)) {
-            Ok((summary, lines)) => {
-                report.record_metric("micro.diff_plain_ms.20k", summary);
+            if let Some(busy) = repos.get("busy") {
+                let (samples, lines, alloc) = bench_diff(&rt, &runner, busy, "diff20k.rs", true, runs.min(5))?;
+                report.record_metric("micro.diff_plain_ms.20k", latency(samples, None, Some(alloc)));
                 report.record_invariant("invariant.diff20k.lines", lines == 20_001, format!("expected 20001 lines, got {lines}"));
             }
-            Err(e) => report.notes.push(format!("diff 20k: {e}")),
-        }
+            Ok(())
+        });
     }
 
-    // 4. Refs & labels read speed (`gix`).
-    for name in ["small", "medium_synth", "medium", "large"] {
-        if let Some(path) = repos.get(name) {
-            match bench_refs(path, runs) {
-                Ok(summary) => report.record_metric(format!("micro.refs_read_ms.{name}"), summary),
-                Err(e) => report.notes.push(format!("refs {name}: {e}")),
+    // Refs & labels read speed (`gix`).
+    if sel.wants("refs") {
+        report.run_scenario("refs", &git_counters, |report| {
+            for name in ["small", "medium_synth", "medium", "large"] {
+                let Some(path) = repos.get(name) else { continue };
+                let paths = repo::open(path).map_err(|e| format!("refs {name}: {e}"))?;
+                let (samples, (), alloc) = sample(runs, || {
+                    let t = Instant::now();
+                    let _ = std::hint::black_box(gh_rustop_git::refs::head(&paths));
+                    let _ = std::hint::black_box(gh_rustop_git::refs::branches(&paths));
+                    let _ = std::hint::black_box(gh_rustop_git::refs::remotes(&paths));
+                    let _ = std::hint::black_box(gh_rustop_git::refs::ref_labels(&paths));
+                    Ok((ms(t.elapsed()), ()))
+                })?;
+                report.record_metric(format!("micro.refs_read_ms.{name}"), latency(samples, None, Some(alloc)));
             }
-        }
+            Ok(())
+        });
     }
 
-    // 5. Headless `Controller` + SQLite `Store` end-to-end state pipeline & snapshot clone cost.
-    if let (Some(small), Some(dirty)) = (repos.get("small"), repos.get("dirty")) {
-        match bench_controller_headless(&rt, small, dirty, runs.min(5)) {
-            Ok((open_small, open_dirty, snap_clone_us)) => {
+    // Headless `Controller` + SQLite `Store` end-to-end state pipeline & snapshot clone cost.
+    if sel.wants("state") {
+        if let (Some(small), Some(dirty)) = (repos.get("small"), repos.get("dirty")) {
+            report.run_scenario("state", &git_counters, |report| {
+                let (open_small, open_dirty, snap_clone_us) = bench_controller_headless(&rt, small, dirty, runs.min(5))?;
                 report.record_metric("micro.state_open_ready_ms.small", open_small);
                 report.record_metric("micro.state_open_ready_ms.dirty", open_dirty);
                 report.record_metric("micro.state_snapshot_clone_us.dirty", snap_clone_us);
-            }
-            Err(e) => report.notes.push(format!("controller headless: {e}")),
-        }
-    }
-}
-
-fn bench_status(rt: &tokio::runtime::Runtime, runner: &GitRunner, path: &Path, runs: usize) -> Result<(MetricSummary, usize), String> {
-    // 1 warmup run (OS dentry/stat cache).
-    let warm = rt.block_on(gh_rustop_git::status::status(runner, path)).map_err(|e| e.to_string())?;
-    let expected = warm.files.len();
-    let mut samples = Vec::with_capacity(runs);
-    let mut alloc = None;
-    for i in 0..runs {
-        if i == runs - 1 {
-            let (res, a) = measure_alloc(|| {
-                let t = Instant::now();
-                let st = rt.block_on(gh_rustop_git::status::status(runner, path));
-                (st, ms(t.elapsed()))
+                Ok(())
             });
-            let _ = res.0.map_err(|e| e.to_string())?;
-            samples.push(res.1);
-            alloc = Some(a);
-        } else {
-            let t = Instant::now();
-            rt.block_on(gh_rustop_git::status::status(runner, path)).map_err(|e| e.to_string())?;
-            samples.push(ms(t.elapsed()));
         }
     }
-    let key_budget = path.file_name().and_then(|n| n.to_str()).and_then(|n| spec_budget(&format!("P7.status_ms.{n}")));
-    Ok((MetricSummary::from_samples(samples, MetricUnit::Ms, MetricCategory::Latency, key_budget, alloc), expected))
 }
 
-fn bench_history_first_page(path: &Path, runs: usize) -> Result<(MetricSummary, usize), String> {
+fn head_oid(path: &Path) -> Result<(gh_rustop_git::repo::RepoPaths, gh_rustop_git::ObjectId), String> {
     let paths = repo::open(path).map_err(|e| e.to_string())?;
     let head = gh_rustop_git::refs::head(&paths).map_err(|e| e.to_string())?;
     let oid = head.oid().ok_or("no commits")?.to_string();
     let oid = gh_rustop_git::ObjectId::from_hex(oid.as_bytes()).map_err(|e| e.to_string())?;
-
-    // Warmup.
-    let w = HistoryWalk::start(&paths, vec![oid]).map_err(|e| e.to_string())?;
-    let wp = w.page(0).map_err(|e| e.to_string())?;
-    let rows = wp.rows.len();
-
-    let mut samples = Vec::with_capacity(runs);
-    let mut alloc = None;
-    for i in 0..runs {
-        if i == runs - 1 {
-            let (res, a) = measure_alloc(|| {
-                let t = Instant::now();
-                let walk = HistoryWalk::start(&paths, vec![oid])?;
-                let page = walk.page(0)?;
-                Ok::<_, gh_rustop_git::errors::GitError>((ms(t.elapsed()), page.rows.len()))
-            });
-            let (dt, _) = res.map_err(|e| e.to_string())?;
-            samples.push(dt);
-            alloc = Some(a);
-        } else {
-            let t = Instant::now();
-            let walk = HistoryWalk::start(&paths, vec![oid]).map_err(|e| e.to_string())?;
-            let _ = walk.page(0).map_err(|e| e.to_string())?;
-            samples.push(ms(t.elapsed()));
-        }
-    }
-    let budget = path.file_name().and_then(|n| n.to_str()).and_then(|n| spec_budget(&format!("P8.history_first_page_ms.{n}")));
-    Ok((MetricSummary::from_samples(samples, MetricUnit::Ms, MetricCategory::Latency, budget, alloc), rows))
-}
-
-fn bench_history_walk_pages(path: &Path, pages: usize, runs: usize) -> Result<(MetricSummary, usize), String> {
-    let paths = repo::open(path).map_err(|e| e.to_string())?;
-    let head = gh_rustop_git::refs::head(&paths).map_err(|e| e.to_string())?;
-    let oid = head.oid().ok_or("no commits")?.to_string();
-    let oid = gh_rustop_git::ObjectId::from_hex(oid.as_bytes()).map_err(|e| e.to_string())?;
-
-    let mut samples = Vec::with_capacity(runs);
-    let mut alloc = None;
-    let mut total_rows = 0usize;
-    for i in 0..=runs {
-        let run_once = || -> Result<(f64, usize), String> {
-            let t = Instant::now();
-            let walk = HistoryWalk::start(&paths, vec![oid]).map_err(|e| e.to_string())?;
-            let mut count = 0usize;
-            for p in 0..pages {
-                let page = walk.page(p).map_err(|e| e.to_string())?;
-                count += page.rows.len();
-                if page.rows.is_empty() {
-                    break;
-                }
-            }
-            Ok((ms(t.elapsed()), count))
-        };
-        if i == 0 {
-            let (_, c) = run_once()?;
-            total_rows = c;
-        } else if i == runs {
-            let (res, a) = measure_alloc(run_once);
-            let (dt, c) = res?;
-            total_rows = c;
-            samples.push(dt);
-            alloc = Some(a);
-        } else {
-            let (dt, _) = run_once()?;
-            samples.push(dt);
-        }
-    }
-    Ok((MetricSummary::from_samples(samples, MetricUnit::Ms, MetricCategory::Latency, None, alloc), total_rows))
+    Ok((paths, oid))
 }
 
 fn bench_diff(
@@ -238,37 +211,19 @@ fn bench_diff(
     file: &str,
     force_large: bool,
     runs: usize,
-) -> Result<(MetricSummary, usize), String> {
+) -> Result<(Vec<f64>, usize, AllocStats), String> {
     let paths = repo::open(path).map_err(|e| e.to_string())?;
     let head = gh_rustop_git::refs::head(&paths).map_err(|e| e.to_string())?.oid().map(String::from);
     let opts = DiffOptions { force_large, ..Default::default() };
-
-    let warm = rt.block_on(working_tree_diff(runner, path, head.as_deref(), file, None, false, opts)).map_err(|e| e.to_string())?;
-    let lines = warm.text().map(|t| t.lines.len()).unwrap_or(0);
-
-    let mut samples = Vec::with_capacity(runs);
-    let mut alloc = None;
-    for i in 0..runs {
-        if i == runs - 1 {
-            let (res, a) = measure_alloc(|| {
-                let t = Instant::now();
-                let d = rt.block_on(working_tree_diff(runner, path, head.as_deref(), file, None, false, opts));
-                (d, ms(t.elapsed()))
-            });
-            let _ = res.0.map_err(|e| e.to_string())?;
-            samples.push(res.1);
-            alloc = Some(a);
-        } else {
-            let t = Instant::now();
-            rt.block_on(working_tree_diff(runner, path, head.as_deref(), file, None, false, opts)).map_err(|e| e.to_string())?;
-            samples.push(ms(t.elapsed()));
-        }
-    }
-    let budget = if file == "diff5k.rs" { spec_budget("P10.diff_plain_ms.5k") } else { None };
-    Ok((MetricSummary::from_samples(samples, MetricUnit::Ms, MetricCategory::Latency, budget, alloc), lines))
+    sample(runs, || {
+        let t = Instant::now();
+        let d = rt.block_on(working_tree_diff(runner, path, head.as_deref(), file, None, false, opts)).map_err(|e| format!("diff {file}: {e}"))?;
+        let dt = ms(t.elapsed());
+        Ok((dt, d.text().map(|t| t.lines.len()).unwrap_or(0)))
+    })
 }
 
-fn bench_word_diff(rt: &tokio::runtime::Runtime, runner: &GitRunner, path: &Path, file: &str, runs: usize) -> Result<(MetricSummary, usize), String> {
+fn bench_word_diff(rt: &tokio::runtime::Runtime, runner: &GitRunner, path: &Path, file: &str, runs: usize) -> Result<(Vec<f64>, usize, AllocStats), String> {
     let paths = repo::open(path).map_err(|e| e.to_string())?;
     let head = gh_rustop_git::refs::head(&paths).map_err(|e| e.to_string())?.oid().map(String::from);
     let diff = rt.block_on(working_tree_diff(runner, path, head.as_deref(), file, None, false, DiffOptions::default())).map_err(|e| e.to_string())?;
@@ -276,68 +231,16 @@ fn bench_word_diff(rt: &tokio::runtime::Runtime, runner: &GitRunner, path: &Path
     let dels: Vec<String> = (0..text.lines.len()).filter(|&i| text.lines[i].kind == LineKind::Delete).map(|i| text.line_str(i).into_owned()).collect();
     let adds: Vec<String> = (0..text.lines.len()).filter(|&i| text.lines[i].kind == LineKind::Add).map(|i| text.line_str(i).into_owned()).collect();
     let pairs: Vec<(&str, &str)> = dels.iter().zip(adds.iter()).take(500).map(|(a, b)| (a.as_str(), b.as_str())).collect();
-
-    // Warmup.
-    let mut checksum = 0usize;
-    for &(a, b) in &pairs {
-        let (l, r) = word_diff(a, b);
-        checksum += l.len() + r.len();
-    }
-    std::hint::black_box(checksum);
-
-    let mut samples = Vec::with_capacity(runs);
-    let mut alloc = None;
-    for i in 0..runs {
-        if i == runs - 1 {
-            let (dt, a) = measure_alloc(|| {
-                let t = Instant::now();
-                let mut acc = 0usize;
-                for &(a, b) in &pairs {
-                    let (l, r) = word_diff(a, b);
-                    acc += l.len() + r.len();
-                }
-                std::hint::black_box(acc);
-                ms(t.elapsed())
-            });
-            samples.push(dt);
-            alloc = Some(a);
-        } else {
-            let t = Instant::now();
-            let mut acc = 0usize;
-            for &(a, b) in &pairs {
-                let (l, r) = word_diff(a, b);
-                acc += l.len() + r.len();
-            }
-            std::hint::black_box(acc);
-            samples.push(ms(t.elapsed()));
+    sample(runs, || {
+        let t = Instant::now();
+        let mut acc = 0usize;
+        for &(a, b) in &pairs {
+            let (l, r) = word_diff(a, b);
+            acc += l.len() + r.len();
         }
-    }
-    Ok((MetricSummary::from_samples(samples, MetricUnit::Ms, MetricCategory::Latency, None, alloc), pairs.len()))
-}
-
-fn bench_refs(path: &Path, runs: usize) -> Result<MetricSummary, String> {
-    let paths = repo::open(path).map_err(|e| e.to_string())?;
-    let _ = gh_rustop_git::refs::branches(&paths);
-    let mut samples = Vec::with_capacity(runs);
-    let mut alloc = None;
-    for i in 0..runs {
-        let once = || {
-            let t = Instant::now();
-            let _ = std::hint::black_box(gh_rustop_git::refs::head(&paths));
-            let _ = std::hint::black_box(gh_rustop_git::refs::branches(&paths));
-            let _ = std::hint::black_box(gh_rustop_git::refs::remotes(&paths));
-            let _ = std::hint::black_box(gh_rustop_git::refs::ref_labels(&paths));
-            ms(t.elapsed())
-        };
-        if i == runs - 1 {
-            let (dt, a) = measure_alloc(once);
-            samples.push(dt);
-            alloc = Some(a);
-        } else {
-            samples.push(once());
-        }
-    }
-    Ok(MetricSummary::from_samples(samples, MetricUnit::Ms, MetricCategory::Latency, None, alloc))
+        std::hint::black_box(acc);
+        Ok((ms(t.elapsed()), pairs.len()))
+    })
 }
 
 fn bench_controller_headless(
@@ -403,8 +306,8 @@ fn bench_controller_headless(
     }
 
     Ok((
-        MetricSummary::from_samples(open_small_ms, MetricUnit::Ms, MetricCategory::Latency, None, None),
-        MetricSummary::from_samples(open_dirty_ms, MetricUnit::Ms, MetricCategory::Latency, None, None),
+        latency(open_small_ms, None, None),
+        latency(open_dirty_ms, None, None),
         MetricSummary::from_samples(snap_clone_us, MetricUnit::Us, MetricCategory::Latency, None, None),
     ))
 }

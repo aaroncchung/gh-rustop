@@ -4,6 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+# Counts `git` spawns and wall time for the perf eval (`crates/bench`).
+bench = []
+
 [dependencies]
 thiserror.workspace = true
 serde.workspace = true

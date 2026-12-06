@@ -7,7 +7,7 @@
 //! gh-rustop-bench fixtures [--dir bench/fixtures/repos]
 //! gh-rustop-bench run [--tier micro|gui|full] [--quick] [--runs N]
 //!                     [--profile bench-fast|release] [--app <path>]
-//!                     [--repo <name>=<path>]... [--dir bench]
+//!                     [--repo <name>=<path>]... [--dir bench] [--only <scenario,...>]
 //!                     [--out <report.json>] [--save-baseline] [--json] [--strict]
 //! gh-rustop-bench compare <base.json> <cand.json> [--min-pct 3.0] [--max-regression-pct 5.0] [--memory-only] [--json]
 //! gh-rustop-bench merge <a.json> <b.json>... [--json]
@@ -21,6 +21,7 @@ mod fixtures;
 mod gui;
 mod micro;
 mod report;
+mod scenarios;
 mod stats;
 mod sys;
 
@@ -31,7 +32,7 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use report::{EvalReport, SCHEMA_VERSION, load_report};
+use report::{EvalReport, load_report};
 
 fn arg_value(args: &[String], flag: &str) -> Option<String> {
     args.iter().position(|a| a == flag).and_then(|i| args.get(i + 1)).cloned()
@@ -41,9 +42,47 @@ fn has_flag(args: &[String], flag: &str) -> bool {
     args.iter().any(|a| a == flag)
 }
 
+fn arg_values(args: &[String], flag: &str) -> Vec<String> {
+    args.iter().enumerate().filter(|(_, a)| *a == flag).filter_map(|(i, _)| args.get(i + 1).cloned()).collect()
+}
+
+/// Points every `git` this process tree runs (fixture generation, the
+/// micro tier, and the spawned app) at a throwaway global config and
+/// ignores the system one, so a user's `core.fsmonitor`, `untrackedCache`,
+/// hooks or `autocrlf` can't change the numbers. `safe.directory = *`
+/// replaces per-machine ownership workarounds for fixtures and `--repo`
+/// checkouts. The returned directory must outlive the run.
+fn isolate_git_config() -> Result<tempfile::TempDir, String> {
+    let dir = tempfile::Builder::new().prefix("ghrb-gitconfig").tempdir().map_err(|e| e.to_string())?;
+    let cfg = dir.path().join("gitconfig");
+    std::fs::write(&cfg, "[safe]
+	directory = *
+[core]
+	autocrlf = false
+").map_err(|e| e.to_string())?;
+    // SAFETY: called from `main` before any other thread is spawned, so no
+    // concurrent reader of the environment exists.
+    unsafe {
+        std::env::set_var("GIT_CONFIG_NOSYSTEM", "1");
+        std::env::set_var("GIT_CONFIG_GLOBAL", &cfg);
+    }
+    Ok(dir)
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let dir = PathBuf::from(arg_value(&args, "--dir").unwrap_or_else(|| "bench".into()));
+    let _git_config = if matches!(args.first().map(String::as_str), Some("fixtures" | "run")) {
+        match isolate_git_config() {
+            Ok(d) => Some(d),
+            Err(e) => {
+                eprintln!("error: couldn't isolate git config: {e}");
+                std::process::exit(1);
+            }
+        }
+    } else {
+        None
+    };
     let code = match args.first().map(String::as_str) {
         Some("fixtures") => {
             let fdir = arg_value(&args, "--dir").map(PathBuf::from).unwrap_or_else(|| dir.join("fixtures").join("repos"));
@@ -121,6 +160,13 @@ fn cmd_run(args: &[String], dir: &Path) -> i32 {
     let strict = has_flag(args, "--strict");
     let save_baseline = has_flag(args, "--save-baseline");
     let out_path = arg_value(args, "--out").map(PathBuf::from);
+    let sel = match scenarios::Selection::parse(&arg_values(args, "--only")) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 2;
+        }
+    };
 
     let default_runs = match tier.as_str() {
         "micro" => 7,
@@ -132,7 +178,7 @@ fn cmd_run(args: &[String], dir: &Path) -> i32 {
     // Ensure synthetic fixtures exist.
     let fixture_root = dir.join("fixtures").join("repos");
     let mut repos: BTreeMap<String, PathBuf> = BTreeMap::new();
-    for name in ["small", "dirty", "conflict", "busy", "medium_synth"] {
+    for name in fixtures::NAMES {
         match fixtures::ensure_synthetic(&fixture_root, name) {
             Ok(p) => {
                 repos.insert(name.into(), p);
@@ -156,32 +202,21 @@ fn cmd_run(args: &[String], dir: &Path) -> i32 {
     let host = sys::collect_host_info(git_ver.clone());
     let now = chrono::Utc::now();
 
-    let mut report = EvalReport {
-        schema_version: SCHEMA_VERSION,
-        date: now.format("%Y-%m-%d").to_string(),
-        timestamp_utc: now.to_rfc3339(),
-        os: std::env::consts::OS.into(),
-        commit,
-        dirty_tree,
-        profile: profile.clone(),
-        tier: tier.clone(),
-        quick: tier != "full",
-        git: git_ver,
-        host,
-        metrics: BTreeMap::new(),
-        startup_phases_ms: BTreeMap::new(),
-        resources: Default::default(),
-        invariants: Vec::new(),
-        score: Default::default(),
-        notes: Vec::new(),
-    };
+    let mut report = EvalReport::new(std::env::consts::OS.into(), profile.clone(), tier.clone(), git_ver, host);
+    report.commit = commit;
+    report.dirty_tree = dirty_tree;
+    report.repos = repos.keys().cloned().collect();
+    report.only = sel.names();
+    if sel.is_filtered() {
+        report.notes.push("--only filter: compare only against runs with the same filter (scenario order affects memory and caches).".into());
+    }
 
     if !repos.contains_key("medium") || !repos.contains_key("large") {
         report.notes.push("medium/large checkouts not passed (--repo medium=<cargo> --repo large=<linux>); synthetic proxies ran instead.".into());
     }
 
-    // Tier 1 microbenchmarks always run (fast, deterministic, allocation-tracked).
-    micro::run_all(&mut report, &repos, runs);
+    // Tier 1 microbenchmarks (fast, deterministic, allocation-tracked).
+    micro::run_all(&mut report, &repos, runs, &sel);
 
     // Tier 2 / Tier 3 live GUI + Resource eval.
     if tier != "micro" {
@@ -200,12 +235,14 @@ fn cmd_run(args: &[String], dir: &Path) -> i32 {
         });
         match app {
             Some(app_path) => {
+                // `full`: SPEC P3 is measured 60 s after start; recovery stops
+                // early once memory is stable and within budget (max 30 s).
                 let opts = if tier == "full" {
-                    gui::GuiEvalOptions { app: app_path, runs, idle_secs: 60, unfocused_secs: 20, recovery_checkpoints_secs: vec![5, 15, 30], leak_cycles: 10 }
+                    gui::GuiEvalOptions { app: app_path, runs, idle_secs: 60, unfocused_secs: 10, recovery_max_secs: 30, settle_max_secs: 10, leak_cycles: 10 }
                 } else {
-                    gui::GuiEvalOptions { app: app_path, runs, idle_secs: 10, unfocused_secs: 5, recovery_checkpoints_secs: vec![3, 8, 15], leak_cycles: 5 }
+                    gui::GuiEvalOptions { app: app_path, runs, idle_secs: 10, unfocused_secs: 5, recovery_max_secs: 15, settle_max_secs: 5, leak_cycles: 5 }
                 };
-                gui::run_all(&mut report, &repos, &opts);
+                gui::run_all(&mut report, &repos, &opts, &sel);
             }
             None => {
                 report.notes.push(format!("app binary not found; build with `cargo build --profile {profile} -p gh-rustop --features bench` or pass --app"));

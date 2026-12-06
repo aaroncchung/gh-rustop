@@ -162,8 +162,11 @@ fn run_eval(rest: &[String], legacy_bench: bool) -> i32 {
         app_dir = app_dir.join(triple);
     }
     let app = app_dir.join(&profile).join(format!("gh-rustop{}", std::env::consts::EXE_SUFFIX));
+    // The harness is always `bench-fast`: only the app needs the requested
+    // profile, and a fat-LTO harness build would add minutes to every
+    // `full` run. Micro-tier timings therefore always come from `bench-fast`.
     let mut bench = cargo();
-    bench.args(["run", "--profile", &profile, "-p", "gh-rustop-bench", "--", "run"]);
+    bench.args(["run", "--profile", "bench-fast", "-p", "gh-rustop-bench", "--", "run"]);
     if !rest.iter().any(|a| a == "--tier") {
         bench.args(["--tier", &tier]);
     }

@@ -16,6 +16,19 @@ pub struct InvariantResult {
     pub detail: String,
 }
 
+/// What one scenario cost: wall time and the `git` work it triggered.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ScenarioInfo {
+    pub ok: bool,
+    pub secs: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_spawns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_wall_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ResourceReport {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -25,7 +38,7 @@ pub struct ResourceReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub busy_session: Option<WindowResourceSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub recovery_after_close_mb: Option<Vec<(u64, f64)>>,
+    pub recovery_after_close_mb: Option<Vec<(f64, f64)>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub leak_cycle_mem_mb: Option<Vec<f64>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -75,11 +88,83 @@ pub struct EvalReport {
     pub score: CompositeScore,
     #[serde(default)]
     pub notes: Vec<String>,
+    /// Scenarios that ran, in order, with their cost.
+    #[serde(default)]
+    pub scenarios: BTreeMap<String, ScenarioInfo>,
+    /// Repo names (fixtures and `--repo`) the run used.
+    #[serde(default)]
+    pub repos: Vec<String>,
+    /// The `--only` filter, if any. Runs with different filters aren't comparable
+    /// for metrics whose state depends on earlier scenarios.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub only: Option<Vec<String>>,
+    #[serde(skip)]
+    current_scenario: Option<String>,
 }
 
 impl EvalReport {
-    pub fn record_metric(&mut self, key: impl Into<String>, summary: MetricSummary) {
+    pub fn new(os: String, profile: String, tier: String, git: String, host: HostInfo) -> Self {
+        let now = chrono::Utc::now();
+        Self {
+            schema_version: SCHEMA_VERSION,
+            date: now.format("%Y-%m-%d").to_string(),
+            timestamp_utc: now.to_rfc3339(),
+            os,
+            commit: String::new(),
+            dirty_tree: false,
+            quick: tier != "full",
+            profile,
+            tier,
+            git,
+            host,
+            metrics: BTreeMap::new(),
+            startup_phases_ms: BTreeMap::new(),
+            resources: ResourceReport::default(),
+            invariants: Vec::new(),
+            score: CompositeScore::default(),
+            notes: Vec::new(),
+            scenarios: BTreeMap::new(),
+            repos: Vec::new(),
+            only: None,
+            current_scenario: None,
+        }
+    }
+
+    pub fn record_metric(&mut self, key: impl Into<String>, mut summary: MetricSummary) {
+        if summary.scenario.is_none() {
+            summary.scenario = self.current_scenario.clone();
+        }
         self.metrics.insert(key.into(), summary);
+    }
+
+    /// Runs one scenario: tags its metrics, records its wall time and the
+    /// `git` spawns/time it caused (`git` returns a `(spawns, wall_ms)`
+    /// counter snapshot), and turns an error into a failed
+    /// `invariant.scenario.<name>` so the run can't pass with a scenario
+    /// silently missing.
+    pub fn run_scenario(
+        &mut self,
+        name: &str,
+        git: &dyn Fn() -> Option<(u64, f64)>,
+        f: impl FnOnce(&mut Self) -> Result<(), String>,
+    ) -> bool {
+        self.current_scenario = Some(name.to_string());
+        let g0 = git();
+        let t0 = std::time::Instant::now();
+        let res = f(self);
+        let secs = t0.elapsed().as_secs_f64();
+        let g1 = git();
+        self.current_scenario = None;
+        let (git_spawns, git_wall_ms) = match (g0, g1) {
+            (Some((s0, w0)), Some((s1, w1))) => (Some(s1.saturating_sub(s0)), Some(((w1 - w0) * 10.0).round() / 10.0)),
+            _ => (None, None),
+        };
+        let ok = res.is_ok();
+        if let Err(e) = &res {
+            self.record_invariant(format!("invariant.scenario.{name}"), false, e.clone());
+        }
+        self.scenarios.insert(name.to_string(), ScenarioInfo { ok, secs: (secs * 100.0).round() / 100.0, git_spawns, git_wall_ms, error: res.err() });
+        ok
     }
 
     pub fn record_invariant(&mut self, name: impl Into<String>, passed: bool, detail: impl Into<String>) {
@@ -112,10 +197,11 @@ impl EvalReport {
             }
             if let Some(budget) = m.budget {
                 budget_total += 1;
-                if m.median <= budget {
+                let v = m.value();
+                if v <= budget {
                     budget_passed += 1;
                 }
-                let ratio = if m.median <= 1e-6 { 2.0 } else { (budget / m.median).clamp(0.1, 3.0) };
+                let ratio = if v <= 1e-6 { 2.0 } else { (budget / v).clamp(0.1, 3.0) };
                 let pts = 100.0 * ratio;
                 match m.category {
                     MetricCategory::Latency => {
@@ -156,9 +242,9 @@ impl EvalReport {
         };
     }
 
-    /// Flat metric median map (used for generating `bench/README.md` tables).
+    /// Flat map of each metric's gated value (used for `bench/README.md` tables).
     pub fn flat_medians(&self) -> BTreeMap<String, f64> {
-        self.metrics.iter().map(|(k, v)| (k.clone(), v.median)).collect()
+        self.metrics.iter().map(|(k, v)| (k.clone(), v.value())).collect()
     }
 }
 
@@ -204,6 +290,10 @@ pub fn load_report(path: &std::path::Path) -> Result<EvalReport, String> {
         invariants: Vec::new(),
         score: CompositeScore::default(),
         notes: v1.notes,
+        scenarios: BTreeMap::new(),
+        repos: Vec::new(),
+        only: None,
+        current_scenario: None,
     };
     rep.finalize_score();
     Ok(rep)
