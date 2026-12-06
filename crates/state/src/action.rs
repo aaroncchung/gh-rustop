@@ -86,6 +86,11 @@ pub enum Action {
         checked: bool,
     },
     SetAllChecked(bool),
+    /// Ticks or unticks several files at once (a folder in the tree).
+    SetFilesChecked {
+        paths: Vec<String>,
+        checked: bool,
+    },
     /// Toggle lines (indices into the loaded diff's lines) to `on`, only while
     /// the loaded diff still has `fingerprint` ([`crate::diff_lines_fingerprint`],
     /// R-123).

@@ -1,35 +1,31 @@
-//! The main window view: title bar, sidebar, tabs, banners, toasts and the
-//! modal layer.
+//! The main window view: state, actions and the window layout (the frame
+//! itself is in `shell.rs`).
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt;
-use gh_rustop_state::git::conflict::OperationKind;
-use gh_rustop_state::git::errors::SuggestedFix;
 use gh_rustop_state::store::settings::DiffLayout;
 use gh_rustop_state::*;
 use gh_rustop_state::{Action, Tab};
-use gpui::prelude::FluentBuilder;
 use gpui::*;
-use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{InputEvent, InputState};
 use gpui_component::spinner::Spinner;
-use gpui_component::tab::{Tab as UiTab, TabBar};
-use gpui_component::{ActiveTheme, Disableable, Root, Sizable, TitleBar, h_flex, v_flex};
+use gpui_component::{Root, TitleBar, h_flex, v_flex};
 
 use crate::Forwarded;
 use crate::dialogs::Modal;
 use crate::keymap::*;
+use crate::shell::Panel;
 use crate::syntax::SyntaxCache;
-use crate::util;
 
 pub struct AppView {
     pub ctrl: Controller,
     pub state: Arc<AppState>,
     pub focus: FocusHandle,
     pub list_focus: FocusHandle,
-    pub repo_filter: Entity<InputState>,
+    pub branch_filter: Entity<InputState>,
     pub summary: Entity<InputState>,
     pub description: Entity<InputState>,
     pub history_search: Entity<InputState>,
@@ -46,8 +42,33 @@ pub struct AppView {
     pub co_authors: Vec<(String, String)>,
     pub diff_split: bool,
     pub changes_scroll: UniformListScrollHandle,
-    /// Header and commit-button tick state for the current snapshot.
-    pub(crate) check_cache: Option<crate::changes::CheckCache>,
+    /// Changes rows and tick states for the current status (F2).
+    pub(crate) tree_cache: Option<crate::changes::TreeCache>,
+    /// Collapsed folders in the Changes tree, and a counter bumped on each
+    /// change so the cached rows know to rebuild.
+    pub collapsed: HashSet<String>,
+    pub collapse_gen: u64,
+    /// The status the first file was auto-selected for.
+    auto_selected: Option<Arc<gh_rustop_state::git::status::WorkingStatus>>,
+    /// File tabs (paths only) and what they were last checked against.
+    pub recent_files: Vec<String>,
+    pub(crate) tabs_repo: Option<gh_rustop_state::store::RepoId>,
+    pub(crate) tabs_status: Option<Arc<gh_rustop_state::git::status::WorkingStatus>>,
+    /// Branches or Stashes, shown over the controller's tab until it changes.
+    pub panel_override: Option<crate::shell::Panel>,
+    pub selected_pr: Option<u64>,
+    pub selected_branch: Option<String>,
+    pub selected_stash: Option<String>,
+    pub(crate) branch_rows_cache: Option<crate::branches::BranchRowsCache>,
+    pub(crate) picker_cache: Option<crate::picker::PickerCache>,
+    pub picker_scroll: UniformListScrollHandle,
+    pub picker_visible: std::ops::Range<usize>,
+    /// The single timer that shows the busy spinner after 300 ms.
+    pub(crate) busy_timer: Option<(std::time::Instant, Task<()>)>,
+    pub notices_expanded: bool,
+    /// Error notices whose Git output is shown.
+    pub expanded_output: HashSet<u64>,
+    pub(crate) lines_picked_cache: Option<(Arc<Vec<bool>>, Arc<gh_rustop_state::git::diff::FileDiff>, (usize, usize))>,
     pub history_scroll: UniformListScrollHandle,
     /// R-118: `End` was pressed for this history generation; `true` once
     /// the walk is done and the last row's page was requested.
@@ -103,7 +124,7 @@ impl AppView {
             let ph = ph.to_string();
             cx.new(|cx| InputState::new(window, cx).placeholder(ph))
         };
-        let repo_filter = input(window, cx, "Filter repositories");
+        let branch_filter = input(window, cx, "Filter branches");
         let summary = input(window, cx, "Summary (required)");
         let description = cx.new(|cx| InputState::new(window, cx).multi_line(true).auto_grow(3, 10).placeholder("Description"));
         let history_search = input(window, cx, "Search by message, author or SHA");
@@ -114,7 +135,7 @@ impl AppView {
         let body = cx.new(|cx| InputState::new(window, cx).multi_line(true).auto_grow(4, 14));
 
         let mut subs = Vec::new();
-        subs.push(cx.subscribe_in(&repo_filter, window, |_, _, ev: &InputEvent, _, cx| {
+        subs.push(cx.subscribe_in(&branch_filter, window, |_, _, ev: &InputEvent, _, cx| {
             if let InputEvent::Change = ev {
                 cx.notify();
             }
@@ -196,7 +217,7 @@ impl AppView {
             ctrl,
             focus,
             list_focus: cx.focus_handle(),
-            repo_filter,
+            branch_filter,
             summary,
             description,
             history_search,
@@ -212,7 +233,25 @@ impl AppView {
             co_authors: Vec::new(),
             diff_split,
             changes_scroll: UniformListScrollHandle::new(),
-            check_cache: None,
+            tree_cache: None,
+            collapsed: HashSet::new(),
+            collapse_gen: 0,
+            auto_selected: None,
+            recent_files: Vec::new(),
+            tabs_repo: None,
+            tabs_status: None,
+            panel_override: None,
+            selected_pr: None,
+            selected_branch: None,
+            selected_stash: None,
+            branch_rows_cache: None,
+            picker_cache: None,
+            picker_scroll: UniformListScrollHandle::new(),
+            picker_visible: 0..0,
+            busy_timer: None,
+            notices_expanded: false,
+            expanded_output: HashSet::new(),
+            lines_picked_cache: None,
             history_scroll: UniformListScrollHandle::new(),
             history_end_pending: None,
             diff_scroll: UniformListScrollHandle::new(),
@@ -255,6 +294,24 @@ impl AppView {
     fn on_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let new = self.ctrl.snapshot();
         let old = std::mem::replace(&mut self.state, new);
+        // Branches and Stashes show until the controller's tab changes.
+        if old.tab != self.state.tab {
+            self.panel_override = None;
+        }
+        if old.selected != self.state.selected {
+            self.selected_pr = None;
+            self.selected_branch = None;
+            self.selected_stash = None;
+            self.collapsed.clear();
+            self.collapse_gen += 1;
+        }
+        // The controller ends a comparison after a merge, rebase, switch or
+        // the branch's deletion; the Branches view follows instead of
+        // waiting for a result that won't come.
+        let compared = |s: &AppState| s.repo.as_ref().and_then(|r| r.compare.as_ref()).map(|c| c.branch.clone());
+        if self.selected_branch.is_some() && compared(&old) == self.selected_branch && compared(&self.state).is_none() {
+            self.selected_branch = None;
+        }
         // R-159: a dialog for one repo never stays open over another.
         if self.modal_repo.is_some() && self.modal_repo != self.state.selected {
             self.modal = Modal::None;
@@ -338,9 +395,28 @@ impl AppView {
         } else {
             self.draft_key = None;
         }
+        self.auto_select_file();
+        self.sync_tabs();
+        self.schedule_busy_spinner(cx);
         self.sync_diff_state(window, cx);
         self.sync_prompt_fields(window, cx);
         cx.notify();
+    }
+
+    /// Selects the first file when the list loads or changes with nothing
+    /// selected (on load, after a commit).
+    fn auto_select_file(&mut self) {
+        let Some(r) = self.state.repo.clone() else { return };
+        if self.state.tab != Tab::Changes || !r.status_loaded || r.selected_file.is_some() || r.status.files.is_empty() {
+            return;
+        }
+        if self.auto_selected.as_ref().is_some_and(|s| Arc::ptr_eq(s, &r.status)) {
+            return;
+        }
+        self.auto_selected = Some(r.status.clone());
+        if let Some(p) = self.first_visible_file() {
+            self.send(Action::SelectFile(Some(p)));
+        }
     }
 
     fn schedule_draft_save(&mut self, cx: &mut Context<Self>) {
@@ -371,14 +447,24 @@ impl AppView {
 
     // ------------------------------------------------------------ actions
 
-    fn on_show_changes(&mut self, _: &ShowChanges, _: &mut Window, _: &mut Context<Self>) {
-        self.send(Action::SelectTab(Tab::Changes));
+    fn on_show_changes(&mut self, _: &ShowChanges, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_panel(Panel::Changes, cx);
     }
-    fn on_show_history(&mut self, _: &ShowHistory, _: &mut Window, _: &mut Context<Self>) {
-        self.send(Action::SelectTab(Tab::History));
+    fn on_show_history(&mut self, _: &ShowHistory, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_panel(Panel::History, cx);
     }
-    fn on_show_prs(&mut self, _: &ShowPullRequests, _: &mut Window, _: &mut Context<Self>) {
-        self.send(Action::SelectTab(Tab::PullRequests));
+    fn on_show_prs(&mut self, _: &ShowPullRequests, _: &mut Window, cx: &mut Context<Self>) {
+        self.select_panel(Panel::PullRequests, cx);
+    }
+    fn on_show_branches(&mut self, _: &ShowBranches, _: &mut Window, cx: &mut Context<Self>) {
+        if self.repo().is_some() {
+            self.select_panel(Panel::Branches, cx);
+        }
+    }
+    fn on_show_stashes(&mut self, _: &ShowStashes, _: &mut Window, cx: &mut Context<Self>) {
+        if self.repo().is_some() {
+            self.select_panel(Panel::Stashes, cx);
+        }
     }
     fn on_switch_repo(&mut self, _: &SwitchRepository, window: &mut Window, cx: &mut Context<Self>) {
         self.open_modal(Modal::RepoSwitcher, window, cx);
@@ -483,18 +569,15 @@ impl AppView {
     /// Arrow keys: modal list, history list or changes list.
     pub fn move_selection(&mut self, delta: i64, window: &mut Window, cx: &mut Context<Self>) {
         if !matches!(self.modal, Modal::None) {
-            let n = self.modal_item_count(cx) as i64;
-            if n > 0 {
-                let i = (self.modal_index as i64).saturating_add(delta).clamp(0, n - 1);
-                self.modal_index = i as usize;
+            if crate::picker::is_picker(&self.modal) {
+                self.picker_move(delta, cx);
             }
-            cx.notify();
             return;
         }
-        match self.state.tab {
-            Tab::Changes => self.move_changes_selection(delta),
-            Tab::History => self.move_history_selection(delta),
-            Tab::PullRequests => {}
+        match self.panel() {
+            Panel::Changes => self.move_changes_selection(delta),
+            Panel::History => self.move_history_selection(delta),
+            Panel::PullRequests | Panel::Branches | Panel::Stashes => {}
         }
         let _ = window;
         cx.notify();
@@ -522,408 +605,6 @@ impl AppView {
             }
         })
         .detach();
-    }
-
-    // ------------------------------------------------------------- render
-
-    fn render_title_bar(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let repo = self.repo();
-        let repo_label: SharedString = repo.map(|r| r.name.clone()).unwrap_or_else(|| "No repository".into()).into();
-        let branch_label: SharedString = repo
-            .and_then(|r| r.current_branch().map(String::from).or_else(|| r.head.as_ref().and_then(|h| h.oid()).map(|o| format!("({})", util::short(o)))))
-            .unwrap_or_else(|| "—".into())
-            .into();
-        let busy = repo.and_then(|r| r.busy.clone());
-        let pr = repo.and_then(|r| r.pr_for_current_branch().cloned());
-        h_flex()
-            .w_full()
-            .gap_2()
-            .pr_2()
-            .child(div().pl_2().text_sm().font_weight(FontWeight::SEMIBOLD).child("gh-rustop"))
-            .child(div().text_xs().text_color(crate::kit::palette(cx).muted).child(concat!("v", env!("CARGO_PKG_VERSION"))))
-            .child(
-                Button::new("repo-button")
-                    .ghost()
-                    .small()
-                    .label(repo_label)
-                    .tooltip("Switch repository (Ctrl+T)")
-                    .on_click(cx.listener(|this, _, window, cx| this.open_modal(Modal::RepoSwitcher, window, cx))),
-            )
-            .when(repo.is_some(), |el| {
-                el.child(
-                    Button::new("branch-button")
-                        .ghost()
-                        .small()
-                        .label(branch_label)
-                        .tooltip("Branches (Ctrl+B)")
-                        .on_click(cx.listener(|this, _, window, cx| this.open_modal(Modal::Branches(crate::dialogs::BranchMode::Switch), window, cx))),
-                )
-                .child(self.render_sync_button(cx))
-            })
-            .when_some(pr, |el, pr| {
-                let (label, color) = crate::prs::checks_badge(&pr, cx);
-                el.child(
-                    Button::new("pr-badge")
-                        .ghost()
-                        .xsmall()
-                        .label(format!("#{} {}", pr.number, label))
-                        .text_color(color)
-                        .tooltip(pr.title.clone())
-                        .on_click(cx.listener(move |this, _, window, cx| this.open_modal(Modal::Checks { number: pr.number }, window, cx))),
-                )
-            })
-            .child(div().flex_1())
-            .when_some(busy, |el, b| {
-                let pct = b.progress.as_ref().and_then(|p| p.percent).map(|p| format!(" {p}%")).unwrap_or_default();
-                let phase = b.progress.as_ref().map(|p| p.phase.clone()).filter(|s| !s.is_empty()).map(|s| format!(" · {s}")).unwrap_or_default();
-                el.child(
-                    h_flex()
-                        .gap_1()
-                        .text_xs()
-                        .text_color(crate::kit::palette(cx).muted)
-                        .when(b.started.elapsed() > Duration::from_millis(300), |el| el.child(Spinner::new().xsmall()))
-                        .child(format!("{}{}{}", b.label, phase, pct)),
-                )
-            })
-            .when_some(self.state.update_available.clone(), |el, (v, url)| {
-                el.child(Button::new("update").ghost().xsmall().label(format!("Update available: {v}")).on_click(move |_, _, cx| util::open_safe_url(cx, &url)))
-            })
-            .child(
-                Button::new("account")
-                    .ghost()
-                    .small()
-                    .label(self.state.account.user.as_ref().map(|u| u.login.clone()).unwrap_or_else(|| "Sign in".into()))
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        if this.state.account.user.is_some() {
-                            this.settings_section = 0;
-                            this.open_modal(Modal::Settings, window, cx);
-                        } else {
-                            this.open_modal(Modal::SignIn, window, cx);
-                        }
-                    })),
-            )
-            .child(
-                Button::new("menu")
-                    .ghost()
-                    .small()
-                    .label("☰")
-                    .tooltip("Command palette (Ctrl+Shift+P)")
-                    .on_click(cx.listener(|this, _, window, cx| this.open_modal(Modal::Palette, window, cx))),
-            )
-    }
-
-    fn render_sync_button(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let Some(r) = self.repo() else { return div().into_any_element() };
-        let info = r.current_branch_info();
-        let (label, action): (String, Action) = match info {
-            None if r.current_branch().is_some() && r.head.as_ref().map(|h| !h.is_unborn()).unwrap_or(false) => {
-                ("Publish branch".into(), Action::PublishBranch)
-            }
-            None => ("Fetch".into(), Action::Fetch),
-            Some(b) if b.upstream.is_none() => ("Publish branch".into(), Action::PublishBranch),
-            Some(b) if b.behind > 0 && b.ahead > 0 => (format!("Pull ↓{} ↑{}", b.behind, b.ahead), Action::Pull),
-            Some(b) if b.behind > 0 => (format!("Pull ↓{}", b.behind), Action::Pull),
-            Some(b) if b.ahead > 0 => (format!("Push ↑{}", b.ahead), Action::Push),
-            Some(_) => ("Fetch".into(), Action::Fetch),
-        };
-        let fetched = r.last_fetch.map(|t| {
-            let s = t.elapsed().as_secs();
-            if s < 60 { "Fetched just now".to_string() } else { format!("Fetched {}m ago", s / 60) }
-        });
-        let ctrl = self.ctrl.clone();
-        let _ = cx;
-        Button::new("sync")
-            .outline()
-            .small()
-            .label(label)
-            .when_some(fetched, |b, f| b.tooltip(f))
-            .disabled(r.busy.is_some())
-            .on_click(move |_, _, _| ctrl.send(action.clone()))
-            .into_any_element()
-    }
-
-    fn render_banners(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = crate::kit::palette(cx);
-        let mut col = v_flex().w_full();
-        let banner = |id: SharedString, bg: Hsla| h_flex().id(id).w_full().px_3().py_1p5().gap_2().bg(bg).text_sm().items_center();
-        let s = self.state.clone();
-        if s.git.checked && !s.git.ok {
-            let msg = match &s.git.version {
-                Some(v) => format!("Git {v} is too old. gh-rustop needs Git 2.43 or newer."),
-                None => "Git wasn't found. Install Git, or set its path in Settings › Git.".to_string(),
-            };
-            col = col.child(
-                banner("git-missing".into(), t.bad.opacity(0.15))
-                    .child(div().flex_1().child(msg))
-                    .child(Button::new("recheck-git").xsmall().label("Check again").on_click(cx.listener(|this, _, _, _| this.send(Action::RecheckGit)))),
-            );
-        }
-        if let Some(e) = &s.db_error {
-            // R-35: persistent (no dismiss): nothing from this session is kept.
-            col = col.child(banner("db-error".into(), t.bad.opacity(0.18)).child(div().flex_1().font_weight(FontWeight::SEMIBOLD).child(e.clone())));
-        }
-        if let Some(e) = &s.settings_error {
-            col = col.child(banner("settings-error".into(), t.warn.opacity(0.15)).child(format!("settings.toml couldn't be read, so defaults are used: {e}")));
-        }
-        if s.links_disabled_notice {
-            col = col.child(
-                banner("links-off".into(), t.accent.opacity(0.12))
-                    .child(div().flex_1().child("\"Open in Desktop\" links are turned off."))
-                    .child(Button::new("links-on").xsmall().label("Turn on").on_click(cx.listener(|this, _, _, _| this.send(Action::EnableLinks)))),
-            );
-        }
-        for e in &s.errors {
-            let id = e.id;
-            let fix = e.fix.clone();
-            let output = e.git_output.clone();
-            col = col.child(
-                v_flex()
-                    .w_full()
-                    .px_3()
-                    .py_1p5()
-                    .gap_1()
-                    .bg(t.bad.opacity(0.12))
-                    .text_sm()
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .child(div().font_weight(FontWeight::SEMIBOLD).child(e.title.clone()))
-                            .child(div().flex_1().child(e.message.clone()))
-                            .when_some(fix.and_then(|f| self.fix_button(id, f, cx)), |el, b| el.child(b))
-                            .child(
-                                Button::new(("dismiss-err", id as usize))
-                                    .ghost()
-                                    .xsmall()
-                                    .label("✕")
-                                    .on_click(cx.listener(move |this, _, _, _| this.send(Action::DismissError(id)))),
-                            ),
-                    )
-                    .when_some(output, |el, out| {
-                        el.child(
-                            div()
-                                .id(("git-output", id as usize))
-                                .max_h(px(160.))
-                                .overflow_y_scroll()
-                                .font_family(cx.theme().mono_font_family.clone())
-                                .text_xs()
-                                .text_color(crate::kit::palette(cx).muted)
-                                .child(out),
-                        )
-                    }),
-            );
-        }
-        for n in &s.notices {
-            let id = n.id;
-            let mut row = banner(SharedString::from(format!("notice-{id}")), t.accent.opacity(0.10)).child(div().flex_1().child(n.text.clone()));
-            for (i, (label, action)) in n.actions.iter().enumerate() {
-                let a = action.clone();
-                row = row.child(Button::new(("notice-act", id as usize * 16 + i)).xsmall().label(label.clone()).on_click(cx.listener(move |this, _, _, _| {
-                    this.send(a.clone());
-                    this.send(Action::DismissNotice(id));
-                })));
-            }
-            row = row.child(
-                Button::new(("dismiss-notice", id as usize))
-                    .ghost()
-                    .xsmall()
-                    .label("✕")
-                    .on_click(cx.listener(move |this, _, _, _| this.send(Action::DismissNotice(id)))),
-            );
-            col = col.child(row);
-        }
-        if let Some(r) = s.repo.as_deref() {
-            if let Some(p) = &r.format_problem {
-                col = col.child(banner("format".into(), t.warn.opacity(0.15)).child(p.clone()));
-            }
-            if let Some(c) = &r.conflicts {
-                col = col.child(self.render_conflict_banner(c, cx));
-            }
-            if let Some(u) = &r.undo {
-                // R-87 (§9.3): Undo is only offered while nothing moved.
-                let (text, action, moved) = match u {
-                    UndoBanner::Commit { summary, oid, branch, moved } => (
-                        format!("Committed \"{summary}\""),
-                        Action::UndoLastCommit { expected: oid.clone(), branch: branch.clone() },
-                        moved.then(|| "The branch has moved since this commit, so it can't be undone here.".to_string()),
-                    ),
-                    UndoBanner::Rewrite { backup_id, label, moved_ref } => (
-                        label.clone(),
-                        Action::UndoRewrite(backup_id.clone()),
-                        moved_ref.as_ref().map(|m| format!("{m} has changed since, so this can't be undone. You can still restore it from the backups list.")),
-                    ),
-                };
-                let text = match &moved {
-                    Some(why) => format!("{text} — {why}"),
-                    None => text,
-                };
-                let undo_btn = Button::new("undo-btn").xsmall().label("Undo");
-                let undo_btn = match moved {
-                    Some(why) => undo_btn.disabled(true).tooltip(why),
-                    None => undo_btn.on_click(cx.listener(move |this, _, _, _| this.send(action.clone()))),
-                };
-                col = col.child(
-                    banner("undo".into(), t.s2)
-                        .child(div().flex_1().child(text))
-                        .child(undo_btn)
-                        .child(Button::new("undo-dismiss").ghost().xsmall().label("✕").on_click(cx.listener(|this, _, _, _| this.send(Action::DismissUndo)))),
-                );
-            }
-            if r.status.branch.head.is_none() && r.head.as_ref().map(|h| h.branch().is_none()).unwrap_or(false) && r.conflicts.is_none() {
-                col = col.child(
-                    banner("detached".into(), t.warn.opacity(0.12))
-                        .child(div().flex_1().child("You're not on a branch (detached HEAD). New commits won't belong to any branch."))
-                        .child(
-                            Button::new("detached-new")
-                                .xsmall()
-                                .label("Create branch")
-                                .on_click(cx.listener(|this, _, window, cx| this.open_modal(Modal::CreateBranch { start: None }, window, cx))),
-                        ),
-                );
-            }
-        }
-        col
-    }
-
-    fn fix_button(&self, id: u64, fix: ErrorFix, cx: &mut Context<Self>) -> Option<AnyElement> {
-        let dismiss_on_click = !matches!(fix, ErrorFix::Git(SuggestedFix::TrustFolder, _));
-        let (label, action): (&str, Box<dyn Fn(&mut Self, &mut Window, &mut Context<Self>)>) = match fix {
-            ErrorFix::Git(SuggestedFix::TrustFolder, Some(path)) => {
-                ("Trust this folder", Box::new(move |v, w, cx| v.open_modal(Modal::ConfirmTrustFolder { path: path.clone(), banner_id: id }, w, cx)))
-            }
-            ErrorFix::Git(SuggestedFix::RemoveIndexLock, _) => ("Remove index.lock", Box::new(|v, _, _| v.send(Action::RemoveIndexLock))),
-            ErrorFix::Git(SuggestedFix::PullThenPush, _) => ("Pull", Box::new(|v, _, _| v.send(Action::Pull))),
-            ErrorFix::Git(SuggestedFix::PublishBranch, _) => ("Publish branch", Box::new(|v, _, _| v.send(Action::PublishBranch))),
-            ErrorFix::Git(SuggestedFix::StashChanges, _) => ("Stash changes", Box::new(|v, _, _| v.send(Action::StashAll))),
-            ErrorFix::Git(SuggestedFix::SignInAgain, _) | ErrorFix::SignInAgain => ("Sign in", Box::new(|v, w, cx| v.open_modal(Modal::SignIn, w, cx))),
-            ErrorFix::Git(SuggestedFix::InstallGitLfs, _) => ("Get Git LFS", Box::new(|_, _, cx| util::open_safe_url(cx, "https://git-lfs.com"))),
-            ErrorFix::OpenUrl(u) => ("Open", Box::new(move |_, _, cx| util::open_safe_url(cx, &u))),
-            ErrorFix::RetrySync => ("Retry", Box::new(|v, _, _| v.send(Action::RetryPendingSync))),
-            _ => return None,
-        };
-        Some(
-            Button::new(("fix", id as usize))
-                .xsmall()
-                .primary()
-                .label(label)
-                .on_click(cx.listener(move |this, _, window, cx| {
-                    action(this, window, cx);
-                    if dismiss_on_click {
-                        this.send(Action::DismissError(id));
-                    }
-                }))
-                .into_any_element(),
-        )
-    }
-
-    fn render_conflict_banner(&self, c: &ConflictState, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = crate::kit::palette(cx);
-        let unresolved = c.unresolved();
-        let step = match &c.op {
-            OperationKind::Rebase { step: Some(s), total: Some(n), .. } => format!(" (step {s} of {n})"),
-            _ => String::new(),
-        };
-        let text = if unresolved.is_empty() {
-            format!("{}{} — all conflicts resolved. Continue to finish.", c.op.label(), step)
-        } else {
-            format!("{}{} — {} file(s) with conflicts.", c.op.label(), step, unresolved.len())
-        };
-        let tooltip: SharedString = if unresolved.is_empty() { "Continue".into() } else { format!("Still conflicted:\n{}", unresolved.join("\n")).into() };
-        h_flex()
-            .w_full()
-            .px_3()
-            .py_1p5()
-            .gap_2()
-            .bg(t.warn.opacity(0.15))
-            .text_sm()
-            .child(div().flex_1().child(text))
-            .when(c.op.supports_skip(), |el| {
-                el.child(Button::new("op-skip").xsmall().label("Skip").on_click(cx.listener(|this, _, _, _| this.send(Action::SkipOperation))))
-            })
-            .child(
-                Button::new("op-abort")
-                    .xsmall()
-                    .danger()
-                    .label("Abort")
-                    .on_click(cx.listener(|this, _, window, cx| this.open_modal(Modal::ConfirmAbort, window, cx))),
-            )
-            .child(
-                Button::new("op-continue")
-                    .xsmall()
-                    .primary()
-                    .label("Continue")
-                    .tooltip(tooltip)
-                    .disabled(!unresolved.is_empty())
-                    .on_click(cx.listener(|this, _, _, _| this.send(Action::ContinueOperation))),
-            )
-    }
-
-    fn render_tabs(&mut self, cx: &mut Context<Self>) -> impl IntoElement {
-        let tab = self.state.tab;
-        let changes = self.repo().map(|r| r.status.files.len()).unwrap_or(0);
-        let ix = match tab {
-            Tab::Changes => 0,
-            Tab::History => 1,
-            Tab::PullRequests => 2,
-        };
-        TabBar::new("main-tabs")
-            .underline()
-            .selected_index(ix)
-            .child(UiTab::new().label(if changes > 0 { format!("Changes ({changes})") } else { "Changes".into() }))
-            .child(UiTab::new().label("History"))
-            .child(UiTab::new().label("Pull requests"))
-            .on_click(cx.listener(|this, ix: &usize, _, _| {
-                let t = match ix {
-                    0 => Tab::Changes,
-                    1 => Tab::History,
-                    _ => Tab::PullRequests,
-                };
-                this.send(Action::SelectTab(t));
-            }))
-    }
-
-    fn render_toasts(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = crate::kit::palette(cx);
-        v_flex().absolute().bottom_3().right_3().gap_1().children(self.state.toasts.iter().map(|(id, text)| {
-            div()
-                .id(("toast", *id as usize))
-                .px_3()
-                .py_2()
-                .rounded(t.radius)
-                .bg(t.s1)
-                .border_1()
-                .border_color(t.border)
-                .shadow_md()
-                .text_sm()
-                .child(text.clone())
-        }))
-    }
-
-    fn render_empty(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        v_flex()
-            .size_full()
-            .items_center()
-            .justify_center()
-            .gap_3()
-            .child(div().text_xl().font_weight(FontWeight::SEMIBOLD).child("Let's get started"))
-            .child(div().text_sm().text_color(crate::kit::palette(cx).muted).child("Add a repository you already have, clone one, or create a new one."))
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(Button::new("empty-add").label("Add local repository…").on_click(
-                        cx.listener(|this, _, window, cx| this.pick_folder(window, cx, "Add repository", |v, p, _, _| v.send(Action::AddLocalRepo(p)))),
-                    ))
-                    .child(
-                        Button::new("empty-clone")
-                            .label("Clone repository…")
-                            .on_click(cx.listener(|this, _, window, cx| this.open_modal(Modal::Clone, window, cx))),
-                    )
-                    .child(
-                        Button::new("empty-new")
-                            .label("New repository…")
-                            .on_click(cx.listener(|this, _, window, cx| this.open_modal(Modal::CreateRepo, window, cx))),
-                    ),
-            )
-            .child(div().text_xs().text_color(crate::kit::palette(cx).muted).child("Tip: drop a folder onto this window to add it."))
     }
 }
 
@@ -967,9 +648,9 @@ impl Render for AppView {
             }
         }
         let has_repo = self.repo().is_some();
-        let tab = self.state.tab;
         let title = self.repo().map(|r| format!("{} — gh-rustop", r.name)).unwrap_or_else(|| "gh-rustop".into());
         window.set_window_title(&title);
+        let p = self.palette(cx);
         let main: AnyElement = if !self.state.ready {
             div().size_full().into_any_element()
         } else if !has_repo {
@@ -979,21 +660,20 @@ impl Render for AppView {
                 self.render_empty(cx).into_any_element()
             }
         } else {
-            match tab {
-                Tab::Changes => self.render_changes_tab(window, cx).into_any_element(),
-                Tab::History => self.render_history_tab(window, cx).into_any_element(),
-                Tab::PullRequests => self.render_prs_tab(window, cx).into_any_element(),
-            }
+            self.render_workspace(window, cx)
         };
         let modal = self.render_modal_layer(window, cx);
         let root = v_flex()
             .id("app")
             .key_context(CTX_APP)
             .size_full()
-            .bg(crate::kit::palette(cx).s0)
+            .bg(p.s0)
+            .text_color(p.fg)
             .on_action(cx.listener(Self::on_show_changes))
             .on_action(cx.listener(Self::on_show_history))
             .on_action(cx.listener(Self::on_show_prs))
+            .on_action(cx.listener(Self::on_show_branches))
+            .on_action(cx.listener(Self::on_show_stashes))
             .on_action(cx.listener(Self::on_switch_repo))
             .on_action(cx.listener(Self::on_branch_picker))
             .on_action(cx.listener(Self::on_new_branch))
@@ -1031,20 +711,14 @@ impl Render for AppView {
                 }
             }))
             .child(TitleBar::new().child(self.render_title_bar(window, cx)))
+            .child(self.render_notices(cx))
             // Track focus on the body rather than `#app` so mouse-down events in
             // `TitleBar` don't call `window.prevent_default()` and block Windows
             // non-client hit testing (minimize, maximize, close, caption drag).
             .child(
-                h_flex().flex_1().min_h_0().w_full().track_focus(&self.focus).when(self.sidebar_open, |el| el.child(self.render_sidebar(window, cx))).child(
-                    v_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .h_full()
-                        .child(self.render_banners(cx))
-                        .when(has_repo, |el| el.child(self.render_tabs(cx)))
-                        .child(div().flex_1().min_h_0().child(main)),
-                ),
+                h_flex().flex_1().min_h_0().w_full().track_focus(&self.focus).child(self.render_rail(cx)).child(div().flex_1().min_w_0().h_full().child(main)),
             )
+            .child(self.render_status_bar(window, cx))
             .child(self.render_toasts(cx))
             .children(modal)
             .children(Root::render_dialog_layer(window, cx))

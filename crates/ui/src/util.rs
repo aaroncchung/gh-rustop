@@ -10,21 +10,11 @@ pub struct DiffColors {
     pub del_bg: Hsla,
     pub del_word: Hsla,
     pub hunk_bg: Hsla,
-    pub gutter: Hsla,
-    pub selected_gutter: Hsla,
 }
 
 pub fn diff_colors(cx: &App) -> DiffColors {
     let p = crate::kit::palette(cx);
-    DiffColors {
-        add_bg: p.diff_add_bg,
-        add_word: p.diff_add_word,
-        del_bg: p.diff_del_bg,
-        del_word: p.diff_del_word,
-        hunk_bg: p.diff_hunk_bg,
-        gutter: hsla(0., 0., 0.5, if p.dark { 0.15 } else { 0.10 }),
-        selected_gutter: p.accent,
-    }
+    DiffColors { add_bg: p.diff_add_bg, add_word: p.diff_add_word, del_bg: p.diff_del_bg, del_word: p.diff_del_word, hunk_bg: p.diff_hunk_bg }
 }
 
 pub fn kind_letter(k: ChangeKind) -> (&'static str, &'static str) {

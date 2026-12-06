@@ -6,6 +6,7 @@
 mod app_view;
 #[cfg(feature = "bench")]
 mod bench;
+mod branches;
 mod changes;
 mod dialogs;
 mod diff;
@@ -13,9 +14,12 @@ mod fuzzy;
 mod history;
 mod keymap;
 mod kit;
+mod picker;
 mod prs;
-mod sidebar;
+mod shell;
+mod stashes;
 mod syntax;
+mod tabs;
 mod util;
 
 use std::path::PathBuf;
@@ -54,7 +58,7 @@ pub fn run(opts: UiOptions) {
     gh_rustop_state::store::guard::mark_ui_thread();
     #[cfg(feature = "bench")]
     let (_bench_srv, bench_rx) = bench::start_server();
-    let app = Application::new().with_assets(gpui_component_assets::Assets);
+    let app = Application::new().with_assets(kit::Assets);
     #[cfg(feature = "bench")]
     gh_rustop_state::platform::bench_ipc::mark_phase("gpui_app_new_ms");
     app.run(move |cx: &mut App| {

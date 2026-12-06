@@ -81,6 +81,8 @@ pub struct IntegrationSettings {
 pub struct AppearanceSettings {
     pub theme: Theme,
     pub density: Density,
+    /// Changes as a flat list instead of a folder tree.
+    pub flat_file_list: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

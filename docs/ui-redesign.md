@@ -1,6 +1,7 @@
 # UI redesign plan
 
-Status: design chosen (2026-12-05). Phase 0 in progress on branch `ui-redesign`. Target version: 0.2.0.
+Status: phases 0–8 implemented on branch `ui-redesign` (2026-12-05), version 0.2.0.
+Notes from the build: the Stashes panel also lists other stashes and offers the existing Restore (pop), Apply and Drop for them; nothing new was added for arbitrary stashes. The Windows screenshot pass ran at 150 % scale only; the Linux run is still to do.
 **Chosen design: option B's layout ("Editor rail") with option A's colours.** Decided: keep file tabs, the Stashes panel covers only the branch stash at first, and the version moves to the status bar. It's dark-first, and a light palette comes later, built from the same tokens.
 Mockup: `ui-options.html` (scratchpad; copy into `docs/` if we keep it). Choose "B layout + A colours" there.
 

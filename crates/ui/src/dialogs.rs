@@ -4,7 +4,6 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use gh_rustop_state::gh::CheckState;
 use gh_rustop_state::store::settings::{Density, DiffLayout, PullStrategy, SwitchChanges, Theme};
 use gh_rustop_state::templates::{GITIGNORES, LICENSES};
 use gh_rustop_state::*;
@@ -13,7 +12,8 @@ use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::checkbox::Checkbox;
-use gpui_component::input::{Escape as InputEscape, Input, MoveDown, MoveUp};
+use gpui_component::input::{Escape as InputEscape, Input};
+use gpui_component::switch::Switch;
 use gpui_component::{ActiveTheme, Disableable, Sizable, h_flex, v_flex};
 
 use crate::app_view::AppView;
@@ -98,10 +98,6 @@ pub enum Modal {
     },
     Recover,
     Backups,
-    Stashes,
-    Checks {
-        number: u64,
-    },
     CoAuthors,
 }
 
@@ -128,9 +124,7 @@ impl Modal {
             | Modal::ConfirmDropStash { .. }
             | Modal::ConfirmAbort
             | Modal::ConfirmReset { .. }
-            | Modal::Backups
-            | Modal::Stashes
-            | Modal::Checks { .. } => true,
+            | Modal::Backups => true,
             Modal::None
             | Modal::Palette
             | Modal::RepoSwitcher
@@ -291,7 +285,18 @@ impl AppView {
         }
         self.modal = m;
         if focus_filter {
-            self.modal_filter.update(cx, |s, cx| s.focus(window, cx));
+            let ph = match &self.modal {
+                Modal::Palette => "Search commands",
+                Modal::RepoSwitcher => "Find a repository",
+                Modal::CoAuthors => "Find a co-author",
+                _ => "Find a branch",
+            };
+            self.picker_visible = 0..0;
+            self.picker_scroll.scroll_to_item(0, ScrollStrategy::Top);
+            self.modal_filter.update(cx, |s, cx| {
+                s.set_placeholder(ph, window, cx);
+                s.focus(window, cx)
+            });
         } else if focus_a {
             self.field_a.update(cx, |s, cx| s.focus(window, cx));
         } else {
@@ -412,7 +417,7 @@ impl AppView {
 
     // ------------------------------------------------------------- lists
 
-    fn palette_commands(&self) -> Vec<(String, Option<&'static str>, Cmd)> {
+    pub(crate) fn palette_commands(&self) -> Vec<(String, Option<&'static str>, Cmd)> {
         let mut v: Vec<(String, Option<&'static str>, Cmd)> = Vec::new();
         let has_repo = self.repo().is_some();
         macro_rules! cmd {
@@ -431,7 +436,7 @@ impl AppView {
         cmd!("Switch repository…", sc("SwitchRepository"), |v: &mut AppView, w, cx| v.open_modal(Modal::RepoSwitcher, w, cx));
         cmd!("Settings", sc("OpenSettings"), |v: &mut AppView, w, cx| v.open_modal(Modal::Settings, w, cx));
         cmd!("Recover discarded changes…", None, |v: &mut AppView, w, cx| v.open_modal(Modal::Recover, w, cx));
-        cmd!("Toggle sidebar", sc("ToggleSidebar"), |v: &mut AppView, _w, cx| {
+        cmd!("Toggle side panel", sc("ToggleSidebar"), |v: &mut AppView, _w, cx| {
             v.sidebar_open = !v.sidebar_open;
             cx.notify()
         });
@@ -449,6 +454,8 @@ impl AppView {
             cmd!("Show changes", sc("ShowChanges"), |v: &mut AppView, _w, _cx| v.send(Action::SelectTab(Tab::Changes)));
             cmd!("Show history", sc("ShowHistory"), |v: &mut AppView, _w, _cx| v.send(Action::SelectTab(Tab::History)));
             cmd!("Show pull requests", sc("ShowPullRequests"), |v: &mut AppView, _w, _cx| v.send(Action::SelectTab(Tab::PullRequests)));
+            cmd!("Show branches", sc("ShowBranches"), |v: &mut AppView, _w, cx| v.select_panel(crate::shell::Panel::Branches, cx));
+            cmd!("Show stashes", sc("ShowStashes"), |v: &mut AppView, _w, cx| v.select_panel(crate::shell::Panel::Stashes, cx));
             cmd!("Switch branch…", sc("BranchPicker"), |v: &mut AppView, w, cx| v.open_modal(Modal::Branches(BranchMode::Switch), w, cx));
             cmd!("New branch…", sc("NewBranch"), |v: &mut AppView, w, cx| v.open_modal(Modal::CreateBranch { start: None }, w, cx));
             if let Some(b) = self.repo().and_then(|r| r.current_branch()).map(String::from) {
@@ -469,7 +476,6 @@ impl AppView {
             cmd!("Pull", sc("Pull"), |v: &mut AppView, _w, _cx| v.send(Action::Pull));
             cmd!("Push", sc("Push"), |v: &mut AppView, _w, _cx| v.send(Action::Push));
             cmd!("Stash all changes", sc("StashAllChanges"), |v: &mut AppView, _w, _cx| v.send(Action::StashAll));
-            cmd!("Stashes…", None, |v: &mut AppView, w, cx| v.open_modal(Modal::Stashes, w, cx));
             cmd!("Backups (undo history rewrites)…", None, |v: &mut AppView, w, cx| v.open_modal(Modal::Backups, w, cx));
             cmd!("Open in editor", sc("OpenInEditor"), |v: &mut AppView, _w, _cx| v.send(Action::OpenInEditor(None)));
             cmd!("Open in terminal", sc("OpenInTerminal"), |v: &mut AppView, _w, _cx| v.send(Action::OpenInTerminal));
@@ -489,40 +495,8 @@ impl AppView {
         v
     }
 
-    /// Items (label, detail) for list modals, filtered and ranked.
-    fn modal_items(&self, cx: &App) -> Vec<(usize, String, String)> {
-        let q = self.text(&self.modal_filter, cx);
-        let all: Vec<(String, String)> = match &self.modal {
-            Modal::Palette => self.palette_commands().into_iter().map(|(l, s, _)| (l, s.unwrap_or("").to_string())).collect(),
-            Modal::RepoSwitcher => self
-                .state
-                .repos
-                .iter()
-                .map(|e| {
-                    let mut d = e.summary.branch.clone().unwrap_or_default();
-                    if e.summary.changed_files > 0 {
-                        d.push_str(&format!(" · {} changed", e.summary.changed_files));
-                    }
-                    if e.missing {
-                        d = "missing".into();
-                    }
-                    (e.record.name.clone(), d)
-                })
-                .collect(),
-            Modal::Branches(_) | Modal::CherryPickTo { .. } => self.branch_entries().into_iter().map(|(n, d, _)| (n, d)).collect(),
-            Modal::CoAuthors => self.repo().map(|r| r.co_author_candidates.iter().map(|a| (a.name.clone(), a.email.clone())).collect()).unwrap_or_default(),
-            _ => Vec::new(),
-        };
-        let idx = fuzzy::filter(&q, all.iter().map(|(l, _)| l.as_str()));
-        idx.into_iter().map(|i| (i, all[i].0.clone(), all[i].1.clone())).collect()
-    }
-
-    pub fn modal_item_count(&self, cx: &App) -> usize {
-        self.modal_items(cx).len()
-    }
-
     /// Branch list for pickers: local first, then remote-only branches.
-    fn branch_entries(&self) -> Vec<(String, String, bool)> {
+    pub(crate) fn branch_entries(&self) -> Vec<(String, String, bool)> {
         let Some(r) = self.repo() else { return Vec::new() };
         let current = r.current_branch();
         let mut v = Vec::new();
@@ -563,8 +537,7 @@ impl AppView {
             }
             Overlay::Modal => {}
         }
-        let items = self.modal_items(cx);
-        let picked = items.get(self.modal_index).map(|x| x.0);
+        let picked = if crate::picker::is_picker(&self.modal) { self.picker_rows(cx).source(self.modal_index) } else { None };
         let a = self.text(&self.field_a, cx).trim().to_string();
         let modal = self.modal.clone();
         let mut close = true;
@@ -595,8 +568,9 @@ impl AppView {
                             BranchMode::Squash => self.send_modal_repo_action(Action::MergeBranch { branch: name, squash: true }),
                             BranchMode::Rebase => self.send_modal_repo_action(Action::RebaseOnto(name)),
                             BranchMode::Compare => {
-                                self.send_modal_repo_action(Action::Compare(Some(name)));
-                                self.send(Action::SelectTab(Tab::History));
+                                self.send_modal_repo_action(Action::Compare(Some(name.clone())));
+                                self.selected_branch = Some(name);
+                                self.select_panel(crate::shell::Panel::Branches, cx);
                             }
                         }
                     }
@@ -719,7 +693,7 @@ impl AppView {
             Modal::ConfirmRemoveRepo { id, .. } => self.send(Action::RemoveRepo { id, move_to_trash: self.flag }),
             Modal::ConfirmAbort => self.send_modal_repo_action(Action::AbortOperation),
             Modal::ConfirmReset { oid } => self.send_modal_repo_action(Action::ResetToCommit(oid)),
-            Modal::Settings | Modal::Recover | Modal::Backups | Modal::Stashes | Modal::Checks { .. } | Modal::Clone | Modal::None => {}
+            Modal::Settings | Modal::Recover | Modal::Backups | Modal::Clone | Modal::None => {}
         }
         if close {
             self.close_local_modal(window, cx);
@@ -881,21 +855,35 @@ impl AppView {
 
     pub fn render_modal_layer(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<AnyElement> {
         // R-43: the same choice Enter and Esc use.
-        let (title, body, footer, wide): (SharedString, AnyElement, AnyElement, bool) = match self.overlay() {
+        let (title, body, footer, width): (SharedString, AnyElement, AnyElement, f32) = match self.overlay() {
             Overlay::None => return None,
             Overlay::Prompt => {
                 let p = self.state.prompt.clone()?;
                 let (t, b, f) = self.render_prompt(&p, window, cx);
-                (t, b, f, false)
+                (t, b, f, 520.)
             }
             Overlay::Clone => {
                 let c = self.state.clone.clone()?;
                 let (t, b, f) = self.render_clone(&c, window, cx);
-                (t, b, f, true)
+                (t, b, f, 640.)
             }
-            Overlay::Modal => self.render_modal(window, cx)?,
+            Overlay::Modal if crate::picker::is_picker(&self.modal) => return Some(self.render_picker(window, cx)),
+            Overlay::Modal => {
+                let (t, b, f, wide) = self.render_modal(window, cx)?;
+                let w = if matches!(self.modal, Modal::Settings) {
+                    720.
+                } else if wide {
+                    640.
+                } else {
+                    520.
+                };
+                (t, b, f, w)
+            }
         };
-        let t = crate::kit::palette(cx);
+        let p = self.palette(cx);
+        let vp = window.viewport_size();
+        // Room above and below: less on a small window, so a 480 px one fits.
+        let gap = if vp.height < px(600.) { px(16.) } else { px(64.) };
         Some(
             div()
                 .id("modal-overlay")
@@ -904,8 +892,8 @@ impl AppView {
                 .flex()
                 .items_start()
                 .justify_center()
-                .pt(px(72.))
-                .bg(hsla(0., 0., 0., 0.35))
+                .pt(gap)
+                .bg(hsla(0., 0., 0., if p.dark { 0.5 } else { 0.3 }))
                 .occlude()
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.close_modal(window, cx)))
                 .child(
@@ -913,41 +901,36 @@ impl AppView {
                         .id("modal")
                         .key_context(CTX_MODAL)
                         .track_focus(&self.modal_focus)
-                        .w(px(if wide { 640. } else { 520. }))
-                        .max_h(px(620.))
-                        .bg(t.s1)
+                        .w(px(width).min(vp.width - px(32.)))
+                        .max_h(vp.height - gap * 2.)
+                        .bg(p.s1)
                         .border_1()
-                        .border_color(t.border)
-                        .rounded(t.radius_lg)
+                        .border_color(p.border_strong)
+                        .rounded(p.radius_lg)
                         .shadow_lg()
                         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                        .capture_action(cx.listener(|this, _: &MoveUp, window, cx| {
-                            if this.modal_has_list() {
-                                this.move_selection(-1, window, cx);
-                                cx.stop_propagation();
-                            }
-                        }))
-                        .capture_action(cx.listener(|this, _: &MoveDown, window, cx| {
-                            if this.modal_has_list() {
-                                this.move_selection(1, window, cx);
-                                cx.stop_propagation();
-                            }
-                        }))
                         .capture_action(cx.listener(|this, _: &InputEscape, window, cx| {
                             this.close_modal(window, cx);
                             cx.stop_propagation();
                         }))
-                        .child(h_flex().px_4().pt_3().pb_2().text_base().font_weight(FontWeight::SEMIBOLD).child(title))
-                        .child(div().id("modal-body").px_4().flex_1().min_h_0().overflow_y_scroll().child(body))
-                        .child(h_flex().px_4().py_3().gap_2().justify_end().child(footer)),
+                        .child(
+                            h_flex()
+                                .flex_none()
+                                .h(px(44.))
+                                .pl_4()
+                                .pr_2()
+                                .gap_2()
+                                .child(div().flex_1().min_w_0().truncate().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child(title))
+                                .child(
+                                    crate::kit::icon_button("modal-close", crate::kit::Ico::Close, None)
+                                        .on_click(cx.listener(|this, _, w, cx| this.close_modal(w, cx))),
+                                ),
+                        )
+                        .child(div().id("modal-body").px_4().pb_3().flex_1().min_h_0().overflow_y_scroll().child(body))
+                        .child(h_flex().flex_none().px_4().py_3().gap_2().justify_end().border_t_1().border_color(p.border).child(footer)),
                 )
                 .into_any_element(),
         )
-    }
-
-    fn modal_has_list(&self) -> bool {
-        self.overlay() == Overlay::Modal
-            && matches!(self.modal, Modal::Palette | Modal::RepoSwitcher | Modal::Branches(_) | Modal::CherryPickTo { .. } | Modal::CoAuthors)
     }
 
     fn cancel_button(&self, cx: &mut Context<Self>) -> Button {
@@ -965,46 +948,6 @@ impl AppView {
         h_flex().gap_2().child(self.cancel_button(cx)).children(ok).into_any_element()
     }
 
-    fn render_list(&self, cx: &mut Context<Self>) -> AnyElement {
-        let items = self.modal_items(cx);
-        let sel = self.modal_index.min(items.len().saturating_sub(1));
-        let t = crate::kit::palette(cx);
-        let co: Vec<(String, String)> = self.co_authors.clone();
-        let is_co = matches!(self.modal, Modal::CoAuthors);
-        v_flex()
-            .gap_2()
-            .child(Input::new(&self.modal_filter))
-            .child(
-                v_flex()
-                    .id("modal-list")
-                    .max_h(px(380.))
-                    .overflow_y_scroll()
-                    .children(items.iter().enumerate().take(300).map(|(row, (_, label, detail))| {
-                        let checked = is_co && co.iter().any(|(n, e)| n == label && e == detail);
-                        h_flex()
-                            .id(("modal-item", row))
-                            .px_2()
-                            .py_1()
-                            .gap_2()
-                            .rounded(t.radius)
-                            .text_sm()
-                            .cursor_pointer()
-                            .when(row == sel, |el| el.bg(t.sel))
-                            .hover(|s| s.bg(t.s2))
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                this.modal_index = row;
-                                this.last_confirm = None;
-                                this.modal_confirm(window, cx);
-                            }))
-                            .when(is_co, |el| el.child(if checked { "☑" } else { "☐" }))
-                            .child(div().flex_1().min_w_0().truncate().child(label.clone()))
-                            .child(div().text_xs().text_color(t.muted).child(detail.clone()))
-                    }))
-                    .when(items.is_empty(), |el| el.child(div().p_2().text_sm().text_color(t.muted).child("Nothing matches"))),
-            )
-            .into_any_element()
-    }
-
     fn labeled(&self, label: &str, input: &Entity<gpui_component::input::InputState>) -> Div {
         v_flex().gap_1().child(div().text_sm().child(label.to_string())).child(Input::new(input))
     }
@@ -1015,66 +958,7 @@ impl AppView {
         let note = |s: String| div().text_sm().text_color(muted).child(s);
         Some(match modal {
             Modal::None | Modal::Clone => return None,
-            Modal::Palette => ("Command palette".into(), self.render_list(cx), self.footer(None, cx), false),
-            Modal::RepoSwitcher => (
-                "Switch repository".into(),
-                self.render_list(cx),
-                {
-                    h_flex()
-                        .gap_2()
-                        .child(Button::new("rs-add").label("Add…").on_click(cx.listener(|this, _, window, cx| {
-                            this.close_modal(window, cx);
-                            this.pick_folder(window, cx, "Add repository", |v, p, _, _| v.send(Action::AddLocalRepo(p)))
-                        })))
-                        .child(Button::new("rs-clone").label("Clone…").on_click(cx.listener(|this, _, window, cx| this.open_modal(Modal::Clone, window, cx))))
-                        .child(Button::new("rs-new").label("New…").on_click(cx.listener(|this, _, window, cx| this.open_modal(Modal::CreateRepo, window, cx))))
-                        .child(self.cancel_button(cx))
-                        .into_any_element()
-                },
-                false,
-            ),
-            Modal::Branches(mode) => {
-                let title = match mode {
-                    BranchMode::Switch => "Switch branch",
-                    BranchMode::Merge => "Merge into current branch",
-                    BranchMode::Squash => "Squash and merge into current branch",
-                    BranchMode::Rebase => "Rebase current branch onto…",
-                    BranchMode::Compare => "Compare with branch",
-                };
-                let footer = if mode == BranchMode::Switch {
-                    h_flex()
-                        .gap_2()
-                        .child(
-                            Button::new("br-new")
-                                .label("New branch…")
-                                .on_click(cx.listener(|this, _, window, cx| this.open_modal(Modal::CreateBranch { start: None }, window, cx))),
-                        )
-                        .child(
-                            Button::new("br-merge")
-                                .label("Merge…")
-                                .on_click(cx.listener(|this, _, window, cx| this.open_modal(Modal::Branches(BranchMode::Merge), window, cx))),
-                        )
-                        .child(
-                            Button::new("br-rebase")
-                                .label("Rebase…")
-                                .on_click(cx.listener(|this, _, window, cx| this.open_modal(Modal::Branches(BranchMode::Rebase), window, cx))),
-                        )
-                        .child(self.cancel_button(cx))
-                        .into_any_element()
-                } else {
-                    self.footer(None, cx)
-                };
-                (title.into(), self.render_list(cx), footer, false)
-            }
-            Modal::CherryPickTo { oids } => (format!("Cherry-pick {} commit(s) onto…", oids.len()).into(), self.render_list(cx), self.footer(None, cx), false),
-            Modal::CoAuthors => (
-                "Co-authors".into(),
-                self.render_list(cx),
-                h_flex()
-                    .child(Button::new("co-done").primary().label("Done").on_click(cx.listener(|this, _, w, cx| this.close_modal(w, cx))))
-                    .into_any_element(),
-                false,
-            ),
+            Modal::Palette | Modal::RepoSwitcher | Modal::Branches(_) | Modal::CherryPickTo { .. } | Modal::CoAuthors => return None,
             Modal::CreateBranch { start } => {
                 let cur = self.repo().and_then(|r| r.current_branch()).unwrap_or("HEAD").to_string();
                 let offers_default = self.offers_default_start(&start);
@@ -1233,8 +1117,6 @@ impl AppView {
             ),
             Modal::Recover => ("Recover discarded changes".into(), self.render_recover(cx), self.footer(None, cx), true),
             Modal::Backups => ("Backups".into(), self.render_backups(cx), self.footer(None, cx), true),
-            Modal::Stashes => ("Stashes".into(), self.render_stashes(cx), self.footer(None, cx), true),
-            Modal::Checks { number } => (format!("Checks for #{number}").into(), self.render_checks(number, cx), self.render_checks_footer(number, cx), true),
             Modal::Settings => (
                 "Settings".into(),
                 self.render_settings(window, cx),
@@ -1447,99 +1329,6 @@ impl AppView {
                             .on_click(cx.listener(move |this, _, _, _| this.send_modal_repo_action(Action::RestoreBackup(id.clone())))),
                     )
             }))
-            .into_any_element()
-    }
-
-    fn render_stashes(&self, cx: &mut Context<Self>) -> AnyElement {
-        let Some(r) = self.repo() else { return div().into_any_element() };
-        let list = r.stashes.clone();
-        let t = crate::kit::palette(cx);
-        v_flex()
-            .gap_1()
-            .when(list.is_empty(), |el| el.child(div().text_sm().text_color(t.muted).child("No stashes.")))
-            .children(list.iter().enumerate().map(|(i, s)| {
-                let (o1, o2, o3) = (s.oid.clone(), s.oid.clone(), s.oid.clone());
-                let label = match &s.branch_marker {
-                    Some(b) => format!("Changes left on {b}"),
-                    None => s.message.clone(),
-                };
-                let drop_label = label.clone();
-                h_flex()
-                    .gap_2()
-                    .py_1()
-                    .border_b_1()
-                    .border_color(t.border)
-                    .child(
-                        v_flex().flex_1().min_w_0().child(div().text_sm().truncate().child(label)).child(div().text_xs().text_color(t.muted).child(format!(
-                            "{} · {}",
-                            s.name,
-                            util::relative_time(s.time)
-                        ))),
-                    )
-                    .child(
-                        Button::new(("st-apply", i))
-                            .xsmall()
-                            .label("Apply")
-                            .on_click(cx.listener(move |this, _, _, _| this.send_modal_repo_action(Action::StashApply { oid: o1.clone(), pop: false }))),
-                    )
-                    .child(
-                        Button::new(("st-pop", i))
-                            .xsmall()
-                            .primary()
-                            .label("Restore")
-                            .tooltip("Apply and remove the stash")
-                            .on_click(cx.listener(move |this, _, _, _| this.send_modal_repo_action(Action::StashApply { oid: o2.clone(), pop: true }))),
-                    )
-                    .child(Button::new(("st-drop", i)).xsmall().danger().label("Drop").tooltip("A backup is kept").on_click(
-                        cx.listener(move |this, _, w, cx| this.open_modal(Modal::ConfirmDropStash { oid: o3.clone(), label: drop_label.clone() }, w, cx)),
-                    ))
-            }))
-            .into_any_element()
-    }
-
-    fn render_checks(&self, number: u64, cx: &mut Context<Self>) -> AnyElement {
-        let Some(pr) = self.repo().and_then(|r| r.prs.list.iter().find(|p| p.number == number).cloned()) else {
-            return div().child("This pull request is no longer listed.").into_any_element();
-        };
-        let t = crate::kit::palette(cx);
-        v_flex()
-            .gap_1()
-            .child(div().text_sm().child(pr.title.clone()))
-            .when(pr.checks.is_empty(), |el| el.child(div().text_sm().text_color(t.muted).child("No checks reported.")))
-            .children(pr.checks.iter().enumerate().map(|(i, c)| {
-                let (glyph, color) = crate::prs::check_glyph(c.state, cx);
-                let url = c.details_url.clone();
-                h_flex()
-                    .gap_2()
-                    .py_1()
-                    .child(div().text_color(color).child(glyph))
-                    .child(div().flex_1().text_sm().child(c.name.clone()))
-                    .when_some(c.app.clone(), |el, a| el.child(div().text_xs().text_color(t.muted).child(a)))
-                    .when_some(url, |el, u| {
-                        el.child(Button::new(("check-open", i)).xsmall().ghost().label("Details").on_click(move |_, _, cx| crate::util::open_safe_url(cx, &u)))
-                    })
-            }))
-            .into_any_element()
-    }
-
-    fn render_checks_footer(&self, number: u64, cx: &mut Context<Self>) -> AnyElement {
-        let pr = self.repo().and_then(|r| r.prs.list.iter().find(|p| p.number == number).cloned());
-        let failed = pr.as_ref().map(|p| p.checks.iter().any(|c| matches!(c.state, CheckState::Failure | CheckState::Error))).unwrap_or(false);
-        let denied = self.repo().map(|r| r.prs.rerun_denied.contains(&number)).unwrap_or(false);
-        let url = pr.map(|p| p.url.clone());
-        h_flex()
-            .gap_2()
-            .when_some(url, |el, u| el.child(Button::new("pr-open").label("Open on GitHub").on_click(move |_, _, cx| crate::util::open_safe_url(cx, &u))))
-            .when(failed, |el| {
-                el.child(
-                    Button::new("rerun")
-                        .label("Re-run failed checks")
-                        .disabled(denied)
-                        .when(denied, |b| b.tooltip("GitHub didn't allow re-running these checks"))
-                        .on_click(cx.listener(move |this, _, _, _| this.send_modal_repo_action(Action::RerunFailedChecks(number)))),
-                )
-            })
-            .child(Button::new("checks-close").primary().label("Close").on_click(cx.listener(|this, _, w, cx| this.close_modal(w, cx))))
             .into_any_element()
     }
 
@@ -1837,7 +1626,7 @@ impl AppView {
             5 => self.settings_diffs(cx),
             _ => self.settings_advanced(cx),
         };
-        h_flex().gap_4().items_start().min_h(px(380.)).child(nav).child(v_flex().flex_1().min_w_0().gap_3().child(content)).into_any_element()
+        h_flex().gap_4().items_start().child(nav).child(v_flex().flex_1().min_w_0().child(content)).into_any_element()
     }
 
     fn update(&self, f: impl FnOnce(&mut gh_rustop_state::store::Settings)) {
@@ -1848,26 +1637,42 @@ impl AppView {
         }
     }
 
+    /// One setting: its label (and detail) on the left and the control on
+    /// the right, or under the label when the control is wide.
+    fn setting_row(&self, label: impl Into<SharedString>, detail: Option<SharedString>, control: impl IntoElement, stacked: bool, cx: &App) -> AnyElement {
+        let p = self.palette(cx);
+        let m = self.metrics();
+        let text = v_flex()
+            .flex_1()
+            .min_w_0()
+            .gap_0p5()
+            .child(div().text_size(m.body).child(label.into()))
+            .when_some(detail, |el, d| el.child(div().text_size(m.small).text_color(p.muted).child(d)));
+        let row = if stacked { v_flex().items_start().gap_2() } else { h_flex().gap_4() };
+        row.w_full().py_2p5().border_b_1().border_color(p.border).child(text).child(div().flex_none().max_w_full().child(control)).into_any_element()
+    }
+
     fn choice<T: Copy + PartialEq + 'static>(
         &self,
         id: &'static str,
+        label: &'static str,
         options: &[(&'static str, T)],
         current: T,
         set: fn(&mut gh_rustop_state::store::Settings, T),
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        h_flex()
-            .gap_1()
-            .flex_wrap()
-            .children(options.iter().enumerate().map(|(i, (label, v))| {
-                let v = *v;
-                Button::new((id, i))
-                    .small()
-                    .label(*label)
-                    .when(v == current, |b| b.primary())
-                    .on_click(cx.listener(move |this, _, _, _| this.update(|s| set(s, v))))
-            }))
-            .into_any_element()
+        let labels: Vec<&'static str> = options.iter().map(|(l, _)| *l).collect();
+        let values: Vec<T> = options.iter().map(|(_, v)| *v).collect();
+        let selected = values.iter().position(|v| *v == current).unwrap_or(usize::MAX);
+        let view = cx.entity().downgrade();
+        let control = crate::kit::segmented(id, &labels, selected, self.palette(cx), self.metrics(), move |i, _, cx| {
+            if let Some(v) = values.get(i).copied() {
+                let _ = view.update(cx, |this, _| this.update(|s| set(s, v)));
+            }
+        });
+        // Long option labels go under the setting's label.
+        let stacked = labels.iter().map(|l| l.len() + 4).sum::<usize>() > 36;
+        self.setting_row(label, None, control, stacked, cx)
     }
 
     fn toggle(
@@ -1878,11 +1683,16 @@ impl AppView {
         set: fn(&mut gh_rustop_state::store::Settings, bool),
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        Checkbox::new(id).label(label).checked(on).on_click(cx.listener(move |this, c: &bool, _, _| this.update(|s| set(s, *c)))).into_any_element()
+        let view = cx.entity().downgrade();
+        let control = Switch::new(id).checked(on).small().on_click(move |c: &bool, _, cx| {
+            let c = *c;
+            let _ = view.update(cx, |this, _| this.update(|s| set(s, c)));
+        });
+        self.setting_row(label, None, control, false, cx)
     }
 
     fn section(title: &str) -> Div {
-        div().text_sm().font_weight(FontWeight::SEMIBOLD).child(title.to_string())
+        div().pt_3().pb_1().text_size(px(11.)).font_weight(FontWeight::SEMIBOLD).child(title.to_uppercase())
     }
 
     fn settings_accounts(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -2035,17 +1845,17 @@ impl AppView {
         let s = self.state.settings.clone();
         v_flex()
             .gap_3()
-            .child(Self::section("Theme"))
             .child(self.choice(
                 "theme",
+                "Theme",
                 &[("System", Theme::System), ("Light", Theme::Light), ("Dark", Theme::Dark)],
                 s.appearance.theme,
                 |s, v| s.appearance.theme = v,
                 cx,
             ))
-            .child(Self::section("Density"))
             .child(self.choice(
                 "density",
+                "Density",
                 &[("Comfortable", Density::Comfortable), ("Compact", Density::Compact)],
                 s.appearance.density,
                 |s, v| s.appearance.density = v,
@@ -2058,9 +1868,9 @@ impl AppView {
         let s = self.state.settings.clone();
         v_flex()
             .gap_3()
-            .child(Self::section("Fetch in the background"))
             .child(self.choice(
                 "fetch",
+                "Fetch in the background",
                 &[("Off", 0u32), ("5 min", 5), ("15 min", 15), ("30 min", 30), ("60 min", 60)],
                 s.behaviour.fetch_interval_minutes,
                 |s, v| s.behaviour.fetch_interval_minutes = v,
@@ -2070,17 +1880,17 @@ impl AppView {
             .child(self.toggle("c-discard", "Discarding changes", s.behaviour.confirm_discard, |s, v| s.behaviour.confirm_discard = v, cx))
             .child(self.toggle("c-force", "Force pushing", s.behaviour.confirm_force_push, |s, v| s.behaviour.confirm_force_push = v, cx))
             .child(self.toggle("c-remove", "Removing a repository", s.behaviour.confirm_remove_repo, |s, v| s.behaviour.confirm_remove_repo = v, cx))
-            .child(Self::section("When switching branches with changes"))
             .child(self.choice(
                 "switch",
+                "When switching branches with changes",
                 &[("Leave them on the current branch", SwitchChanges::Leave), ("Bring them along", SwitchChanges::Bring), ("Ask", SwitchChanges::Ask)],
                 s.behaviour.switch_changes,
                 |s, v| s.behaviour.switch_changes = v,
                 cx,
             ))
-            .child(Self::section("When pulling a diverged branch"))
             .child(self.choice(
                 "pull",
+                "When pulling a diverged branch",
                 &[("Ask", PullStrategy::Ask), ("Merge", PullStrategy::Merge), ("Rebase", PullStrategy::Rebase)],
                 s.behaviour.pull_strategy,
                 |s, v| s.behaviour.pull_strategy = v,
@@ -2093,14 +1903,19 @@ impl AppView {
         let s = self.state.settings.clone();
         v_flex()
             .gap_3()
-            .child(Self::section("Layout"))
-            .child(self.choice("layout", &[("Unified", DiffLayout::Unified), ("Split", DiffLayout::Split)], s.diffs.layout, |s, v| s.diffs.layout = v, cx))
+            .child(self.choice(
+                "layout",
+                "Layout",
+                &[("Unified", DiffLayout::Unified), ("Split", DiffLayout::Split)],
+                s.diffs.layout,
+                |s, v| s.diffs.layout = v,
+                cx,
+            ))
             .child(self.toggle("hide-ws", "Hide whitespace changes", s.diffs.hide_whitespace, |s, v| s.diffs.hide_whitespace = v, cx))
-            .child(Self::section("Tab width"))
-            .child(self.choice("tabw", &[("2", 2u8), ("4", 4), ("8", 8)], s.diffs.tab_width, |s, v| s.diffs.tab_width = v, cx))
-            .child(Self::section("Large diff threshold (lines)"))
+            .child(self.choice("tabw", "Tab width", &[("2", 2u8), ("4", 4), ("8", 8)], s.diffs.tab_width, |s, v| s.diffs.tab_width = v, cx))
             .child(self.choice(
                 "large",
+                "Large diff threshold (lines)",
                 &[("5,000", 5_000u32), ("20,000", 20_000), ("50,000", 50_000)],
                 s.diffs.large_diff_lines,
                 |s, v| s.diffs.large_diff_lines = v,
@@ -2115,9 +1930,9 @@ impl AppView {
             .gap_3()
             .child(self.toggle("links", "Handle \"Open in GitHub Desktop\" links", s.advanced.handle_links, |s, v| s.advanced.handle_links = v, cx))
             .child(self.toggle("updates", "Check for updates", s.advanced.check_for_updates, |s, v| s.advanced.check_for_updates = v, cx))
-            .child(Self::section("Log level"))
             .child(self.choice(
                 "loglevel",
+                "Log level",
                 &[("error", "error"), ("warn", "warn"), ("info", "info"), ("debug", "debug"), ("trace", "trace")],
                 match s.advanced.log_level.as_str() {
                     "error" => "error",
@@ -2212,8 +2027,6 @@ mod tests {
             Modal::ConfirmReset { oid: "o".into() },
             Modal::ConfirmAbort,
             Modal::Backups,
-            Modal::Stashes,
-            Modal::Checks { number: 1 },
         ] {
             assert!(m.is_repo_scoped(), "{m:?}");
         }
