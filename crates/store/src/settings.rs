@@ -134,12 +134,14 @@ pub struct AdvancedSettings {
     /// "Don't ask again" for the scheme-ownership notice.
     pub link_notice_dismissed: bool,
     pub check_for_updates: bool,
+    /// Download verified updates automatically in the background when found.
+    pub auto_download_updates: bool,
     pub log_level: String,
 }
 
 impl Default for AdvancedSettings {
     fn default() -> Self {
-        Self { handle_links: true, link_notice_dismissed: false, check_for_updates: true, log_level: "info".into() }
+        Self { handle_links: true, link_notice_dismissed: false, check_for_updates: true, auto_download_updates: false, log_level: "info".into() }
     }
 }
 

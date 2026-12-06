@@ -30,6 +30,9 @@ pub enum Action {
     SetGitPath(Option<PathBuf>),
     RecheckGit,
     CheckForUpdates,
+    DownloadUpdate,
+    CancelUpdateDownload,
+    InstallUpdate,
     OpenLogsFolder,
     /// Shows a crash report (§10) in the file manager and marks every listed
     /// report as seen (R-114).

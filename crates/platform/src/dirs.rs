@@ -74,6 +74,9 @@ impl AppDirs {
     pub fn avatars(&self) -> PathBuf {
         self.cache.join("avatars")
     }
+    pub fn updates(&self) -> PathBuf {
+        self.cache.join("updates")
+    }
 
     pub fn ensure(&self) -> std::io::Result<()> {
         for d in [&self.config, &self.data, &self.cache, &self.logs(), &self.crashes(), &self.discarded()] {

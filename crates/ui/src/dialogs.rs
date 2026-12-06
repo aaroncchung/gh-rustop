@@ -13,6 +13,7 @@ use gpui::*;
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::checkbox::Checkbox;
 use gpui_component::input::{Escape as InputEscape, Input};
+use gpui_component::spinner::Spinner;
 use gpui_component::switch::Switch;
 use gpui_component::{ActiveTheme, Disableable, Sizable, h_flex, v_flex};
 
@@ -99,6 +100,7 @@ pub enum Modal {
     Recover,
     Backups,
     CoAuthors,
+    Update,
 }
 
 impl Modal {
@@ -135,7 +137,8 @@ impl Modal {
             | Modal::OpenUrl
             | Modal::ConfirmTrustFolder { .. }
             | Modal::ConfirmRemoveRepo { .. }
-            | Modal::Recover => false,
+            | Modal::Recover
+            | Modal::Update => false,
         }
     }
 }
@@ -272,6 +275,11 @@ impl AppView {
                 clear(&self.field_c.clone(), &e, window, cx);
             }
             Modal::Recover => self.send(Action::LoadDiscards),
+            Modal::Update => {
+                if self.state.update.status == UpdateStatus::Idle {
+                    self.send(Action::CheckForUpdates);
+                }
+            }
             Modal::SignIn => {
                 self.send(Action::ClearSignInError);
                 focus_a = true;
@@ -341,6 +349,9 @@ impl AppView {
 
     /// Closes the local modal (even under a prompt), leaving prompts alone.
     pub fn close_local_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if matches!(self.modal, Modal::Update) && matches!(self.state.update.status, UpdateStatus::Installing | UpdateStatus::Restarting) {
+            return;
+        }
         if let Some(a) = sign_in_close_action(&self.modal, &self.state.account) {
             self.send(a);
         }
@@ -449,7 +460,14 @@ impl AppView {
         } else {
             cmd!("Sign in to GitHub…", None, |v: &mut AppView, w, cx| v.open_modal(Modal::SignIn, w, cx));
         }
-        cmd!("Check for updates", None, |v: &mut AppView, _w, _cx| v.send(Action::CheckForUpdates));
+        cmd!("Check for updates…", None, |v: &mut AppView, w, cx| {
+            v.open_modal(Modal::Update, w, cx);
+            v.send(Action::CheckForUpdates);
+        });
+        if let UpdateStatus::ReadyToInstall(staged) = &self.state.update.status {
+            let label = format!("Restart to install update v{}", staged.version);
+            cmd!(label, None, |v: &mut AppView, _w, _cx| v.send(Action::InstallUpdate));
+        }
         if has_repo {
             cmd!("Show changes", sc("ShowChanges"), |v: &mut AppView, _w, cx| v.select_panel(crate::shell::Panel::Changes, cx));
             cmd!("Show history", sc("ShowHistory"), |v: &mut AppView, _w, cx| v.select_panel(crate::shell::Panel::History, cx));
@@ -694,6 +712,7 @@ impl AppView {
             Modal::ConfirmAbort => self.send_modal_repo_action(Action::AbortOperation),
             Modal::ConfirmReset { oid } => self.send_modal_repo_action(Action::ResetToCommit(oid)),
             Modal::Settings | Modal::Recover | Modal::Backups | Modal::Clone | Modal::None => {}
+            Modal::Update => close = false,
         }
         if close {
             self.close_local_modal(window, cx);
@@ -1117,6 +1136,7 @@ impl AppView {
             ),
             Modal::Recover => ("Recover discarded changes".into(), self.render_recover(cx), self.footer(None, cx), true),
             Modal::Backups => ("Backups".into(), self.render_backups(cx), self.footer(None, cx), true),
+            Modal::Update => self.render_update(cx),
             Modal::Settings => (
                 "Settings".into(),
                 self.render_settings(window, cx),
@@ -1930,6 +1950,13 @@ impl AppView {
             .gap_3()
             .child(self.toggle("links", "Handle \"Open in GitHub Desktop\" links", s.advanced.handle_links, |s, v| s.advanced.handle_links = v, cx))
             .child(self.toggle("updates", "Check for updates", s.advanced.check_for_updates, |s, v| s.advanced.check_for_updates = v, cx))
+            .child(self.toggle(
+                "auto-dl-updates",
+                "Automatically download updates in background",
+                s.advanced.auto_download_updates,
+                |s, v| s.advanced.auto_download_updates = v,
+                cx,
+            ))
             .child(self.choice(
                 "loglevel",
                 "Log level",
@@ -1960,7 +1987,11 @@ impl AppView {
                         this.local_toast = Some("Diagnostics copied".into());
                         cx.notify();
                     })))
-                    .child(Button::new("logs").small().label("Open logs folder").on_click(cx.listener(|this, _, _, _| this.send(Action::OpenLogsFolder)))),
+                    .child(Button::new("logs").small().label("Open logs folder").on_click(cx.listener(|this, _, _, _| this.send(Action::OpenLogsFolder))))
+                    .child(Button::new("check-updates").small().label("Check for updates…").on_click(cx.listener(|this, _, w, cx| {
+                        this.open_modal(Modal::Update, w, cx);
+                        this.send(Action::CheckForUpdates);
+                    }))),
             )
             .when_some(self.local_toast.clone(), |el, t| el.child(div().text_sm().child(t)))
             .into_any_element()
@@ -1980,6 +2011,340 @@ impl AppView {
             gh_rustop_state::platform::logbuf::tail(500).join("\n")
         );
         gh_rustop_state::platform::redact::redact(&text)
+    }
+
+    fn render_update(&mut self, cx: &mut Context<Self>) -> (SharedString, AnyElement, AnyElement, bool) {
+        use gh_rustop_state::platform::updater::InstallKind;
+
+        let p = crate::kit::palette(cx);
+        let u = self.state.update.clone();
+        let current = env!("CARGO_PKG_VERSION");
+
+        let title: SharedString = match &u.release {
+            Some(rel) => format!("Update to v{}", rel.version).into(),
+            None => "Software updates".into(),
+        };
+
+        let header = h_flex()
+            .items_center()
+            .justify_between()
+            .gap_2()
+            .child(h_flex().items_center().gap_2().text_sm().child(div().text_color(p.muted).child(format!("Current: v{current}"))).when_some(
+                u.release.as_ref(),
+                |el, rel| {
+                    el.child(div().text_color(p.faint).child("→"))
+                        .child(div().font_weight(FontWeight::SEMIBOLD).text_color(p.accent).child(format!("v{}", rel.version)))
+                },
+            ))
+            .child(
+                div().px_2().py_0p5().rounded(p.radius).bg(p.s2).border_1().border_color(p.border).text_xs().text_color(p.muted).child(u.install_kind.label()),
+            );
+
+        let status_block: AnyElement = match &u.status {
+            UpdateStatus::Idle => div().text_sm().text_color(p.muted).child("Check GitHub Releases for a newer version of gh-rustop.").into_any_element(),
+            UpdateStatus::Checking => h_flex()
+                .items_center()
+                .gap_2()
+                .text_sm()
+                .text_color(p.muted)
+                .child(Spinner::new().xsmall())
+                .child("Checking GitHub Releases…")
+                .into_any_element(),
+            UpdateStatus::UpToDate => div()
+                .p_3()
+                .rounded(p.radius)
+                .bg(p.s2)
+                .border_1()
+                .border_color(p.border)
+                .text_sm()
+                .text_color(p.ok)
+                .child(format!("gh-rustop v{current} is up to date."))
+                .into_any_element(),
+            UpdateStatus::ManagedByApt => {
+                const APT_CMD: &str = "sudo apt update && sudo apt upgrade gh-rustop";
+                v_flex()
+                    .gap_2()
+                    .p_3()
+                    .rounded(p.radius)
+                    .bg(p.s2)
+                    .border_1()
+                    .border_color(p.border)
+                    .child(div().text_sm().child("This installation is managed by the Ubuntu apt repository. Updates arrive through Software Updater or apt:"))
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .gap_2()
+                            .px_2()
+                            .py_1p5()
+                            .rounded(p.radius)
+                            .bg(p.s0)
+                            .border_1()
+                            .border_color(p.border)
+                            .child(div().text_xs().font_family(cx.theme().mono_font_family.clone()).child(APT_CMD))
+                            .child(Button::new("upd-copy-apt").xsmall().label("Copy").on_click(cx.listener(|this, _, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(APT_CMD.into()));
+                                this.local_toast = Some("Command copied".into());
+                                cx.notify();
+                            }))),
+                    )
+                    .into_any_element()
+            }
+            UpdateStatus::Available => {
+                let rel = u.release.as_ref();
+                let summary = match rel {
+                    Some(r) if r.can_self_install() => {
+                        let name = r.asset_name.as_deref().unwrap_or("package");
+                        let size = r.asset_size.filter(|&n| n > 0).map(|n| format!(" ({})", format_bytes(n))).unwrap_or_default();
+                        format!("Ready to download {name}{size}. Verified with SHA-256 before installing.")
+                    }
+                    Some(_) => {
+                        "In-app installation isn't available for this package or install method. Open the GitHub release page to download it manually.".into()
+                    }
+                    None => "A new release is available.".into(),
+                };
+                div().text_sm().text_color(p.muted).child(summary).into_any_element()
+            }
+            UpdateStatus::Downloading { downloaded, total } => {
+                let (pct, detail) = match total.filter(|&t| t > 0) {
+                    Some(t) => {
+                        let frac = (*downloaded as f32 / t as f32).clamp(0.0, 1.0);
+                        let pct_int = ((*downloaded).min(t) * 100) / t;
+                        (Some(frac), format!("{} / {} ({pct_int}%)", format_bytes(*downloaded), format_bytes(t)))
+                    }
+                    None => (None, format!("{} downloaded", format_bytes(*downloaded))),
+                };
+                v_flex()
+                    .gap_2()
+                    .p_3()
+                    .rounded(p.radius)
+                    .bg(p.s2)
+                    .border_1()
+                    .border_color(p.border)
+                    .child(
+                        h_flex()
+                            .items_center()
+                            .justify_between()
+                            .text_sm()
+                            .child(h_flex().items_center().gap_2().child(Spinner::new().xsmall()).child("Downloading update…"))
+                            .child(div().text_xs().text_color(p.muted).child(detail)),
+                    )
+                    .child(
+                        div()
+                            .h(px(6.))
+                            .w_full()
+                            .rounded_full()
+                            .bg(p.s3)
+                            .overflow_hidden()
+                            .when_some(pct, |bar, frac| bar.child(div().h_full().w(relative(frac)).bg(p.accent))),
+                    )
+                    .into_any_element()
+            }
+            UpdateStatus::Verifying => h_flex()
+                .items_center()
+                .gap_2()
+                .p_3()
+                .rounded(p.radius)
+                .bg(p.s2)
+                .border_1()
+                .border_color(p.border)
+                .text_sm()
+                .child(Spinner::new().xsmall())
+                .child("Verifying SHA-256 checksum…")
+                .into_any_element(),
+            UpdateStatus::ReadyToInstall(staged) => {
+                let short_sha = &staged.sha256[..staged.sha256.len().min(16)];
+                let how = match u.install_kind {
+                    InstallKind::WindowsInnoSetup => "gh-rustop will close, run the installer, and relaunch.",
+                    InstallKind::WindowsPortable | InstallKind::LinuxBinary => "gh-rustop will replace its executable and relaunch.",
+                    InstallKind::LinuxDeb => "Your system will ask for administrator permission to install the .deb package, then gh-rustop will relaunch.",
+                    InstallKind::LinuxAptRepo | InstallKind::ManualOnly => "",
+                };
+                v_flex()
+                    .gap_1p5()
+                    .p_3()
+                    .rounded(p.radius)
+                    .bg(p.s2)
+                    .border_1()
+                    .border_color(p.ok)
+                    .child(
+                        div()
+                            .text_sm()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(p.ok)
+                            .child(format!("v{} downloaded and SHA-256 verified", staged.version)),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .text_color(p.muted)
+                            .child(format!("{} · sha256:{short_sha}…", staged.asset_name)),
+                    )
+                    .when(!how.is_empty(), |el| el.child(div().text_xs().text_color(p.muted).child(how)))
+                    .into_any_element()
+            }
+            UpdateStatus::Installing => {
+                let msg = if u.install_kind == InstallKind::LinuxDeb {
+                    "Installing update (approve the system prompt to continue)…"
+                } else {
+                    "Installing update…"
+                };
+                h_flex()
+                    .items_center()
+                    .gap_2()
+                    .p_3()
+                    .rounded(p.radius)
+                    .bg(p.s2)
+                    .border_1()
+                    .border_color(p.border)
+                    .text_sm()
+                    .child(Spinner::new().xsmall())
+                    .child(msg)
+                    .into_any_element()
+            }
+            UpdateStatus::Restarting => h_flex()
+                .items_center()
+                .gap_2()
+                .p_3()
+                .rounded(p.radius)
+                .bg(p.s2)
+                .border_1()
+                .border_color(p.border)
+                .text_sm()
+                .child(Spinner::new().xsmall())
+                .child("Restarting gh-rustop…")
+                .into_any_element(),
+            UpdateStatus::Error(err) => v_flex()
+                .gap_1()
+                .p_3()
+                .rounded(p.radius)
+                .bg(p.s2)
+                .border_1()
+                .border_color(p.bad)
+                .child(div().text_sm().font_weight(FontWeight::SEMIBOLD).text_color(p.bad).child("Update failed"))
+                .child(div().text_xs().text_color(p.fg).child(err.clone()))
+                .into_any_element(),
+        };
+
+        let notes_block = u.release.as_ref().map(|rel| {
+            let notes = if rel.release_notes.is_empty() { "No release notes provided.".to_string() } else { rel.release_notes.clone() };
+            let url = rel.html_url.clone();
+            v_flex()
+                .gap_1p5()
+                .child(
+                    h_flex()
+                        .items_center()
+                        .justify_between()
+                        .child(div().text_xs().font_weight(FontWeight::SEMIBOLD).text_color(p.muted).child("Release notes"))
+                        .child(Button::new("upd-gh-notes").xsmall().ghost().label("View on GitHub").on_click(move |_, _, cx| util::open_safe_url(cx, &url))),
+                )
+                .child(
+                    div()
+                        .id("update-notes-scroll")
+                        .max_h(px(260.))
+                        .overflow_y_scroll()
+                        .p_3()
+                        .rounded(p.radius)
+                        .bg(p.s0)
+                        .border_1()
+                        .border_color(p.border)
+                        .text_xs()
+                        .text_color(p.fg)
+                        .child(v_flex().gap_1().children(
+                            notes.lines().map(|line| {
+                                if line.is_empty() { div().h(px(6.)).into_any_element() } else { div().child(line.to_string()).into_any_element() }
+                            }),
+                        )),
+                )
+        });
+
+        let body = v_flex()
+            .gap_3()
+            .child(header)
+            .child(status_block)
+            .when_some(notes_block, |el, nb| el.child(nb))
+            .when_some(self.local_toast.clone(), |el, t| el.child(div().text_xs().text_color(p.muted).child(t)))
+            .into_any_element();
+
+        let close_btn = |id: &'static str, label: &'static str, cx: &mut Context<Self>| {
+            Button::new(id).label(label).on_click(cx.listener(|this, _, w, cx| this.close_modal(w, cx)))
+        };
+
+        let footer: AnyElement = match &u.status {
+            UpdateStatus::Idle | UpdateStatus::UpToDate => h_flex()
+                .gap_2()
+                .child(close_btn("upd-close", "Close", cx))
+                .child(Button::new("upd-check").primary().label("Check for updates").on_click(cx.listener(|this, _, _, _| this.send(Action::CheckForUpdates))))
+                .into_any_element(),
+            UpdateStatus::ManagedByApt | UpdateStatus::Checking => h_flex().gap_2().child(close_btn("upd-close", "Close", cx)).into_any_element(),
+            UpdateStatus::Available => {
+                let can_install = u.release.as_ref().is_some_and(UpdateRelease::can_self_install);
+                let url = u.release.as_ref().map(|r| r.html_url.clone());
+                let mut row = h_flex().gap_2().child(close_btn("upd-later", "Later", cx));
+                if can_install {
+                    if let Some(url) = url {
+                        row = row.child(Button::new("upd-open").label("Open release page").on_click(move |_, _, cx| util::open_safe_url(cx, &url)));
+                    }
+                    row = row.child(
+                        Button::new("upd-download").primary().label("Download update").on_click(cx.listener(|this, _, _, _| this.send(Action::DownloadUpdate))),
+                    );
+                } else if let Some(url) = url {
+                    row = row.child(Button::new("upd-open").primary().label("Open release page").on_click(move |_, _, cx| util::open_safe_url(cx, &url)));
+                }
+                row.into_any_element()
+            }
+            UpdateStatus::Downloading { .. } | UpdateStatus::Verifying => h_flex()
+                .gap_2()
+                .child(Button::new("upd-cancel").label("Cancel download").on_click(cx.listener(|this, _, _, _| this.send(Action::CancelUpdateDownload))))
+                .child(Button::new("upd-hide").primary().label("Hide").on_click(cx.listener(|this, _, w, cx| this.close_modal(w, cx))))
+                .into_any_element(),
+            UpdateStatus::ReadyToInstall(_) => {
+                let install_label = if u.install_kind == InstallKind::LinuxDeb { "Install & restart…" } else { "Restart to update" };
+                h_flex()
+                    .gap_2()
+                    .child(close_btn("upd-later", "Later", cx))
+                    .child(Button::new("upd-install").primary().label(install_label).on_click(cx.listener(|this, _, _, _| this.send(Action::InstallUpdate))))
+                    .into_any_element()
+            }
+            UpdateStatus::Installing | UpdateStatus::Restarting => {
+                h_flex().gap_2().child(Button::new("upd-busy").disabled(true).label("Installing…")).into_any_element()
+            }
+            UpdateStatus::Error(_) => {
+                let can_retry_dl = u.release.as_ref().is_some_and(UpdateRelease::can_self_install);
+                let url = u.release.as_ref().map(|r| r.html_url.clone());
+                let mut row = h_flex().gap_2().child(close_btn("upd-close", "Close", cx));
+                if let Some(url) = url {
+                    row = row.child(Button::new("upd-open").label("Open release page").on_click(move |_, _, cx| util::open_safe_url(cx, &url)));
+                }
+                row = row.child(Button::new("upd-retry").primary().label("Try again").on_click(cx.listener(move |this, _, _, _| {
+                    if can_retry_dl {
+                        this.send(Action::DownloadUpdate);
+                    } else {
+                        this.send(Action::CheckForUpdates);
+                    }
+                })));
+                row.into_any_element()
+            }
+        };
+
+        (title, body, footer, true)
+    }
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const KB: f64 = 1024.0;
+    const MB: f64 = 1024.0 * 1024.0;
+    const GB: f64 = 1024.0 * 1024.0 * 1024.0;
+    let b = bytes as f64;
+    if b >= GB {
+        format!("{:.2} GB", b / GB)
+    } else if b >= MB {
+        format!("{:.1} MB", b / MB)
+    } else if b >= KB {
+        format!("{:.1} KB", b / KB)
+    } else {
+        format!("{bytes} B")
     }
 }
 
@@ -2030,9 +2395,24 @@ mod tests {
         ] {
             assert!(m.is_repo_scoped(), "{m:?}");
         }
-        for m in [Modal::None, Modal::Palette, Modal::RepoSwitcher, Modal::Settings, Modal::Recover, Modal::ConfirmRemoveRepo { id: 1, name: "r".into() }] {
+        for m in [
+            Modal::None,
+            Modal::Palette,
+            Modal::RepoSwitcher,
+            Modal::Settings,
+            Modal::Recover,
+            Modal::Update,
+            Modal::ConfirmRemoveRepo { id: 1, name: "r".into() },
+        ] {
             assert!(!m.is_repo_scoped(), "{m:?}");
         }
+    }
+
+    #[::core::prelude::v1::test]
+    fn formats_update_sizes() {
+        assert_eq!(format_bytes(512), "512 B");
+        assert_eq!(format_bytes(1536), "1.5 KB");
+        assert_eq!(format_bytes(25 * 1024 * 1024), "25.0 MB");
     }
 
     // R-43: Enter/Esc act on what's drawn on top: a controller prompt over

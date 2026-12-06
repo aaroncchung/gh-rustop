@@ -135,7 +135,7 @@ jobs:
             libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
             libvulkan-dev libx11-xcb-dev libxcb1-dev libfontconfig1-dev libfreetype-dev \
             libdbus-1-dev pkg-config
-      - name: Build .deb
+      - name: Build .deb and standalone binary
         if: runner.os == 'Linux'
         env:
           GH_RUSTOP_OAUTH_CLIENT_ID: ${{ vars.GH_RUSTOP_OAUTH_CLIENT_ID }}
@@ -144,7 +144,8 @@ jobs:
           cargo deb -p gh-rustop
           mkdir -p dist
           cp target/debian/*.deb dist/
-          (cd dist && sha256sum *.deb > SHA256SUMS-linux.txt)
+          cp target/release/gh-rustop dist/gh-rustop-linux-x86_64
+          (cd dist && sha256sum *.deb gh-rustop-linux-x86_64 > SHA256SUMS-linux.txt)
       - name: Build Windows binary, PDB, and per-user installer
         if: runner.os == 'Windows'
         shell: pwsh

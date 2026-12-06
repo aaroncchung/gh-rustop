@@ -50,24 +50,32 @@ fn main() {
         std::process::exit(code);
     }
 
-    match args.get(1).map(|a| a.to_string_lossy()).as_deref() {
-        Some("-h" | "--help" | "help") => {
-            console::attach();
-            print!("{USAGE}");
-            return;
+    // Wait for the outgoing instance to exit after a self-update relaunch
+    // before acquiring the single-instance lock.
+    let relaunched = if let Some(old_pid) = gh_rustop_platform::updater::parse_relaunch_after_arg(&args) {
+        gh_rustop_platform::updater::wait_for_pid_exit(old_pid, std::time::Duration::from_secs(15));
+        true
+    } else {
+        match args.get(1).map(|a| a.to_string_lossy()).as_deref() {
+            Some("-h" | "--help" | "help") => {
+                console::attach();
+                print!("{USAGE}");
+                return;
+            }
+            Some("-V" | "--version") => {
+                console::attach();
+                println!("gh-rustop {}", env!("CARGO_PKG_VERSION"));
+                return;
+            }
+            Some(a) if a.starts_with('-') => fatal(2, &format!("unknown option {a}\n\n{USAGE}")),
+            _ => {}
         }
-        Some("-V" | "--version") => {
-            console::attach();
-            println!("gh-rustop {}", env!("CARGO_PKG_VERSION"));
-            return;
+        // A launch is forwarded to the running instance as text.
+        if let Some(a) = args.iter().skip(1).find(|a| a.to_str().is_none()) {
+            fatal(2, &format!("arguments must be valid Unicode: {}", a.to_string_lossy()));
         }
-        Some(a) if a.starts_with('-') => fatal(2, &format!("unknown option {a}\n\n{USAGE}")),
-        _ => {}
-    }
-    // A launch is forwarded to the running instance as text.
-    if let Some(a) = args.iter().skip(1).find(|a| a.to_str().is_none()) {
-        fatal(2, &format!("arguments must be valid Unicode: {}", a.to_string_lossy()));
-    }
+        false
+    };
 
     // The folders come first: on Windows the single-instance pipe is keyed by
     // the data folder, so a separate GH_RUSTOP_HOME profile (tests, the
@@ -78,7 +86,10 @@ fn main() {
     };
 
     // Single instance first, so a forwarded launch exits quickly (§7.4).
-    let launch = ForwardedLaunch::current();
+    let mut launch = ForwardedLaunch::current();
+    if relaunched {
+        launch.argv.clear();
+    }
     let primary = match acquire_or_forward(&launch, &dirs) {
         Ok(InstanceRole::Forwarded) => return,
         Ok(InstanceRole::Primary(p)) => Some(p),
