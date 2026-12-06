@@ -376,14 +376,10 @@ impl AppView {
                         .text_size(m.small)
                         .child(icon(Ico::Archive).size(px(14.)).text_color(p.muted))
                         .child(div().flex_1().min_w_0().truncate().text_color(p.muted).child(format!("Stashed changes · {}", util::relative_time(s.time))))
-                        .child(
-                            Button::new("stash-restore")
-                                .xsmall()
-                                .primary()
-                                .label("Restore")
-                                .disabled(busy)
-                                .on_click(cx.listener(|this, _, _, _| this.send(Action::RestoreBranchStash))),
-                        )
+                        .child(Button::new("stash-restore").xsmall().primary().label("Restore").disabled(busy).on_click(cx.listener({
+                            let oid = s.oid.clone();
+                            move |this, _, _, _| this.send_for_shown_repo(Action::StashApply { oid: oid.clone(), pop: true })
+                        })))
                         .child(kit::icon_button("stash-discard", Ico::Close, self.tip("Discard the stash (a backup is kept)")).on_click(
                             cx.listener(move |this, _, w, cx| this.open_modal(Modal::ConfirmDropStash { oid: s.oid.clone(), label: s.message.clone() }, w, cx)),
                         )),
@@ -460,7 +456,7 @@ impl AppView {
         let checkable: Arc<[usize]> = files.into();
         // Indices are into the status this row was built from; a refresh
         // before the click must not shift them onto other files.
-        let status = self.repo().map(|r| r.status.clone());
+        let status = self.repo().map(|r| (r.id, r.status.clone()));
         kit::list_row(("dir-row", i), false, p, m)
             .pl(Self::indent(depth))
             .gap_1p5()
@@ -471,11 +467,12 @@ impl AppView {
                     .id(("dir-check", i))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
-                        let Some(status) = &status else { return };
+                        let Some((repo_id, status)) = &status else { return };
                         let paths: Vec<String> =
                             checkable.iter().filter_map(|ix| status.files.get(*ix)).filter(|f| checkable_file(f)).map(|f| f.path.clone()).collect();
                         if !paths.is_empty() {
-                            this.send(Action::SetFilesChecked { paths, checked: state != Some(true) });
+                            let action = Box::new(Action::SetFilesChecked { paths, checked: state != Some(true) });
+                            this.send(Action::ForRepo { repo_id: *repo_id, action });
                         }
                     }))
                     .child(kit::tri_check(state, p)),

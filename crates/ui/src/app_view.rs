@@ -49,7 +49,7 @@ pub struct AppView {
     pub collapsed: HashSet<String>,
     pub collapse_gen: u64,
     /// The status the first file was auto-selected for.
-    auto_selected: Option<Arc<gh_rustop_state::git::status::WorkingStatus>>,
+    pub(crate) auto_selected: Option<Arc<gh_rustop_state::git::status::WorkingStatus>>,
     /// File tabs (paths only) and what they were last checked against.
     pub recent_files: Vec<String>,
     pub(crate) tabs_repo: Option<gh_rustop_state::store::RepoId>,
@@ -143,6 +143,7 @@ impl AppView {
         subs.push(cx.subscribe_in(&modal_filter, window, |this: &mut Self, _, ev: &InputEvent, window, cx| match ev {
             InputEvent::Change => {
                 this.modal_index = 0;
+                this.picker_scroll.scroll_to_item(0, ScrollStrategy::Top);
                 cx.notify();
             }
             InputEvent::PressEnter { .. } => this.modal_confirm(window, cx),
@@ -289,6 +290,14 @@ impl AppView {
 
     pub fn send(&self, a: Action) {
         self.ctrl.send(a);
+    }
+
+    /// Sends `a` for the repo on screen: the controller drops it if another
+    /// repo was selected before it arrives (R-159).
+    pub fn send_for_shown_repo(&self, a: Action) {
+        if let Some(repo_id) = self.state.selected {
+            self.ctrl.send(Action::ForRepo { repo_id, action: Box::new(a) });
+        }
     }
 
     fn on_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -656,6 +665,20 @@ impl Render for AppView {
         let has_repo = self.repo().is_some();
         let title = self.repo().map(|r| format!("{} — gh-rustop", r.name)).unwrap_or_else(|| "gh-rustop".into());
         window.set_window_title(&title);
+        // An input in a panel that's no longer shown must not keep the focus:
+        // key events would go nowhere and the app's shortcuts stop working.
+        let panel = self.sidebar_open.then(|| self.panel());
+        let hidden_input_focused = [
+            (&self.branch_filter, Panel::Branches),
+            (&self.history_search, Panel::History),
+            (&self.summary, Panel::Changes),
+            (&self.description, Panel::Changes),
+        ]
+        .into_iter()
+        .any(|(input, shown_in)| panel != Some(shown_in) && input.read(cx).focus_handle(cx).is_focused(window));
+        if hidden_input_focused {
+            self.focus.focus(window);
+        }
         let p = self.palette(cx);
         let main: AnyElement = if !self.state.ready {
             div().size_full().into_any_element()

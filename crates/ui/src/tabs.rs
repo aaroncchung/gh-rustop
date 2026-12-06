@@ -55,6 +55,11 @@ impl AppView {
         let active = self.repo().and_then(|r| r.selected_file.as_deref()) == Some(path);
         if active {
             let next = self.recent_files.get(i).or_else(|| self.recent_files.last()).cloned();
+            // Closing the last tab clears the selection on purpose: don't
+            // auto-select a file again until the status changes.
+            if next.is_none() {
+                self.auto_selected = self.repo().map(|r| r.status.clone());
+            }
             self.send(Action::SelectFile(next));
         }
         cx.notify();

@@ -77,7 +77,7 @@ impl AppView {
         };
         let is_branch = branch_stash.as_deref() == Some(s.oid.as_str());
         let label = stash_label(&s);
-        let (o1, o2, o3) = (s.oid.clone(), s.oid.clone(), s.oid.clone());
+        let (o0, o1, o2, o3) = (s.oid.clone(), s.oid.clone(), s.oid.clone(), s.oid.clone());
         let drop_label = label.clone();
         let mut actions = h_flex().gap_2().flex_wrap();
         if is_branch {
@@ -88,7 +88,7 @@ impl AppView {
                     .label("Restore")
                     .tooltip("Put the changes back and remove the stash")
                     .disabled(busy)
-                    .on_click(cx.listener(|this, _, _, _| this.send(Action::RestoreBranchStash))),
+                    .on_click(cx.listener(move |this, _, _, _| this.send_for_shown_repo(Action::StashApply { oid: o0.clone(), pop: true }))),
             );
         } else {
             actions = actions
@@ -99,7 +99,7 @@ impl AppView {
                         .label("Restore")
                         .tooltip("Apply and remove the stash")
                         .disabled(busy)
-                        .on_click(cx.listener(move |this, _, _, _| this.send(Action::StashApply { oid: o1.clone(), pop: true }))),
+                        .on_click(cx.listener(move |this, _, _, _| this.send_for_shown_repo(Action::StashApply { oid: o1.clone(), pop: true }))),
                 )
                 .child(
                     Button::new("st-apply")
@@ -107,7 +107,7 @@ impl AppView {
                         .label("Apply")
                         .tooltip("Apply and keep the stash")
                         .disabled(busy)
-                        .on_click(cx.listener(move |this, _, _, _| this.send(Action::StashApply { oid: o2.clone(), pop: false }))),
+                        .on_click(cx.listener(move |this, _, _, _| this.send_for_shown_repo(Action::StashApply { oid: o2.clone(), pop: false }))),
                 );
         }
         actions = actions.child(

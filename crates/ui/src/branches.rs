@@ -285,14 +285,14 @@ impl AppView {
                             .icon(icon(Ico::GitMerge))
                             .label(format!("Merge into {cur}"))
                             .disabled(busy || incoming == 0)
-                            .on_click(cx.listener(move |this, _, _, _| this.send(Action::MergeBranch { branch: n1.clone(), squash: false }))),
+                            .on_click(cx.listener(move |this, _, _, _| this.send_for_shown_repo(Action::MergeBranch { branch: n1.clone(), squash: false }))),
                     )
                     .child(
                         Button::new("cmp-rebase")
                             .small()
                             .label(format!("Rebase {cur} onto it"))
                             .disabled(busy || incoming == 0)
-                            .on_click(cx.listener(move |this, _, _, _| this.send(Action::RebaseOnto(n2.clone())))),
+                            .on_click(cx.listener(move |this, _, _, _| this.send_for_shown_repo(Action::RebaseOnto(n2.clone())))),
                     )
                     .child(
                         Button::new("cmp-switch")
@@ -300,7 +300,7 @@ impl AppView {
                             .icon(icon(Ico::GitBranch))
                             .label("Switch to it")
                             .disabled(busy)
-                            .on_click(cx.listener(move |this, _, _, _| this.send(Action::SwitchBranch(n3.clone())))),
+                            .on_click(cx.listener(move |this, _, _, _| this.send_for_shown_repo(Action::SwitchBranch(n3.clone())))),
                     ),
             )
             .into_any_element()
