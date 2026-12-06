@@ -282,14 +282,30 @@ impl AppView {
         let changes = self.repo().map(|r| r.status.files.len()).unwrap_or(0);
         let panel = self.panel();
         let open = self.sidebar_open;
-        let sc = |name: &str| crate::keymap::shortcut_for(name).map(|k| kit::key_labels(k).join("+")).unwrap_or_default();
-        let item =
-            |this: &Self, id: &'static str, ico: Ico, pn: Panel, label: &str, action: &str, enabled: bool, badge: Option<usize>, cx: &mut Context<Self>| {
-                let tip = if enabled { format!("{label} ({})", sc(action)) } else { label.to_string() };
-                this.rail_item(id, ico, has_repo && panel == pn && open, enabled, badge, p, m)
-                    .when_some(this.tip(tip), |el, t| el.tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(t.clone()).build(w, cx)))
-                    .when(enabled, |el| el.on_click(cx.listener(move |this, _, _, cx| this.rail_click(pn, cx))))
-            };
+        let show_tips = self.overlay() == crate::dialogs::Overlay::None;
+        let item = |this: &Self,
+                    id: &'static str,
+                    ico: Ico,
+                    pn: Panel,
+                    label: &'static str,
+                    action: &'static str,
+                    enabled: bool,
+                    badge: Option<usize>,
+                    cx: &mut Context<Self>| {
+            this.rail_item(id, ico, has_repo && panel == pn && open, enabled, badge, p, m)
+                .when(show_tips, |el| {
+                    el.tooltip(move |w, cx| {
+                        let tip = if enabled {
+                            let sc = crate::keymap::shortcut_for(action).map(|k| kit::key_labels(k).join("+")).unwrap_or_default();
+                            format!("{label} ({sc})")
+                        } else {
+                            label.to_string()
+                        };
+                        gpui_component::tooltip::Tooltip::new(tip).build(w, cx)
+                    })
+                })
+                .when(enabled, |el| el.on_click(cx.listener(move |this, _, _, cx| this.rail_click(pn, cx))))
+        };
         let user = self.state.account.user.clone();
         let view = cx.entity().downgrade();
         let signed_in = user.is_some();
@@ -344,8 +360,11 @@ impl AppView {
             .child(div().flex_1())
             .child(
                 self.rail_item("rail-settings", Ico::Settings, false, true, None, p, m)
-                    .when_some(self.tip(format!("Settings ({})", sc("OpenSettings"))), |el, t| {
-                        el.tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(t.clone()).build(w, cx))
+                    .when(show_tips, |el| {
+                        el.tooltip(move |w, cx| {
+                            let sc = crate::keymap::shortcut_for("OpenSettings").map(|k| kit::key_labels(k).join("+")).unwrap_or_default();
+                            gpui_component::tooltip::Tooltip::new(format!("Settings ({sc})")).build(w, cx)
+                        })
                     })
                     .on_click(cx.listener(|this, _, w, cx| this.open_modal(Modal::Settings, w, cx))),
             )

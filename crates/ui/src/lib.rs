@@ -58,6 +58,21 @@ pub fn run(opts: UiOptions) {
     gh_rustop_state::store::guard::mark_ui_thread();
     #[cfg(feature = "bench")]
     let (_bench_srv, bench_rx) = bench::start_server();
+    // Start the controller and kick off Startup / launch args BEFORE
+    // Application::new(), so SQLite, Git discovery, repo open, and the first
+    // `git status` run in parallel with GPU/DirectWrite/Vulkan initialization.
+    let (tx, rx) = futures::channel::mpsc::unbounded::<()>();
+    let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        let _ = tx.unbounded_send(());
+    });
+    let theme = opts.controller.settings.appearance.theme;
+    let controller = Controller::start(opts.controller, notify);
+    #[cfg(feature = "bench")]
+    gh_rustop_state::platform::bench_ipc::mark_phase("controller_started_ms");
+    controller.send(Action::Startup);
+    if !opts.argv.is_empty() {
+        controller.send(Action::HandleLaunchArgs { argv: opts.argv.clone(), cwd: opts.cwd.clone() });
+    }
     let app = Application::new().with_assets(kit::Assets);
     #[cfg(feature = "bench")]
     gh_rustop_state::platform::bench_ipc::mark_phase("gpui_app_new_ms");
@@ -68,18 +83,6 @@ pub fn run(opts: UiOptions) {
         #[cfg(feature = "bench")]
         gh_rustop_state::platform::bench_ipc::mark_phase("gpui_component_init_ms");
         keymap::init(cx, &opts.keymap_file);
-        let (tx, rx) = futures::channel::mpsc::unbounded::<()>();
-        let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
-            let _ = tx.unbounded_send(());
-        });
-        let theme = opts.controller.settings.appearance.theme;
-        let controller = Controller::start(opts.controller, notify);
-        #[cfg(feature = "bench")]
-        gh_rustop_state::platform::bench_ipc::mark_phase("controller_started_ms");
-        controller.send(Action::Startup);
-        if !opts.argv.is_empty() {
-            controller.send(Action::HandleLaunchArgs { argv: opts.argv.clone(), cwd: opts.cwd.clone() });
-        }
         let bounds = Bounds::centered(None, size(px(1200.), px(780.)), cx);
         let window_opts = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),

@@ -358,6 +358,7 @@ impl AppView {
         if !matches!(self.modal, Modal::None) {
             self.modal = Modal::None;
             self.modal_repo = None;
+            self.picker_cache = None;
         }
         self.focus.focus(window);
         cx.notify();
@@ -564,6 +565,7 @@ impl AppView {
                 if let Some(i) = picked {
                     let cmds = self.palette_commands();
                     self.modal = Modal::None;
+                    self.picker_cache = None;
                     self.focus.focus(window);
                     (cmds[i].2)(self, window, cx);
                     cx.notify();

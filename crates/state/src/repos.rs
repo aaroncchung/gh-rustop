@@ -122,19 +122,9 @@ impl Engine {
                     .collect();
                 #[cfg(feature = "bench")]
                 gh_rustop_platform::bench_ipc::record_phase_duration("dur_startup_db_ms", t_db.elapsed());
-                #[cfg(feature = "bench")]
-                let t_ed = Instant::now();
-                let editors = launch::detect_editors();
-                #[cfg(feature = "bench")]
-                gh_rustop_platform::bench_ipc::record_phase_duration("dur_detect_editors_ms", t_ed.elapsed());
-                #[cfg(feature = "bench")]
-                let t_term = Instant::now();
-                let terminals = launch::detect_terminals();
-                #[cfg(feature = "bench")]
-                gh_rustop_platform::bench_ipc::record_phase_duration("dur_detect_terminals_ms", t_term.elapsed());
-                (entries, last, tab, editors, terminals)
+                (entries, last, tab)
             },
-            |e, (entries, last, tab, editors, terminals)| {
+            |e, (entries, last, tab)| {
                 #[cfg(feature = "bench")]
                 gh_rustop_platform::bench_ipc::mark_phase("controller_startup_done_ms");
                 // Keep anything added while the list was loading.
@@ -145,8 +135,6 @@ impl Engine {
                     }
                 }
                 e.state.repos = Arc::new(entries);
-                e.state.editors = Arc::new(editors);
-                e.state.terminals = Arc::new(terminals);
                 e.state.ready = true;
                 if let Some(t) = tab {
                     e.state.tab = t;
@@ -162,6 +150,26 @@ impl Engine {
                 if let (Some(id), None) = (select, e.state.selected) {
                     e.select_repo(id);
                 }
+                // Detect editors & terminals off the startup critical path.
+                e.spawn_blocking(
+                    || {
+                        #[cfg(feature = "bench")]
+                        let t_ed = Instant::now();
+                        let editors = launch::detect_editors();
+                        #[cfg(feature = "bench")]
+                        gh_rustop_platform::bench_ipc::record_phase_duration("dur_detect_editors_ms", t_ed.elapsed());
+                        #[cfg(feature = "bench")]
+                        let t_term = Instant::now();
+                        let terminals = launch::detect_terminals();
+                        #[cfg(feature = "bench")]
+                        gh_rustop_platform::bench_ipc::record_phase_duration("dur_detect_terminals_ms", t_term.elapsed());
+                        (editors, terminals)
+                    },
+                    |e, (editors, terminals)| {
+                        e.state.editors = Arc::new(editors);
+                        e.state.terminals = Arc::new(terminals);
+                    },
+                );
                 if e.os_integration {
                     e.restore_account();
                     e.check_scheme(false);
@@ -713,15 +721,17 @@ impl Engine {
         if head.is_some() {
             r.head = head;
         }
-        // Forget selections for files that are gone.
-        let present: HashSet<&str> = status.files.iter().map(|f| f.path.as_str()).collect();
-        if r.selection.keys().any(|p| !present.contains(p.as_str())) {
-            Arc::make_mut(&mut r.selection).retain(|p, _| present.contains(p.as_str()));
-        }
-        if let Some(sel) = &r.selected_file {
-            if !present.contains(sel.as_str()) {
-                r.selected_file = None;
-                r.diff = None;
+        // Forget selections for files that are gone (skip building the HashSet when nothing is selected).
+        if !r.selection.is_empty() || r.selected_file.is_some() {
+            let present: HashSet<&str> = status.files.iter().map(|f| f.path.as_str()).collect();
+            if r.selection.keys().any(|p| !present.contains(p.as_str())) {
+                Arc::make_mut(&mut r.selection).retain(|p, _| present.contains(p.as_str()));
+            }
+            if let Some(sel) = &r.selected_file {
+                if !present.contains(sel.as_str()) {
+                    r.selected_file = None;
+                    r.diff = None;
+                }
             }
         }
         r.status = Arc::new(status);
@@ -858,18 +868,10 @@ impl Engine {
         self.refs_task = Some(self.spawn(
             async move {
                 let p2 = paths.clone();
-                let snap = tokio::task::spawn_blocking(move || -> Result<RefsSnapshot, GitError> {
-                    Ok(RefsSnapshot {
-                        head: refs::head(&p2).ok(),
-                        branches: refs::branches(&p2)?,
-                        tags: refs::tags(&p2).unwrap_or_default(),
-                        remotes: refs::remotes(&p2).unwrap_or_default(),
-                        labels: refs::ref_labels(&p2).unwrap_or_default(),
-                    })
-                })
-                .await
-                .map_err(other)??;
-                let stashes = ops::stash_list(&runner, &paths.workdir).await.unwrap_or_default();
+                let raw = tokio::task::spawn_blocking(move || refs::read_all(&p2)).await.map_err(other)??;
+                let has_stash = raw.has_stash;
+                let snap = RefsSnapshot { head: raw.head, branches: raw.branches, tags: raw.tags, remotes: raw.remotes, labels: raw.labels };
+                let stashes = if has_stash { ops::stash_list(&runner, &paths.workdir).await.unwrap_or_default() } else { Vec::new() };
                 Ok::<_, GitError>((snap, stashes))
             },
             move |e, r| {

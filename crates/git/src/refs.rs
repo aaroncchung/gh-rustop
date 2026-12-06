@@ -275,3 +275,147 @@ pub fn rev_parse(paths: &RepoPaths, spec: &str) -> Result<Option<String>, GitErr
     let repo = paths.open_gix()?;
     Ok(repo.rev_parse_single(spec).ok().map(|id| id.detach().to_string()))
 }
+
+/// Complete ref snapshot read in a single `gix::Repository` open and a single
+/// pass over `repo.references()?.all()?`.
+pub struct RepoRefsSnapshot {
+    pub head: Option<Head>,
+    pub branches: Vec<Branch>,
+    pub tags: Vec<Tag>,
+    pub remotes: Vec<Remote>,
+    pub labels: RefLabels,
+    /// True when `refs/stash` exists (avoids spawning `git stash list` when empty).
+    pub has_stash: bool,
+}
+
+fn remotes_of(repo: &gix::Repository) -> Vec<Remote> {
+    let mut out = Vec::new();
+    for name in repo.remote_names() {
+        let n = name.to_str_lossy().into_owned();
+        if let Ok(r) = repo.find_remote(gix::bstr::BStr::new(name.as_slice())) {
+            let fetch_url = r.url(gix::remote::Direction::Fetch).map(|u| u.to_bstring().to_str_lossy().into_owned());
+            let push_url = r.url(gix::remote::Direction::Push).map(|u| u.to_bstring().to_str_lossy().into_owned());
+            out.push(Remote { name: n, fetch_url, push_url });
+        }
+    }
+    out
+}
+
+/// Reads HEAD, local & remote branches (with upstream & ahead/behind), tags,
+/// remotes, commit ref labels, and stash presence in a single repo open.
+pub fn read_all(paths: &RepoPaths) -> Result<RepoRefsSnapshot, GitError> {
+    let repo = paths.open_gix()?;
+    let head = head_of(&repo).ok();
+    let remotes = remotes_of(&repo);
+    let mut local_raw: Vec<(String, String, ObjectId, Option<String>, Option<String>, Option<String>)> = Vec::new();
+    let mut remote_raw: Vec<(String, String, ObjectId)> = Vec::new();
+    let mut remote_oids: HashMap<String, ObjectId> = HashMap::new();
+    let mut tags = Vec::new();
+    let mut labels = RefLabels::default();
+    let mut has_stash = false;
+
+    let refs = repo.references().map_err(gerr)?;
+    for r in refs.all().map_err(gerr)? {
+        let Ok(mut r) = r else { continue };
+        let full = r.name().as_bstr().to_str_lossy().into_owned();
+        if full == "refs/stash" {
+            has_stash = true;
+            continue;
+        }
+        if let Some(short) = full.strip_prefix("refs/heads/") {
+            let short = short.to_string();
+            let mut upstream = None;
+            let mut up_remote = None;
+            let mut up_branch = None;
+            if let Some(Ok(track)) = repo.branch_remote_tracking_ref_name(r.name(), gix::remote::Direction::Fetch) {
+                upstream = Some(track.as_bstr().to_str_lossy().into_owned());
+            }
+            if let Some(Ok(merge)) = repo.branch_remote_ref_name(r.name(), gix::remote::Direction::Fetch) {
+                up_branch = Some(merge.shorten().to_str_lossy().into_owned());
+            }
+            if let Some(remote) = repo.branch_remote_name(r.name().shorten(), gix::remote::Direction::Fetch) {
+                up_remote = Some(remote.as_bstr().to_str_lossy().into_owned());
+            }
+            let Ok(id) = r.peel_to_id() else { continue };
+            let oid = id.detach();
+            labels.by_commit.entry(oid).or_default().push(RefLabel { name: short.clone(), kind: RefLabelKind::Local });
+            local_raw.push((short, full, oid, upstream, up_remote, up_branch));
+        } else if let Some(short) = full.strip_prefix("refs/remotes/") {
+            if short.ends_with("/HEAD") {
+                continue;
+            }
+            let short = short.to_string();
+            let Ok(id) = r.peel_to_id() else { continue };
+            let oid = id.detach();
+            labels.by_commit.entry(oid).or_default().push(RefLabel { name: short.clone(), kind: RefLabelKind::Remote });
+            remote_oids.insert(full.clone(), oid);
+            remote_raw.push((short, full, oid));
+        } else if let Some(short) = full.strip_prefix("refs/tags/") {
+            let short = short.to_string();
+            let raw_oid = r.try_id().map(|id| id.detach().to_string());
+            let Ok(id) = r.peel_to_id() else { continue };
+            let oid = id.detach();
+            labels.by_commit.entry(oid).or_default().push(RefLabel { name: short.clone(), kind: RefLabelKind::Tag });
+            let target = oid.to_string();
+            tags.push(Tag { name: short, oid: raw_oid.unwrap_or_else(|| target.clone()), target });
+        }
+    }
+
+    let mut tip_cache: HashMap<ObjectId, (i64, String)> = HashMap::new();
+    let mut cached_tip = |oid: ObjectId| -> (i64, String) {
+        if let Some(v) = tip_cache.get(&oid) {
+            return v.clone();
+        }
+        let v = tip_info(&repo, oid);
+        tip_cache.insert(oid, v.clone());
+        v
+    };
+
+    let mut branches = Vec::with_capacity(local_raw.len() + remote_raw.len());
+    for (short, full, oid, mut upstream, up_remote, up_branch) in local_raw {
+        let (mut ahead, mut behind) = (0, 0);
+        if let Some(u) = &upstream {
+            if let Some(&uid) = remote_oids.get(u) {
+                (ahead, behind) = ahead_behind(&repo, oid, uid).unwrap_or((0, 0));
+            } else if let Ok(mut ur) = repo.find_reference(u.as_str()) {
+                if let Ok(uid) = ur.peel_to_id() {
+                    (ahead, behind) = ahead_behind(&repo, oid, uid.detach()).unwrap_or((0, 0));
+                }
+            } else {
+                upstream = None;
+            }
+        }
+        let (tip_time, tip_summary) = cached_tip(oid);
+        branches.push(Branch {
+            name: short,
+            full_name: full,
+            oid: oid.to_string(),
+            is_remote: false,
+            upstream,
+            upstream_remote: up_remote,
+            upstream_branch: up_branch,
+            ahead,
+            behind,
+            tip_time,
+            tip_summary,
+        });
+    }
+    for (short, full, oid) in remote_raw {
+        let (tip_time, tip_summary) = cached_tip(oid);
+        branches.push(Branch {
+            name: short,
+            full_name: full,
+            oid: oid.to_string(),
+            is_remote: true,
+            upstream: None,
+            upstream_remote: None,
+            upstream_branch: None,
+            ahead: 0,
+            behind: 0,
+            tip_time,
+            tip_summary,
+        });
+    }
+
+    Ok(RepoRefsSnapshot { head, branches, tags, remotes, labels, has_stash })
+}

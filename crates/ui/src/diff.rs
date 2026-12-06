@@ -69,6 +69,12 @@ impl DiffCache {
         self.diff.as_ref().is_some_and(|d| Arc::ptr_eq(d, diff))
     }
 
+    pub fn clear(&mut self) {
+        if self.diff.is_some() {
+            *self = Self::default();
+        }
+    }
+
     pub fn ensure(&mut self, diff: &Arc<FileDiff>, text: &DiffText) {
         if self.is_for(diff) {
             return;
@@ -396,9 +402,9 @@ impl ImagePreviews {
 }
 
 /// Expands tabs and returns the new text plus a byte-offset map.
-fn expand_tabs(s: &str, width: usize) -> (String, Option<Vec<usize>>) {
+fn expand_tabs(s: &str, width: usize) -> (std::borrow::Cow<'_, str>, Option<Vec<usize>>) {
     if !s.contains('\t') {
-        return (s.to_string(), None);
+        return (std::borrow::Cow::Borrowed(s), None);
     }
     let mut out = String::with_capacity(s.len() + 16);
     let mut map = Vec::with_capacity(s.len() + 1);
@@ -420,7 +426,7 @@ fn expand_tabs(s: &str, width: usize) -> (String, Option<Vec<usize>>) {
         }
     }
     map.push(out.len());
-    (out, Some(map))
+    (std::borrow::Cow::Owned(out), Some(map))
 }
 
 fn remap(r: &std::ops::Range<usize>, map: &Option<Vec<usize>>) -> std::ops::Range<usize> {
@@ -808,31 +814,47 @@ impl AppView {
         let tab = self.state.settings.diffs.tab_width.max(1) as usize;
         let (s, map) = expand_tabs(&raw, tab);
         let kind = text.lines[i].kind;
-        let colors = util::diff_colors(cx);
+        let s_len = s.len();
         let mut syn: Vec<(std::ops::Range<usize>, HighlightStyle)> = Vec::new();
         if let Some(lines) = self.syntax.get(&ld.path, &ld.diff) {
             if let Some(runs) = lines.get(&i) {
-                syn = runs
-                    .iter()
-                    .map(|(r, st)| (remap(r, &map), *st))
-                    .filter(|(r, _)| r.end <= s.len() && s.is_char_boundary(r.start) && s.is_char_boundary(r.end))
-                    .collect();
+                syn.reserve(runs.len());
+                for (r, st) in runs {
+                    let mr = remap(r, &map);
+                    if mr.end <= s_len && s.is_char_boundary(mr.start) && s.is_char_boundary(mr.end) {
+                        syn.push((mr, *st));
+                    }
+                }
             }
         }
         let mut words: Vec<(std::ops::Range<usize>, HighlightStyle)> = Vec::new();
         if matches!(kind, LineKind::Add | LineKind::Delete) && self.diff_cache.is_for(&ld.diff) {
             // Computed once per line by `ensure_words` (R-117).
             if let Some(ranges) = self.diff_cache.words.get(&i) {
-                let bg = if kind == LineKind::Delete { colors.del_word } else { colors.add_word };
-                words = ranges
-                    .iter()
-                    .map(|r| (remap(r, &map), HighlightStyle { background_color: Some(bg), ..Default::default() }))
-                    .filter(|(r, _)| r.end <= s.len() && s.is_char_boundary(r.start) && s.is_char_boundary(r.end))
-                    .collect();
+                if !ranges.is_empty() {
+                    let colors = util::diff_colors(cx);
+                    let bg = if kind == LineKind::Delete { colors.del_word } else { colors.add_word };
+                    words.reserve(ranges.len());
+                    for r in ranges.iter() {
+                        let mr = remap(r, &map);
+                        if mr.end <= s_len && s.is_char_boundary(mr.start) && s.is_char_boundary(mr.end) {
+                            words.push((mr, HighlightStyle { background_color: Some(bg), ..Default::default() }));
+                        }
+                    }
+                }
             }
         }
-        let highlights: Vec<_> = if words.is_empty() { syn } else { combine_highlights(syn, words).collect() };
-        StyledText::new(SharedString::from(s)).with_highlights(highlights)
+        let text_shared = SharedString::from(s.into_owned());
+        if words.is_empty() && syn.is_empty() {
+            StyledText::new(text_shared)
+        } else if words.is_empty() {
+            StyledText::new(text_shared).with_highlights(syn)
+        } else if syn.is_empty() {
+            StyledText::new(text_shared).with_highlights(words)
+        } else {
+            let highlights: Vec<_> = combine_highlights(syn, words).collect();
+            StyledText::new(text_shared).with_highlights(highlights)
+        }
     }
 
     fn line_bg(&self, kind: LineKind, cx: &App) -> Option<Hsla> {
@@ -848,7 +870,15 @@ impl AppView {
     /// The line-number gutter. In the Changes diff a picked line gets a
     /// 3 px accent bar at its left edge; clicking or dragging over changed
     /// lines picks them.
-    fn render_gutter(&self, text: &DiffText, i: usize, at: DragPoint, sel: Option<&[bool]>, numbers: Vec<Div>, cx: &mut Context<Self>) -> AnyElement {
+    fn render_gutter(
+        &self,
+        text: &DiffText,
+        i: usize,
+        at: DragPoint,
+        sel: Option<&[bool]>,
+        numbers: impl IntoIterator<Item = Div>,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
         let p = self.palette(cx);
         let gutter = h_flex().id(("gutter", i)).h_full().flex_none();
         let Some(sel) = sel else { return gutter.child(div().w(px(3.)).h_full()).children(numbers).into_any_element() };
@@ -954,14 +984,7 @@ impl AppView {
             .w_full()
             .whitespace_nowrap()
             .when_some(bg, |el, bg| el.bg(bg))
-            .child(self.render_gutter(
-                text,
-                i,
-                DragPoint { pos: i, side: Side::Unified },
-                sel,
-                vec![Self::line_no(l.old_no, cx), Self::line_no(l.new_no, cx)],
-                cx,
-            ))
+            .child(self.render_gutter(text, i, DragPoint { pos: i, side: Side::Unified }, sel, [Self::line_no(l.old_no, cx), Self::line_no(l.new_no, cx)], cx))
             .child(div().w(px(14.)).flex_none().pl_1().text_color(crate::kit::palette(cx).faint).child(marker))
             .child(content)
             .when(l.no_newline, |el| el.child(div().pl_2().text_color(crate::kit::palette(cx).muted).child("⏎̸ no newline at end")))
@@ -987,7 +1010,7 @@ impl AppView {
                     .h(self.metrics().diff_row)
                     .w_full()
                     .bg(util::diff_colors(cx).hunk_bg)
-                    .child(self.render_gutter(text, h, DragPoint { pos: ix, side: Side::Old }, sel, vec![Self::line_no(None, cx)], cx))
+                    .child(self.render_gutter(text, h, DragPoint { pos: ix, side: Side::Old }, sel, [Self::line_no(None, cx)], cx))
                     .child(div().pl_2().text_color(crate::kit::palette(cx).muted).child(text.line_str(h).to_string()))
                     .into_any_element();
             }
@@ -1007,7 +1030,7 @@ impl AppView {
                         .when_some(bg, |el, bg| el.bg(bg))
                         .child({
                             let at = DragPoint { pos: ix, side: if new_side { Side::New } else { Side::Old } };
-                            this.render_gutter(text, i, at, if l.kind == LineKind::Context { None } else { sel }, vec![Self::line_no(no, cx)], cx)
+                            this.render_gutter(text, i, at, if l.kind == LineKind::Context { None } else { sel }, [Self::line_no(no, cx)], cx)
                         })
                         .child(this.line_text(ld, text, i, cx))
                         .into_any_element()

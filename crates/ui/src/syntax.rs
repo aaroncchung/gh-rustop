@@ -96,7 +96,10 @@ impl SyntaxCache {
         self.slot(path, diff).is_some_and(|s| s.done)
     }
 
-    #[cfg(feature = "bench")]
+    pub fn clear_slot(&mut self, src: DiffSource) {
+        self.slots[slot_index(src)] = Slot::default();
+    }
+
     pub fn clear(&mut self) {
         self.slots = Default::default();
     }

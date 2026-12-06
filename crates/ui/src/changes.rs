@@ -503,7 +503,9 @@ impl AppView {
         };
         let (p_click, p_check) = (path.clone(), path.clone());
         let unresolved = conflict.map(|c| !c.marked_resolved && c.resolution != gh_rustop_state::git::conflict::Resolution::MarkersGone);
-        let tip = self.tip(format!("{}\n{kind_name}{}", f.path, if f.staged { " · staged elsewhere" } else { "" }));
+        let show_tip = self.overlay() == crate::dialogs::Overlay::None;
+        let tip_path = path.clone();
+        let staged = f.staged;
         let row = kit::list_row(("file-row", i), selected, p, m)
             .pl(Self::indent(depth) + if flat { px(0.) } else { px(18.) })
             .on_click(cx.listener(move |this, ev: &ClickEvent, window, _| {
@@ -532,7 +534,12 @@ impl AppView {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .when_some(tip, |el, t| el.tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(t.clone()).build(w, cx)))
+                    .when(show_tip, |el| {
+                        el.tooltip(move |w, cx| {
+                            let text = if staged { format!("{tip_path}\n{kind_name} · staged elsewhere") } else { format!("{tip_path}\n{kind_name}") };
+                            gpui_component::tooltip::Tooltip::new(text).build(w, cx)
+                        })
+                    })
                     .flex()
                     .gap_1p5()
                     .child(div().flex_none().max_w_full().truncate().child(name))
@@ -543,13 +550,17 @@ impl AppView {
             })
             .child(kit::status_badge(letter, color, m));
         let view = cx.entity().downgrade();
-        let sides = r.conflicts.as_ref().map(|c| c.sides.clone()).filter(|_| conflict.is_some());
-        let delete_modify = conflict.is_some_and(|c| c.delete_modify);
-        let marked = conflict.is_some_and(|c| c.marked_resolved);
-        row.context_menu(move |menu, _, _| {
+        row.context_menu(move |menu, _, cx| {
             let p = path.to_string();
+            let (sides, delete_modify, marked) = view
+                .read_with(cx, |v, _| {
+                    let c = v.repo().and_then(|r| r.conflicts.as_ref());
+                    let cf = c.and_then(|c| c.files.iter().find(|cf| cf.path == p));
+                    (c.map(|c| c.sides.clone()).filter(|_| cf.is_some()), cf.is_some_and(|cf| cf.delete_modify), cf.is_some_and(|cf| cf.marked_resolved))
+                })
+                .unwrap_or((None, false, false));
             let mut menu = menu;
-            if let Some(s) = sides.clone() {
+            if let Some(s) = sides {
                 let pp = p.clone();
                 if delete_modify {
                     let (a, b) = (p.clone(), p.clone());

@@ -110,58 +110,109 @@ pub async fn status(runner: &GitRunner, workdir: &Path) -> Result<WorkingStatus,
     Ok(parse_status(&out.stdout))
 }
 
-fn parse_mode(s: &str) -> Option<u32> {
-    u32::from_str_radix(s, 8).ok().filter(|m| *m != 0)
+fn parse_mode_bytes(b: &[u8]) -> Option<u32> {
+    let mut val = 0u32;
+    if b.is_empty() {
+        return None;
+    }
+    for &c in b {
+        if !(b'0'..=b'7').contains(&c) {
+            return None;
+        }
+        val = val.checked_mul(8)?.checked_add(u32::from(c - b'0'))?;
+    }
+    (val != 0).then_some(val)
+}
+
+#[inline]
+fn next_space_token<'a>(slice: &mut &'a [u8]) -> Option<&'a [u8]> {
+    let pos = slice.iter().position(|&b| b == b' ')?;
+    let tok = &slice[..pos];
+    *slice = &slice[pos + 1..];
+    Some(tok)
 }
 
 pub fn parse_status(bytes: &[u8]) -> WorkingStatus {
     let mut st = WorkingStatus::default();
+    if bytes.len() > 256 {
+        let mut count = 0usize;
+        let mut scan = bytes.split(|&b| b == 0);
+        while let Some(rec) = scan.next() {
+            match rec.first().copied() {
+                Some(b'1' | b'u' | b'?') => count += 1,
+                Some(b'2') => {
+                    count += 1;
+                    let _ = scan.next();
+                }
+                _ => {}
+            }
+        }
+        st.files.reserve_exact(count);
+    }
     // Paths with a staged deletion and nothing in the worktree per Git (`D.`):
     // after `git rm --cached` the file is still there and is also listed as
     // untracked (R-69).
     let mut staged_deletions: HashSet<String> = HashSet::new();
-    let mut fields = bytes.split(|b| *b == 0).map(|f| String::from_utf8_lossy(f).into_owned());
+    let mut fields = bytes.split(|&b| b == 0);
     while let Some(rec) = fields.next() {
         if rec.is_empty() {
             continue;
         }
-        if let Some(h) = rec.strip_prefix("# ") {
-            if let Some(v) = h.strip_prefix("branch.oid ") {
-                st.branch.oid = (v != "(initial)").then(|| v.to_string());
-            } else if let Some(v) = h.strip_prefix("branch.head ") {
-                st.branch.head = (v != "(detached)").then(|| v.to_string());
-            } else if let Some(v) = h.strip_prefix("branch.upstream ") {
-                st.branch.upstream = Some(v.to_string());
-            } else if let Some(v) = h.strip_prefix("branch.ab ") {
-                let mut it = v.split(' ');
-                st.branch.ahead = it.next().and_then(|a| a.trim_start_matches('+').parse().ok()).unwrap_or(0);
-                st.branch.behind = it.next().and_then(|b| b.trim_start_matches('-').parse().ok()).unwrap_or(0);
+        if let Some(h) = rec.strip_prefix(b"# ") {
+            if let Some(v) = h.strip_prefix(b"branch.oid ") {
+                if v != b"(initial)" {
+                    st.branch.oid = Some(String::from_utf8_lossy(v).into_owned());
+                }
+            } else if let Some(v) = h.strip_prefix(b"branch.head ") {
+                if v != b"(detached)" {
+                    st.branch.head = Some(String::from_utf8_lossy(v).into_owned());
+                }
+            } else if let Some(v) = h.strip_prefix(b"branch.upstream ") {
+                st.branch.upstream = Some(String::from_utf8_lossy(v).into_owned());
+            } else if let Some(v) = h.strip_prefix(b"branch.ab ") {
+                if let Ok(s) = std::str::from_utf8(v) {
+                    let mut it = s.split(' ');
+                    st.branch.ahead = it.next().and_then(|a| a.trim_start_matches('+').parse().ok()).unwrap_or(0);
+                    st.branch.behind = it.next().and_then(|b| b.trim_start_matches('-').parse().ok()).unwrap_or(0);
+                }
             }
             continue;
         }
-        let kind = rec.as_bytes()[0];
+        let kind = rec[0];
         match kind {
             b'1' | b'2' => {
                 // 1 XY sub mH mI mW hH hI path
                 // 2 XY sub mH mI mW hH hI Xscore path\0origPath
-                let n = if kind == b'1' { 9 } else { 10 };
-                let parts: Vec<&str> = rec.splitn(n, ' ').collect();
-                if parts.len() < n {
+                let mut rest = rec;
+                let Some(_) = next_space_token(&mut rest) else { continue };
+                let Some(xy) = next_space_token(&mut rest) else { continue };
+                let Some(sub_b) = next_space_token(&mut rest) else { continue };
+                let Some(mh_b) = next_space_token(&mut rest) else { continue };
+                let Some(_mi_b) = next_space_token(&mut rest) else { continue };
+                let Some(mw_b) = next_space_token(&mut rest) else { continue };
+                let Some(_hh_b) = next_space_token(&mut rest) else { continue };
+                let Some(_hi_b) = next_space_token(&mut rest) else { continue };
+                let xscore = if kind == b'2' {
+                    let Some(xs) = next_space_token(&mut rest) else { continue };
+                    xs
+                } else {
+                    &[]
+                };
+                if xy.len() < 2 {
                     continue;
                 }
-                let xy = parts[1];
-                let (x, y) = (xy.as_bytes()[0], xy.as_bytes()[1]);
-                let sub = parts[2].starts_with('S');
-                let m_head = parse_mode(parts[3]);
-                let m_wt = parse_mode(parts[5]);
-                let path = parts[n - 1].to_string();
-                let old_path = if kind == b'2' { fields.next() } else { None };
+                let (x, y) = (xy[0], xy[1]);
+                let sub = sub_b.first() == Some(&b'S');
+                let m_head = parse_mode_bytes(mh_b);
+                let m_wt = parse_mode_bytes(mw_b);
+                let path = String::from_utf8_lossy(rest).into_owned();
+                let old_path = if kind == b'2' { fields.next().map(|f| String::from_utf8_lossy(f).into_owned()) } else { None };
                 // R-69: whether HEAD has the path comes from its HEAD mode,
                 // not from X: an intent-to-add file (`git add -N`) is `.A`.
                 let head_exists = m_head.is_some();
                 let wt_exists = y != b'D' && !(x == b'D' && y == b'.');
                 let ck = if kind == b'2' {
-                    if parts[8].starts_with('C') { ChangeKind::Copied } else { ChangeKind::Renamed }
+                    if xscore.first() == Some(&b'C') { ChangeKind::Copied } else { ChangeKind::Renamed }
                 } else if x == b'T' || y == b'T' {
                     ChangeKind::TypeChanged
                 } else {
@@ -188,24 +239,32 @@ pub fn parse_status(bytes: &[u8]) -> WorkingStatus {
             }
             b'u' => {
                 // u XY sub m1 m2 m3 mW h1 h2 h3 path
-                let parts: Vec<&str> = rec.splitn(11, ' ').collect();
-                if parts.len() < 11 {
-                    continue;
-                }
+                let mut rest = rec;
+                let Some(_) = next_space_token(&mut rest) else { continue };
+                let Some(xy) = next_space_token(&mut rest) else { continue };
+                let Some(sub_b) = next_space_token(&mut rest) else { continue };
+                let Some(_m1) = next_space_token(&mut rest) else { continue };
+                let Some(m2) = next_space_token(&mut rest) else { continue };
+                let Some(_m3) = next_space_token(&mut rest) else { continue };
+                let Some(mw) = next_space_token(&mut rest) else { continue };
+                let Some(_h1) = next_space_token(&mut rest) else { continue };
+                let Some(_h2) = next_space_token(&mut rest) else { continue };
+                let Some(_h3) = next_space_token(&mut rest) else { continue };
+                let xy_str = std::str::from_utf8(xy).unwrap_or("");
                 st.files.push(FileChange {
-                    path: parts[10].to_string(),
+                    path: String::from_utf8_lossy(rest).into_owned(),
                     old_path: None,
                     kind: ChangeKind::Conflicted,
-                    conflict: Some(ConflictKind::from_xy(parts[1])),
+                    conflict: Some(ConflictKind::from_xy(xy_str)),
                     staged: true,
-                    submodule: parts[2].starts_with('S'),
-                    mode_head: parse_mode(parts[4]),
-                    mode_worktree: parse_mode(parts[6]),
+                    submodule: sub_b.first() == Some(&b'S'),
+                    mode_head: parse_mode_bytes(m2),
+                    mode_worktree: parse_mode_bytes(mw),
                 });
             }
-            b'?' => {
+            b'?' if rec.len() >= 2 => {
                 st.files.push(FileChange {
-                    path: rec[2..].to_string(),
+                    path: String::from_utf8_lossy(&rec[2..]).into_owned(),
                     old_path: None,
                     kind: ChangeKind::Untracked,
                     conflict: None,
