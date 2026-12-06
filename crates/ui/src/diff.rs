@@ -611,6 +611,9 @@ impl AppView {
         let path = ld.path.clone();
         let hide_ws = self.state.settings.diffs.hide_whitespace;
         let changes = src == DiffSource::Changes;
+        // The file tab names a Changes file, so the header only names the
+        // path in History, or while another tab's diff is still loading.
+        let show_name = !changes || self.repo().and_then(|r| r.selected_file.as_deref()) != Some(ld.path.as_str());
         let hunks = text.map(|t| t.hunks.len()).unwrap_or(0);
         let name = match &ld.old_path {
             Some(o) if o != &ld.path => format!("{o} → {}", ld.path),
@@ -634,8 +637,7 @@ impl AppView {
             .when(ld.diff.mode_changed(), |el| {
                 el.child(div().flex_none().text_color(p.warn).child(format!("mode {:o} → {:o}", ld.diff.old_mode, ld.diff.new_mode)))
             })
-            // The file tab names a Changes file; in History the commit is the tab.
-            .child(div().flex_1().min_w_0().truncate().text_color(p.faint).when(!changes, |el| el.child(name)))
+            .child(div().flex_1().min_w_0().truncate().text_color(p.faint).when(show_name, |el| el.child(name)))
             .child(kit::segmented("diff-layout", &["Unified", "Split"], usize::from(self.diff_split), p, m, {
                 let view = cx.entity().downgrade();
                 move |i, _, cx| {

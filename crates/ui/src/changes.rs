@@ -458,6 +458,9 @@ impl AppView {
         let m = self.metrics();
         let toggle = path.clone();
         let checkable: Arc<[usize]> = files.into();
+        // Indices are into the status this row was built from; a refresh
+        // before the click must not shift them onto other files.
+        let status = self.repo().map(|r| r.status.clone());
         kit::list_row(("dir-row", i), false, p, m)
             .pl(Self::indent(depth))
             .gap_1p5()
@@ -468,9 +471,9 @@ impl AppView {
                     .id(("dir-check", i))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         cx.stop_propagation();
-                        let Some(r) = this.repo() else { return };
+                        let Some(status) = &status else { return };
                         let paths: Vec<String> =
-                            checkable.iter().filter_map(|ix| r.status.files.get(*ix)).filter(|f| checkable_file(f)).map(|f| f.path.clone()).collect();
+                            checkable.iter().filter_map(|ix| status.files.get(*ix)).filter(|f| checkable_file(f)).map(|f| f.path.clone()).collect();
                         if !paths.is_empty() {
                             this.send(Action::SetFilesChecked { paths, checked: state != Some(true) });
                         }

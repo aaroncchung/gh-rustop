@@ -25,6 +25,9 @@ pub(crate) struct BranchRowsCache {
     current: Option<String>,
     query: String,
     rows: Arc<PickRows>,
+    /// Per entry: a remote-tracking branch. A local branch can be named
+    /// like one (`origin/topic`), so a row is never looked up by name alone.
+    remote: Arc<Vec<bool>>,
 }
 
 impl AppView {
@@ -37,14 +40,12 @@ impl AppView {
                 return c.rows.clone();
             }
         }
-        let entries: Vec<_> = self
-            .branch_entries()
-            .into_iter()
-            .enumerate()
-            .map(|(i, (n, d, remote))| (i, n, d, Some(if remote { "Remote" } else { "Local" }.to_string())))
-            .collect();
+        let all = self.branch_entries();
+        let remote = Arc::new(all.iter().map(|e| e.2).collect());
+        let entries: Vec<_> =
+            all.into_iter().enumerate().map(|(i, (n, d, remote))| (i, n, d, Some(if remote { "Remote" } else { "Local" }.to_string()))).collect();
         let rows = Arc::new(build_rows(&query, &entries));
-        self.branch_rows_cache = Some(BranchRowsCache { branches, current, query, rows: rows.clone() });
+        self.branch_rows_cache = Some(BranchRowsCache { branches, current, query, rows: rows.clone(), remote });
         rows
     }
 
@@ -112,7 +113,7 @@ impl AppView {
     fn render_branch_row(&self, i: usize, row: &PickRow, h: Pixels, cx: &mut Context<Self>) -> AnyElement {
         let p = self.palette(cx);
         let m = self.metrics();
-        let PickRow::Item { label, detail, .. } = row else {
+        let PickRow::Item { ix, label, detail } = row else {
             let PickRow::Header(t) = row else { unreachable!() };
             return div()
                 .id(("br-h", i))
@@ -129,9 +130,9 @@ impl AppView {
         };
         let Some(r) = self.repo() else { return div().into_any_element() };
         let name = label.to_string();
-        let current = r.current_branch() == Some(name.as_str());
-        let branch = r.branches.iter().find(|b| b.name == name);
-        let remote = branch.is_some_and(|b| b.is_remote);
+        let remote = self.branch_rows_cache.as_ref().and_then(|c| c.remote.get(*ix).copied()).unwrap_or(false);
+        let current = !remote && r.current_branch() == Some(name.as_str());
+        let branch = r.branches.iter().find(|b| b.name == name && b.is_remote == remote);
         let has_upstream = branch.is_some_and(|b| b.upstream.is_some());
         let (ahead, behind) = branch.map(|b| (b.ahead, b.behind)).unwrap_or_default();
         let selected = self.selected_branch.as_deref() == Some(name.as_str());

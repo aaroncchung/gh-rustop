@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use gh_rustop_state::store::settings::{Density, DiffLayout, PullStrategy, SwitchChanges, Theme};
 use gh_rustop_state::templates::{GITIGNORES, LICENSES};
 use gh_rustop_state::*;
-use gh_rustop_state::{Action, Prompt, Tab};
+use gh_rustop_state::{Action, Prompt};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::button::{Button, ButtonVariants};
@@ -451,9 +451,9 @@ impl AppView {
         }
         cmd!("Check for updates", None, |v: &mut AppView, _w, _cx| v.send(Action::CheckForUpdates));
         if has_repo {
-            cmd!("Show changes", sc("ShowChanges"), |v: &mut AppView, _w, _cx| v.send(Action::SelectTab(Tab::Changes)));
-            cmd!("Show history", sc("ShowHistory"), |v: &mut AppView, _w, _cx| v.send(Action::SelectTab(Tab::History)));
-            cmd!("Show pull requests", sc("ShowPullRequests"), |v: &mut AppView, _w, _cx| v.send(Action::SelectTab(Tab::PullRequests)));
+            cmd!("Show changes", sc("ShowChanges"), |v: &mut AppView, _w, cx| v.select_panel(crate::shell::Panel::Changes, cx));
+            cmd!("Show history", sc("ShowHistory"), |v: &mut AppView, _w, cx| v.select_panel(crate::shell::Panel::History, cx));
+            cmd!("Show pull requests", sc("ShowPullRequests"), |v: &mut AppView, _w, cx| v.select_panel(crate::shell::Panel::PullRequests, cx));
             cmd!("Show branches", sc("ShowBranches"), |v: &mut AppView, _w, cx| v.select_panel(crate::shell::Panel::Branches, cx));
             cmd!("Show stashes", sc("ShowStashes"), |v: &mut AppView, _w, cx| v.select_panel(crate::shell::Panel::Stashes, cx));
             cmd!("Switch branch…", sc("BranchPicker"), |v: &mut AppView, w, cx| v.open_modal(Modal::Branches(BranchMode::Switch), w, cx));

@@ -305,6 +305,12 @@ impl AppView {
             self.collapsed.clear();
             self.collapse_gen += 1;
         }
+        // A PR number means nothing once the list comes from another
+        // GitHub repo (the base remote changed).
+        let pr_repo = |s: &AppState| s.repo.as_ref().map(|r| (r.id, r.prs.owner_repo.clone()));
+        if pr_repo(&old) != pr_repo(&self.state) {
+            self.selected_pr = None;
+        }
         // The controller ends a comparison after a merge, rebase, switch or
         // the branch's deletion; the Branches view follows instead of
         // waiting for a result that won't come.
