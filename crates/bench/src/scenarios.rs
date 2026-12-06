@@ -13,6 +13,15 @@ pub const GUI: &[&str] = &["size", "startup", "idle", "switch", "focus", "diff_u
 /// Scenarios that need the long-lived app session.
 pub const SESSION: &[&str] = &["idle", "switch", "focus", "diff_ui", "changes_ui", "busy", "recovery", "leak"];
 
+/// Scenarios a tier runs (before `--only`). Unknown tiers (legacy reports) run none.
+pub fn tier_scenarios(tier: &str) -> Vec<&'static str> {
+    match tier {
+        "micro" => MICRO.to_vec(),
+        "gui" | "full" => MICRO.iter().chain(GUI).copied().collect(),
+        _ => Vec::new(),
+    }
+}
+
 fn spec_id(id: &str) -> Option<&'static [&'static str]> {
     Some(match id {
         "P1" | "P2" => &["startup"],

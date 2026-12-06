@@ -289,7 +289,14 @@ pub enum ChangeVerdict {
 
 /// Classifies a metric delta (lower is better) using both effect size and distribution separation.
 pub fn classify_delta(base: &MetricSummary, cand: &MetricSummary, min_pct: f64) -> (f64, f64, f64, ChangeVerdict) {
-    let (bv, cv) = (base.value(), cand.value());
+    // With 3+ `ab` rounds per side, p95 metrics are judged on the median
+    // per-round p95, the same statistic `p95_change_p_value` tests.
+    let rounds = base.gate_stat == GateStat::P95 && base.round_values.len() >= 3 && cand.round_values.len() >= 3;
+    let (bv, cv) = if rounds {
+        (median(base.round_values.clone()).unwrap_or(0.0), median(cand.round_values.clone()).unwrap_or(0.0))
+    } else {
+        (base.value(), cand.value())
+    };
     let delta_abs = cv - bv;
     let delta_pct = if bv.abs() > 1e-6 {
         (delta_abs / bv.abs()) * 100.0
@@ -391,5 +398,23 @@ mod tests {
         let m = m.gated_p95();
         assert!(m.value() > 16.67);
         assert_eq!(m.budget_pass, Some(false));
+    }
+
+    #[test]
+    fn round_based_p95_uses_the_same_statistic_for_effect_and_test() {
+        let pooled = |frames: Vec<f64>, rounds: Vec<f64>| {
+            let mut m = MetricSummary::from_samples(frames, MetricUnit::Ms, MetricCategory::Latency, None, None).gated_p95();
+            m.round_values = rounds;
+            m
+        };
+        let base = pooled(vec![18.0; 117], vec![18.0, 18.1, 17.9]);
+        let mut cand_frames = vec![8.0; 111];
+        cand_frames.extend([80.0; 6]);
+        // Pooled p95 is worse, but every round's p95 improved: judge on rounds.
+        let cand = pooled(cand_frames, vec![15.2, 15.3, 15.1]);
+        assert!(cand.value() > base.value());
+        let (delta, _, _, v) = classify_delta(&base, &cand, 3.0);
+        assert!(delta < 0.0);
+        assert_eq!(v, ChangeVerdict::Improved);
     }
 }

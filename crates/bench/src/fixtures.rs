@@ -17,8 +17,31 @@ fn stamp_path(root: &Path, name: &str) -> PathBuf {
     root.join(format!("{name}.stamp"))
 }
 
+/// Generating replaces the fixture directory, so only replace one that is
+/// provably ours: empty apart from `.git`, or with a HEAD commit by one of the
+/// generators' `@example.invalid` committers.
+fn ensure_replaceable(p: &Path) -> Result<()> {
+    if !p.exists() {
+        return Ok(());
+    }
+    let only_git = std::fs::read_dir(p).map(|rd| rd.flatten().all(|e| e.file_name() == ".git")).unwrap_or(false);
+    let ours = Command::new("git")
+        .current_dir(p)
+        .args(["log", "-1", "--format=%ce"])
+        .output()
+        .ok()
+        .filter(|o| o.status.success())
+        .is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim().ends_with("@example.invalid"));
+    if only_git || ours {
+        Ok(())
+    } else {
+        Err(format!("refusing to replace {}: it doesn't look like a generated bench fixture; move or delete it first", p.display()))
+    }
+}
+
 fn generate(root: &Path, name: &str) -> Result<PathBuf> {
     let p = root.join(name);
+    ensure_replaceable(&p)?;
     let stamp = stamp_path(root, name);
     let _ = std::fs::remove_file(&stamp);
     match name {
@@ -237,4 +260,22 @@ pub fn generate_all(root: &Path) -> Result<Vec<(String, PathBuf)>> {
         out.push((name.to_string(), generate(root, name)?));
     }
     Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_generated_fixtures_are_replaced() {
+        let tmp = tempfile::tempdir().unwrap();
+        let empty = tmp.path().join("empty");
+        std::fs::create_dir_all(&empty).unwrap();
+        assert!(ensure_replaceable(&empty).is_ok());
+        assert!(ensure_replaceable(&tmp.path().join("missing")).is_ok());
+        let foreign = tmp.path().join("foreign");
+        std::fs::create_dir_all(&foreign).unwrap();
+        std::fs::write(foreign.join("notes.txt"), "keep me").unwrap();
+        assert!(ensure_replaceable(&foreign).is_err());
+    }
 }

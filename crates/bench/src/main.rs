@@ -54,19 +54,18 @@ fn arg_values(args: &[String], flag: &str) -> Vec<String> {
 /// ignores the system one, so a user's `core.fsmonitor`, `untrackedCache`,
 /// hooks or `autocrlf` can't change the numbers. `safe.directory = *`
 /// replaces per-machine ownership workarounds for fixtures and `--repo`
-/// checkouts. The returned directory must outlive the run.
+/// checkouts. On Windows it keeps Git for Windows' stock `core.fscache = true`
+/// (normally set in the system config); without it `status` on the 12k-file
+/// fixture is ~15x slower than on a default install. The returned directory
+/// must outlive the run.
 fn isolate_git_config() -> Result<tempfile::TempDir, String> {
     let dir = tempfile::Builder::new().prefix("ghrb-gitconfig").tempdir().map_err(|e| e.to_string())?;
     let cfg = dir.path().join("gitconfig");
-    std::fs::write(
-        &cfg,
-        "[safe]
-	directory = *
-[core]
-	autocrlf = false
-",
-    )
-    .map_err(|e| e.to_string())?;
+    let mut text = String::from("[safe]\n\tdirectory = *\n[core]\n\tautocrlf = false\n");
+    if cfg!(windows) {
+        text.push_str("\tfscache = true\n");
+    }
+    std::fs::write(&cfg, text).map_err(|e| e.to_string())?;
     // SAFETY: called from `main` before any other thread is spawned, so no
     // concurrent reader of the environment exists.
     unsafe {
@@ -176,6 +175,10 @@ fn cmd_run(args: &[String], dir: &Path) -> i32 {
             return 2;
         }
     };
+    if !sel.wants_any(&scenarios::tier_scenarios(&tier)) {
+        eprintln!("error: --only selects no scenario that the '{tier}' tier runs");
+        return 2;
+    }
     if save_baseline && sel.is_filtered() {
         eprintln!("error: --save-baseline needs an unfiltered run (drop --only); a partial baseline would leave the CI gate blind");
         return 2;
@@ -371,8 +374,7 @@ fn cmd_ab(args: &[String]) -> i32 {
             return 2;
         }
     };
-    let runnable: Vec<&str> = if tier == "micro" { scenarios::MICRO.to_vec() } else { scenarios::MICRO.iter().chain(scenarios::GUI).copied().collect() };
-    if !sel.wants_any(&runnable) {
+    if !sel.wants_any(&scenarios::tier_scenarios(&tier)) {
         eprintln!("error: --only selects no scenario that the '{tier}' tier runs");
         return 2;
     }
@@ -462,6 +464,13 @@ fn cmd_ab(args: &[String]) -> i32 {
     eprintln!("pooled reports in {}", out_dir.display());
     let cmp = compare::compare(&base, &cand, min_pct, max_reg, false);
     compare::print_compare(&cmp, json_out);
+    if !base.score.valid {
+        eprintln!(
+            "REJECT: a base round failed correctness invariants ({}/{}); see the base-*.json reports",
+            base.score.invariants_passed, base.score.invariants_total
+        );
+        return 1;
+    }
     if cmp.accepted { 0 } else { 1 }
 }
 

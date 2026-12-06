@@ -47,7 +47,7 @@ On Windows, confirm the app renders, gets focus, and can read the cursor in the 
 
 - **Zero production overhead:** all startup phase traces, frame timers, and the Bench Control IPC server live behind `--features bench` and are compiled out of normal release binaries.
 - **Fast iteration profile (`bench-fast`):** inherits `release` (`-O3`, `panic = "abort"`) with `lto = "thin"` and `codegen-units = 16` for rapid agent edit→build→eval loops. Final gating builds the app with `--profile release` (`lto = "fat"`). The harness itself is always `bench-fast`, so micro-tier timings always come from `bench-fast`.
-- **Isolated Git config:** the harness sets `GIT_CONFIG_NOSYSTEM=1` and a throwaway `GIT_CONFIG_GLOBAL` (`safe.directory = *`, `core.autocrlf = false`) for itself, fixture generation and the spawned app, so personal settings (`core.fsmonitor`, hooks, `autocrlf`) can't move the numbers and no `safe.directory` setup is needed.
+- **Isolated Git config:** the harness sets `GIT_CONFIG_NOSYSTEM=1` and a throwaway `GIT_CONFIG_GLOBAL` (`safe.directory = *`, `core.autocrlf = false`, plus `core.fscache = true` on Windows to match Git for Windows' default system config) for itself, fixture generation and the spawned app, so personal settings (`core.fsmonitor`, hooks, `autocrlf`) can't move the numbers and no `safe.directory` setup is needed.
 - **Fixture stamps:** each generated fixture gets `bench/fixtures/repos/<name>.stamp` once it is complete. A missing or outdated stamp regenerates that fixture.
 - **Isolated execution:** runs with a disposable `GH_RUSTOP_HOME`, `GH_RUSTOP_NO_OS_INTEGRATION=1`, `GH_RUSTOP_RUNTIME_DIR` (Linux, preserving `WAYLAND_DISPLAY` / D-Bus), and a per-run SID/UID-verified `GH_RUSTOP_BENCH_ENDPOINT`.
 - **Native cross-OS resource tracking (no PowerShell/WMI/Python subprocesses):**
@@ -111,34 +111,34 @@ Record the exact specs here when running the gating benchmarks:
 |---|---:|---:|---:|---:|
 | `P1.first_start_ms` | – | – | 1325.0 | 133.0 |
 | `P10.diff_lines.5k` | 5001.0 | 5001.0 | 5001.0 | 5001.0 |
-| `P10.diff_plain_ms.5k` | 36.2 | 3.8 | 92.7 | 3.1 |
+| `P10.diff_plain_ms.5k` | 72.3 | 3.8 | 92.7 | 3.1 |
 | `P2.warm_start_ms` | – | – | 924.0 | 89.0 |
 | `P3.idle_pss_mb` | – | – | – | 85.3 |
 | `P3.idle_rss_mb` | – | – | – | 97.7 |
-| `P7.status_ms.busy` | 36.9 | 4.4 | – | – |
-| `P7.status_ms.conflict` | 40.9 | 2.2 | 100.4 | 2.7 |
-| `P7.status_ms.dirty` | 488.4 | 41.9 | 1720.6 | 35.6 |
+| `P7.status_ms.busy` | 67.4 | 4.4 | – | – |
+| `P7.status_ms.conflict` | 54.1 | 2.2 | 100.4 | 2.7 |
+| `P7.status_ms.dirty` | 107.0 | 41.9 | 1720.6 | 35.6 |
 | `P7.status_ms.medium` | – | – | 646.0 | – |
-| `P7.status_ms.medium_synth` | 88.1 | 5.9 | – | – |
-| `P7.status_ms.small` | 37.3 | 2.7 | 121.4 | 2.2 |
-| `P8.history_first_page_ms.busy` | 3.9 | 2.5 | – | – |
-| `P8.history_first_page_ms.dirty` | 3.1 | 0.4 | 10.2 | 0.4 |
+| `P7.status_ms.medium_synth` | 110.2 | 5.9 | – | – |
+| `P7.status_ms.small` | 53.8 | 2.7 | 121.4 | 2.2 |
+| `P8.history_first_page_ms.busy` | 8.9 | 2.5 | – | – |
+| `P8.history_first_page_ms.dirty` | 6.9 | 0.4 | 10.2 | 0.4 |
 | `P8.history_first_page_ms.large` | – | – | 59.0 | – |
 | `P8.history_first_page_ms.medium` | – | – | 21.1 | – |
-| `P8.history_first_page_ms.medium_synth` | 3.9 | 2.6 | – | – |
-| `P8.history_first_page_ms.small` | 5.5 | 2.5 | 19.5 | 4.6 |
-| `micro.diff_plain_ms.20k` | 41.4 | 9.7 | – | – |
-| `micro.history_10pages_ms.medium_synth` | 31.8 | 24.0 | – | – |
-| `micro.refs_read_ms.medium_synth` | 4.9 | 0.8 | – | – |
-| `micro.refs_read_ms.small` | 4.1 | 0.5 | – | – |
-| `micro.state_open_ready_ms.dirty` | 864.6 | 57.2 | – | – |
-| `micro.state_open_ready_ms.small` | 62.5 | 11.3 | – | – |
-| `micro.state_snapshot_clone_us.dirty` | 0.8 | 0.5 | – | – |
-| `micro.status_git_only_ms.busy` | 37.9 | 4.4 | – | – |
-| `micro.status_git_only_ms.conflict` | 39.4 | 2.0 | – | – |
-| `micro.status_git_only_ms.dirty` | 545.4 | 36.6 | – | – |
-| `micro.status_git_only_ms.medium_synth` | 88.4 | 5.9 | – | – |
-| `micro.status_git_only_ms.small` | 37.4 | 2.6 | – | – |
-| `micro.word_diff_500pairs_ms` | 0.7 | 0.8 | – | – |
+| `P8.history_first_page_ms.medium_synth` | 13.3 | 2.6 | – | – |
+| `P8.history_first_page_ms.small` | 14.8 | 2.5 | 19.5 | 4.6 |
+| `micro.diff_plain_ms.20k` | 88.3 | 9.7 | – | – |
+| `micro.history_10pages_ms.medium_synth` | 112.0 | 24.0 | – | – |
+| `micro.refs_read_ms.medium_synth` | 17.8 | 0.8 | – | – |
+| `micro.refs_read_ms.small` | 14.6 | 0.5 | – | – |
+| `micro.state_open_ready_ms.dirty` | 188.4 | 57.2 | – | – |
+| `micro.state_open_ready_ms.small` | 156.0 | 11.3 | – | – |
+| `micro.state_snapshot_clone_us.dirty` | 1.6 | 0.5 | – | – |
+| `micro.status_git_only_ms.busy` | 63.8 | 4.4 | – | – |
+| `micro.status_git_only_ms.conflict` | 55.8 | 2.0 | – | – |
+| `micro.status_git_only_ms.dirty` | 92.8 | 36.6 | – | – |
+| `micro.status_git_only_ms.medium_synth` | 118.0 | 5.9 | – | – |
+| `micro.status_git_only_ms.small` | 60.2 | 2.6 | – | – |
+| `micro.word_diff_500pairs_ms` | 1.2 | 0.8 | – | – |
 
 <!-- results:end -->

@@ -9,6 +9,13 @@ use serde::Serialize;
 use crate::report::{EvalReport, load_report};
 use crate::stats::{ChangeVerdict, GateStat, MetricCategory, MetricSummary, classify_delta};
 
+fn stat_name(m: &MetricSummary) -> &'static str {
+    match m.gate_stat {
+        GateStat::Median => "median",
+        GateStat::P95 => "p95",
+    }
+}
+
 fn print_metric(k: &str, m: &MetricSummary, ratio: Option<f64>) {
     let budget = match (m.budget, m.budget_pass, ratio) {
         (Some(b), Some(true), Some(r)) => format!("[PASS <= {b:.1}, {:.0}%]", r * 100.0),
@@ -33,6 +40,10 @@ pub struct MetricDiff {
     pub unit: String,
     pub base_median: f64,
     pub cand_median: f64,
+    /// The compared statistic (`stat`): the median, or p95 for per-frame metrics.
+    pub base_value: f64,
+    pub cand_value: f64,
+    pub stat: &'static str,
     pub delta_abs: f64,
     pub delta_pct: f64,
     pub p_value: f64,
@@ -127,8 +138,11 @@ pub fn compare(base: &EvalReport, cand: &EvalReport, min_pct: f64, max_regressio
         diffs.push(MetricDiff {
             key: k.clone(),
             unit: b.unit.label().into(),
-            base_median: b.value(),
-            cand_median: c.value(),
+            base_median: b.median,
+            cand_median: c.median,
+            base_value: b.value(),
+            cand_value: c.value(),
+            stat: stat_name(b),
             delta_abs,
             delta_pct,
             p_value,
@@ -171,6 +185,9 @@ pub fn compare(base: &EvalReport, cand: &EvalReport, min_pct: f64, max_regressio
                     unit: unit.into(),
                     base_median: bv,
                     cand_median: cv,
+                    base_value: bv,
+                    cand_value: cv,
+                    stat: "exact",
                     delta_abs: abs,
                     delta_pct: pct,
                     p_value: 0.0,
@@ -182,7 +199,9 @@ pub fn compare(base: &EvalReport, cand: &EvalReport, min_pct: f64, max_regressio
         }
     }
 
-    if memory_only && gated_metrics == 0 {
+    if diffs.is_empty() {
+        hard_veto.push("baseline and candidate share no metrics".into());
+    } else if memory_only && gated_metrics == 0 {
         hard_veto.push("no eligible memory or allocation metrics were shared with baseline".into());
     }
 
@@ -220,8 +239,15 @@ fn missing_metrics(base: &EvalReport, cand: &EvalReport, warnings: &mut Vec<Stri
         if cand.metrics.contains_key(k) || k == "P13.deb_mb" {
             continue;
         }
-        // Untagged (pre-scenario) metrics can't be attributed, so they never veto.
-        let ran = m.scenario.as_ref().is_some_and(|s| cand.scenarios.contains_key(s));
+        // A scenario counts as expected if the candidate ran it, or its tier and
+        // `--only` say it should have (so a scenario that vanished entirely is
+        // caught). Untagged (pre-scenario) metrics can't be attributed, so they
+        // never veto.
+        let expected = |s: &str| {
+            cand.scenarios.contains_key(s)
+                || (crate::scenarios::tier_scenarios(&cand.tier).contains(&s) && cand.only.as_ref().is_none_or(|o| o.iter().any(|x| x == s)))
+        };
+        let ran = m.scenario.as_deref().is_some_and(expected);
         if !ran {
             continue;
         }
@@ -338,7 +364,7 @@ pub fn print_compare(cmp: &CompareReport, json_out: bool) {
             ChangeVerdict::Noisy => "NOISY    ",
         };
         let bflag = if m.budget_regressed { " [BROKE BUDGET]" } else { "" };
-        println!("  [{tag}] {:<38} {:>8.2} -> {:>8.2} {:<6} ({:+6.1}%, p={:.3}){bflag}", m.key, m.base_median, m.cand_median, m.unit, m.delta_pct, m.p_value);
+        println!("  [{tag}] {:<38} {:>8.2} -> {:>8.2} {:<6} ({:+6.1}%, p={:.3}){bflag}", m.key, m.base_value, m.cand_value, m.unit, m.delta_pct, m.p_value);
     }
 }
 
@@ -362,7 +388,10 @@ pub fn merge_reports(paths: &[String], json_out: bool, strict: bool) -> Result<i
             let mut row = serde_json::Map::new();
             for r in &reports {
                 if let Some(m) = r.metrics.get(k) {
-                    row.insert(format!("{}:{}", r.os, r.tier), serde_json::json!({ "value": m.value(), "budget_pass": m.budget_pass }));
+                    row.insert(
+                        format!("{}:{}", r.os, r.tier),
+                        serde_json::json!({ "median": m.median, "value": m.value(), "stat": stat_name(m), "budget_pass": m.budget_pass }),
+                    );
                 }
             }
             table.insert(k.clone(), serde_json::Value::Object(row));
@@ -509,5 +538,35 @@ mod tests {
         let c_empty = compare(&lat_only_base, &lat_only_cand, 3.0, 20.0, true);
         assert!(!c_empty.accepted, "expected zero-gated-metrics veto: {}", c_empty.reason);
         assert!(c_empty.reason.contains("no eligible memory or allocation metrics"), "{}", c_empty.reason);
+    }
+
+    #[test]
+    fn memory_only_vetoes_a_scenario_that_vanished() {
+        use crate::alloc::AllocStats;
+        use crate::report::ScenarioInfo;
+
+        let alloc = || Some(AllocStats { alloc_count: 100, alloc_kb: 10.0, peak_live_kb: 5.0, net_retained_kb: 0.0 });
+        let metric = |scenario: &str| {
+            let mut m = MetricSummary::from_samples(vec![1.0, 1.0, 1.0], MetricUnit::Ms, MetricCategory::Latency, None, alloc());
+            m.scenario = Some(scenario.into());
+            m
+        };
+        let report = |with_status: bool| {
+            let mut r = EvalReport::new("linux".into(), "bench-fast".into(), "micro".into(), String::new(), Default::default());
+            r.record_metric("micro.refs_read_ms.small", metric("refs"));
+            r.scenarios.insert("refs".into(), ScenarioInfo { ok: true, ..Default::default() });
+            if with_status {
+                r.record_metric("P7.status_ms.small", metric("status"));
+                r.scenarios.insert("status".into(), ScenarioInfo { ok: true, ..Default::default() });
+            }
+            r.finalize_score();
+            r
+        };
+        let c = compare(&report(true), &report(false), 3.0, 20.0, true);
+        assert!(!c.accepted, "{}", c.reason);
+        assert!(c.reason.contains("P7.status_ms.small"), "{}", c.reason);
+
+        let empty = EvalReport::new("linux".into(), "bench-fast".into(), "micro".into(), String::new(), Default::default());
+        assert!(!compare(&empty, &empty, 3.0, 5.0, false).accepted);
     }
 }
