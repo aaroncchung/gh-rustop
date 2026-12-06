@@ -519,6 +519,9 @@ impl AppView {
             Severity::Info => (p.accent, Ico::Info),
         };
         let tip = self.tip(text.clone());
+        // The bar is one line high: multi-line messages (Git's output) are
+        // flattened here; the tooltip and Details keep the full text.
+        let line: SharedString = if text.contains('\n') { text.split_whitespace().collect::<Vec<_>>().join(" ").into() } else { text };
         h_flex()
             .id(id)
             .relative()
@@ -541,7 +544,7 @@ impl AppView {
                     .min_w_0()
                     .truncate()
                     .when_some(tip, |el, t| el.tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(t.clone()).build(w, cx)))
-                    .child(text),
+                    .child(line),
             )
     }
 

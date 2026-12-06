@@ -83,6 +83,8 @@ impl AppView {
             }),
         )
         .flex_1();
+        // Merges and rebases started here report (and offer Undo) here.
+        let undo = self.render_undo_bar(cx);
         v_flex()
             .size_full()
             .child(header)
@@ -107,6 +109,7 @@ impl AppView {
                     .when(rows.items.is_empty(), |el| el.child(kit::empty_state(Ico::GitBranch, "No branches match", None, p, m)))
                     .when(!rows.items.is_empty(), |el| el.child(list)),
             )
+            .children(undo)
             .into_any_element()
     }
 
@@ -207,6 +210,17 @@ impl AppView {
         let repo_id = r.id;
         let cur = r.current_branch().unwrap_or("HEAD").to_string();
         let busy = r.busy.is_some();
+        // The controller can't compare without a commit to compare from.
+        if r.head.as_ref().and_then(|h| h.oid()).is_none() {
+            return kit::empty_state(
+                Ico::GitCompare,
+                "Nothing to compare yet",
+                Some("Make a first commit on this branch to compare it with others.".into()),
+                p,
+                m,
+            )
+            .into_any_element();
+        }
         let Some(name) = self.selected_branch.clone().filter(|n| *n != cur && r.branches.iter().any(|b| &b.name == n)) else {
             return kit::empty_state(
                 Ico::GitCompare,

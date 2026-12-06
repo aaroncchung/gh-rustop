@@ -668,7 +668,9 @@ impl Render for AppView {
         // and the app's shortcuts stop working.
         let shown = self.panel();
         let side = self.sidebar_open.then_some(shown);
-        let has_diff = matches!(shown, Panel::Changes | Panel::History);
+        // Changes shows its file list and a diff only while there are files.
+        let has_files = self.repo().is_some_and(|r| !r.status.files.is_empty());
+        let has_diff = shown == Panel::History || shown == Panel::Changes && has_files;
         let hidden_input_focused = [
             (&self.branch_filter, Panel::Branches),
             (&self.history_search, Panel::History),

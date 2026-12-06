@@ -63,7 +63,8 @@ impl AppView {
                     }))
                     .into_any_element()
             };
-        v_flex().size_full().child(header).child(div().flex_1().min_h_0().flex().flex_col().child(body)).into_any_element()
+        let undo = self.render_undo_bar(cx);
+        v_flex().size_full().child(header).child(div().flex_1().min_h_0().flex().flex_col().child(body)).children(undo).into_any_element()
     }
 
     pub fn render_stashes_main(&mut self, cx: &mut Context<Self>) -> AnyElement {
