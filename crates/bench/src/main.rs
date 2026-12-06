@@ -58,11 +58,15 @@ fn arg_values(args: &[String], flag: &str) -> Vec<String> {
 fn isolate_git_config() -> Result<tempfile::TempDir, String> {
     let dir = tempfile::Builder::new().prefix("ghrb-gitconfig").tempdir().map_err(|e| e.to_string())?;
     let cfg = dir.path().join("gitconfig");
-    std::fs::write(&cfg, "[safe]
+    std::fs::write(
+        &cfg,
+        "[safe]
 	directory = *
 [core]
 	autocrlf = false
-").map_err(|e| e.to_string())?;
+",
+    )
+    .map_err(|e| e.to_string())?;
     // SAFETY: called from `main` before any other thread is spawned, so no
     // concurrent reader of the environment exists.
     unsafe {
@@ -401,7 +405,8 @@ fn cmd_ab(args: &[String]) -> i32 {
     for round in 0..rounds {
         let order = if round % 2 == 0 { [false, true] } else { [true, false] };
         for is_cand in order {
-            let (side, harness, app) = if is_cand { ("cand", self_exe.clone(), &cand_app) } else { ("base", base_harness.clone().unwrap_or_else(|| self_exe.clone()), &base_app) };
+            let (side, harness, app) =
+                if is_cand { ("cand", self_exe.clone(), &cand_app) } else { ("base", base_harness.clone().unwrap_or_else(|| self_exe.clone()), &base_app) };
             let out = out_dir.join(format!("{side}-{round}.json"));
             eprintln!("ab round {}/{rounds}: {side}", round + 1);
             let status = Command::new(&harness).arg("run").args(&forwarded).arg("--app").arg(app).arg("--out").arg(&out).arg("--quiet").status();

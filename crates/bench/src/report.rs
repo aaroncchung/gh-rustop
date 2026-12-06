@@ -142,12 +142,7 @@ impl EvalReport {
     /// counter snapshot), and turns an error into a failed
     /// `invariant.scenario.<name>` so the run can't pass with a scenario
     /// silently missing.
-    pub fn run_scenario(
-        &mut self,
-        name: &str,
-        git: &dyn Fn() -> Option<(u64, f64)>,
-        f: impl FnOnce(&mut Self) -> Result<(), String>,
-    ) -> bool {
+    pub fn run_scenario(&mut self, name: &str, git: &dyn Fn() -> Option<(u64, f64)>, f: impl FnOnce(&mut Self) -> Result<(), String>) -> bool {
         self.current_scenario = Some(name.to_string());
         let g0 = git();
         let t0 = std::time::Instant::now();

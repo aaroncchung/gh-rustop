@@ -455,11 +455,7 @@ fn diff_ui(report: &mut EvalReport, ep: &str, ids: &BTreeMap<String, i64>, opts:
             syntax_ms.push(d["syntax_ms"].as_f64().ok_or("OpenDiff returned no syntax_ms")?);
         }
     }
-    report.record_invariant(
-        "invariant.gui.diff5k",
-        lines == 5_001 && styled > 0,
-        format!("lines={lines} (exp 5001), syntax_styled_lines={styled} (exp >0)"),
-    );
+    report.record_invariant("invariant.gui.diff5k", lines == 5_001 && styled > 0, format!("lines={lines} (exp 5001), syntax_styled_lines={styled} (exp >0)"));
     report.record_metric(
         "P10.diff_plain_ui_ms.5k",
         MetricSummary::from_samples(plain_ms, MetricUnit::Ms, MetricCategory::Latency, spec_budget("P10.diff_plain_ui_ms.5k"), None),
@@ -534,7 +530,10 @@ fn busy_steps(report: &mut EvalReport, ep: &str, ids: &BTreeMap<String, i64>) ->
     select(ep, id(ids, &["large", "medium_synth", "busy"])?)?;
     let d = call_ok(ep, &BenchRequest::SelectTab { tab: "history".into() })?;
     let ms = d["tab_ms"].as_f64().ok_or("SelectTab returned no tab_ms")?;
-    report.record_metric("P8.history_ui_first_page_ms", MetricSummary::single(ms, MetricUnit::Ms, MetricCategory::Latency, spec_budget("P8.history_ui_first_page_ms")));
+    report.record_metric(
+        "P8.history_ui_first_page_ms",
+        MetricSummary::single(ms, MetricUnit::Ms, MetricCategory::Latency, spec_budget("P8.history_ui_first_page_ms")),
+    );
     let deep_page = if ids.contains_key("large") { 100 } else { 9 };
     call_ok(ep, &BenchRequest::LoadHistoryPage { page: deep_page })?;
     let d = call_ok(ep, &BenchRequest::ScrollList { target: "history".into(), steps: 40, step_items: 40 })?;
@@ -587,10 +586,7 @@ fn recovery(report: &mut EvalReport, app: &SpawnedApp, ids: &BTreeMap<String, i6
     }
     let &(secs, mb) = points.last().ok_or("no memory samples during recovery")?;
     report.record_metric("P4.recovery_mem_mb", MetricSummary::single(mb, MetricUnit::Mb, MetricCategory::Memory, None));
-    report.record_metric(
-        "P4.recovery_delta_over_p3_mb",
-        MetricSummary::single((mb - p3).max(0.0), MetricUnit::Mb, MetricCategory::Memory, Some(budget)),
-    );
+    report.record_metric("P4.recovery_delta_over_p3_mb", MetricSummary::single((mb - p3).max(0.0), MetricUnit::Mb, MetricCategory::Memory, Some(budget)));
     report.record_metric("P4.recovery_settle_ms", MetricSummary::single(secs * 1000.0, MetricUnit::Ms, MetricCategory::Latency, None));
     report.resources.recovery_after_close_mb = Some(points);
     Ok(())
@@ -646,7 +642,8 @@ fn record_frame_metric(report: &mut EvalReport, key: &str, data: &serde_json::Va
     }
     let allocs = drop_first(f64s(data, "allocs_per_frame"));
     if !allocs.is_empty() {
-        report.record_metric(format!("{base}.ui_allocs_per_frame"), MetricSummary::from_samples(allocs, MetricUnit::Count, MetricCategory::Resource, None, None));
+        report
+            .record_metric(format!("{base}.ui_allocs_per_frame"), MetricSummary::from_samples(allocs, MetricUnit::Count, MetricCategory::Resource, None, None));
     }
     Ok(())
 }

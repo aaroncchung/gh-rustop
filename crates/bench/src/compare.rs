@@ -92,8 +92,11 @@ pub fn compare(base: &EvalReport, cand: &EvalReport, min_pct: f64, max_regressio
     if !cand.score.valid {
         hard_veto.push(format!("candidate failed correctness invariants ({}/{})", cand.score.invariants_passed, cand.score.invariants_total));
     }
-    let gated_missing: Vec<&str> =
-        missing.iter().filter(|k| !memory_only || base.metrics[k.as_str()].category == MetricCategory::Memory || base.metrics[k.as_str()].alloc.is_some()).map(String::as_str).collect();
+    let gated_missing: Vec<&str> = missing
+        .iter()
+        .filter(|k| !memory_only || base.metrics[k.as_str()].category == MetricCategory::Memory || base.metrics[k.as_str()].alloc.is_some())
+        .map(String::as_str)
+        .collect();
     if !gated_missing.is_empty() {
         hard_veto.push(format!("candidate is missing metrics its scenarios should have produced: {}", gated_missing.join(", ")));
     }
