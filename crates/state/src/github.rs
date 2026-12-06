@@ -479,45 +479,30 @@ impl Engine {
             self.drain_refresh_waiters(false);
             return;
         };
-        let auth_gen = self.auth_gen;
         self.refresh_in_flight = true;
         let gh = self.gh_client(None);
-        let login = self.state.account.user.as_ref().map(|u| u.login.clone());
-        let save_to_keychain = !self.state.account.memory_only && self.os_integration;
-        let (lock, live) = (self.keychain_lock.clone(), self.auth_gen_live.clone());
+        let used = refresh_token.clone();
         self.spawn(
             async move {
                 let refreshed = gh.refresh_access_token(&client_id, &refresh_token).await?;
                 let mut next = StoredAuth::from_oauth(refreshed, client_id, crate::controller::now());
-                if next.refresh_token.is_none() {
-                    next.refresh_token = Some(refresh_token);
-                }
-                if save_to_keychain && let Some(login) = login {
-                    let key = account_key(&login);
-                    let payload = next.to_keychain_secret();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        if keychain::store_kind() == keychain::StoreKind::Keychain {
-                            keychain_write_if_current(&lock, &live, auth_gen, || {
-                                if let Err(err) = keychain::save_token(&key, &payload) {
-                                    tracing::warn!(
-                                        error = %gh_rustop_platform::redact::redact(&err),
-                                        "couldn't save refreshed GitHub credentials to the system keychain"
-                                    );
-                                }
-                            });
-                        }
-                    })
-                    .await;
-                }
+                next.refresh_token.get_or_insert(refresh_token);
                 Ok::<_, ApiError>(next)
             },
             move |e, r| {
-                if e.auth_gen != auth_gen {
+                // Cleared only here, even across account changes, so two
+                // refreshes never race to spend the same single-use token.
+                e.refresh_in_flight = false;
+                // Only a sign-out or another sign-in drops the result. A bare
+                // `auth_gen` bump (e.g. a cancelled sign-in dialog) must not:
+                // GitHub has already spent the old refresh token.
+                if e.auth.as_ref().and_then(|a| a.refresh_token.as_ref()) != Some(&used) {
+                    e.drain_refresh_waiters(false);
                     return;
                 }
-                e.refresh_in_flight = false;
                 match r {
                     Ok(next) => {
+                        e.save_refreshed_auth(&next);
                         e.refresh_retry_after = None;
                         e.set_auth(Some(next));
                         e.state.errors.retain(|err| err.fix != Some(ErrorFix::SignInAgain));
@@ -533,6 +518,26 @@ impl Engine {
                 }
             },
         );
+    }
+
+    /// Saves rotated credentials in the keyring off the controller task
+    /// (R-109), unless the account changes before the write.
+    fn save_refreshed_auth(&self, next: &StoredAuth) {
+        let Some(login) = self.state.account.user.as_ref().map(|u| u.login.clone()) else { return };
+        if self.state.account.memory_only || !self.os_integration {
+            return;
+        }
+        let (key, payload) = (account_key(&login), next.to_keychain_secret());
+        let (lock, live, auth_gen) = (self.keychain_lock.clone(), self.auth_gen_live.clone(), self.auth_gen);
+        tokio::task::spawn_blocking(move || {
+            if keychain::store_kind() == keychain::StoreKind::Keychain {
+                keychain_write_if_current(&lock, &live, auth_gen, || {
+                    if let Err(err) = keychain::save_token(&key, &payload) {
+                        tracing::warn!(error = %gh_rustop_platform::redact::redact(&err), "couldn't save refreshed GitHub credentials to the system keychain");
+                    }
+                });
+            }
+        });
     }
 
     fn drain_refresh_waiters(&mut self, refreshed: bool) {
@@ -701,7 +706,6 @@ impl Engine {
     pub(crate) fn bump_auth_gen(&mut self) {
         self.auth_gen += 1;
         self.auth_gen_live.store(self.auth_gen, Ordering::SeqCst);
-        self.refresh_in_flight = false;
         self.verify_in_flight = false;
         self.drain_refresh_waiters(false);
     }

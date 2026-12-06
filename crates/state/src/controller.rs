@@ -2437,6 +2437,43 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn cancelled_sign_in_keeps_a_refresh_already_in_flight() {
+        use crate::github::StoredAuth;
+
+        let (base, server) = spawn_mock_oauth_server(move |_, _| {
+            ("200 OK", r#"{"access_token":"gho_rotated","expires_in":28800,"refresh_token":"ghr_rotated","refresh_token_expires_in":15897600}"#.into())
+        })
+        .await;
+        let dir = tempfile::tempdir().unwrap();
+        let ctrl = controller(dir.path());
+        on_engine(&ctrl, move |e| {
+            e.api_base = Some(base);
+            e.state.account.user = Some(test_user("octocat"));
+            e.set_auth_for_test(StoredAuth {
+                access_token: "gho_expired".into(),
+                refresh_token: Some("ghr_spent".into()),
+                expires_at: Some(now() - 60),
+                refresh_token_expires_at: Some(now() + 86_400),
+                client_id: Some("Ov23test".into()),
+            });
+            e.refresh_auth(|_, _| {});
+            // Opening and cancelling the sign-in dialog bumps `auth_gen`.
+            e.cancel_sign_in();
+        })
+        .await;
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while on_engine(&ctrl, |e| e.refresh_in_flight).await {
+            assert!(Instant::now() < deadline, "refresh never finished");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let (tok, ref_tok) = on_engine(&ctrl, |e| (e.token.clone(), e.auth.as_ref().and_then(|a| a.refresh_token.clone()))).await;
+        assert_eq!(tok.as_deref(), Some("gho_rotated"));
+        assert_eq!(ref_tok.as_deref(), Some("ghr_rotated"), "the rotated refresh token must replace the spent one");
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn pr_refresh_recovers_from_401_by_refreshing_token_once() {
         use crate::github::StoredAuth;
         use std::sync::atomic::AtomicUsize;
