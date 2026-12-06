@@ -85,6 +85,7 @@ pub struct AppView {
     draft_save_task: Option<Task<()>>,
     restore_nonce: u64,
     last_window_title: String,
+    last_window_active: bool,
     pub syntax: SyntaxCache,
     pub diff_cache: crate::diff::DiffCache,
     /// Multi-line message editor for reword/squash/editor prompts.
@@ -172,7 +173,11 @@ impl AppView {
             }));
         }
         subs.push(cx.observe_window_activation(window, |this: &mut Self, window, _| {
-            this.ctrl.send(Action::WindowFocus(window.is_window_active()));
+            let active = window.is_window_active();
+            if active != this.last_window_active {
+                this.last_window_active = active;
+                this.ctrl.send(Action::WindowFocus(active));
+            }
         }));
         subs.push(cx.observe_window_appearance(window, |this: &mut Self, window, cx| {
             if this.state.settings.appearance.theme == store::settings::Theme::System {
@@ -270,6 +275,7 @@ impl AppView {
             draft_save_task: None,
             restore_nonce: 0,
             last_window_title: String::new(),
+            last_window_active: true,
             syntax: SyntaxCache::default(),
             diff_cache: Default::default(),
             body,
