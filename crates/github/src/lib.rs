@@ -72,6 +72,7 @@ pub struct GitHub {
     download_http: reqwest::Client,
     token: Option<String>,
     api: String,
+    web: String,
     /// Loopback test server origin set only via [`Self::with_api_base`].
     test_origin: Option<String>,
 }
@@ -123,11 +124,39 @@ pub struct DeviceCode {
     pub interval: u64,
 }
 
+/// Access token and optional expiry/refresh metadata returned by GitHub OAuth.
+#[derive(Clone, PartialEq, Eq)]
+pub struct OAuthToken {
+    pub access_token: String,
+    /// Seconds until `access_token` expires, if GitHub issued an expiring token.
+    pub expires_in: Option<u64>,
+    /// Single-use rotated refresh token (`ghr_...`), if issued.
+    pub refresh_token: Option<String>,
+    /// Seconds until `refresh_token` expires, if issued.
+    pub refresh_token_expires_in: Option<u64>,
+}
+
+impl OAuthToken {
+    pub fn plain(access_token: impl Into<String>) -> Self {
+        Self { access_token: access_token.into(), expires_in: None, refresh_token: None, refresh_token_expires_in: None }
+    }
+}
+
+impl std::fmt::Debug for OAuthToken {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("OAuthToken")
+            .field("expires_in", &self.expires_in)
+            .field("has_refresh_token", &self.refresh_token.is_some())
+            .field("refresh_token_expires_in", &self.refresh_token_expires_in)
+            .finish()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DevicePoll {
     Pending,
     SlowDown(u64),
-    Token(String),
+    Token(OAuthToken),
     Expired,
     Denied,
     Error(String),
@@ -400,12 +429,14 @@ impl GitHub {
             }))
             .build()
             .expect("http client");
-        Self { http, download_http: build_download_client(None), token, api: API.into(), test_origin: None }
+        Self { http, download_http: build_download_client(None), token, api: API.into(), web: WEB.into(), test_origin: None }
     }
 
     /// For tests against a local server.
     pub fn with_api_base(mut self, base: &str) -> Self {
-        self.api = base.trim_end_matches('/').to_string();
+        let base = base.trim_end_matches('/').to_string();
+        self.api = base.clone();
+        self.web = base;
         self.test_origin = loopback_origin(&self.api);
         self.download_http = build_download_client(self.test_origin.clone());
         self
@@ -444,7 +475,7 @@ impl GitHub {
     pub async fn device_flow_start(&self, client_id: &str) -> Result<DeviceCode> {
         let resp = self
             .http
-            .post(format!("{WEB}/login/device/code"))
+            .post(format!("{}/login/device/code", self.web))
             .header(header::ACCEPT, "application/json")
             .json(&json!({ "client_id": client_id, "scope": SCOPES }))
             .send()
@@ -458,7 +489,7 @@ impl GitHub {
     pub async fn device_flow_poll(&self, client_id: &str, device_code: &str) -> Result<DevicePoll> {
         let resp = self
             .http
-            .post(format!("{WEB}/login/oauth/access_token"))
+            .post(format!("{}/login/oauth/access_token", self.web))
             .header(header::ACCEPT, "application/json")
             .json(&json!({
                 "client_id": client_id,
@@ -470,6 +501,38 @@ impl GitHub {
             .map_err(net)?;
         let v: Value = Self::check(resp).await?.json().await.map_err(net)?;
         Ok(parse_device_poll(&v))
+    }
+
+    /// Exchanges a Device Flow refresh token (`ghr_...`) for a fresh access
+    /// token (and rotated refresh token). `client_secret` is omitted for
+    /// tokens originally issued via the OAuth Device Flow.
+    pub async fn refresh_access_token(&self, client_id: &str, refresh_token: &str) -> Result<OAuthToken> {
+        let resp = self
+            .http
+            .post(format!("{}/login/oauth/access_token", self.web))
+            .header(header::ACCEPT, "application/json")
+            .json(&json!({
+                "client_id": client_id,
+                "grant_type": "refresh_token",
+                "refresh_token": refresh_token,
+            }))
+            .send()
+            .await
+            .map_err(net)?;
+        let status = resp.status();
+        if status.is_success() {
+            let v: Value = resp.json().await.map_err(net)?;
+            return parse_refresh_token(&v, status.as_u16());
+        }
+        let headers = resp.headers().clone();
+        let body = resp.text().await.unwrap_or_default();
+        if status == StatusCode::BAD_REQUEST
+            && let Ok(v) = serde_json::from_str::<Value>(&body)
+            && v["error"].is_string()
+        {
+            return parse_refresh_token(&v, status.as_u16());
+        }
+        Err(classify(status, &headers, &body))
     }
 
     /// Checks a token (Device Flow or a pasted PAT) with `GET /user`.
@@ -933,9 +996,19 @@ pub fn parse_device_code(v: &Value, status: u16) -> Result<DeviceCode> {
     serde_json::from_value(v.clone()).map_err(|e| ApiError::Network(format!("unexpected device code response: {e}")))
 }
 
+pub fn parse_oauth_token(v: &Value) -> Option<OAuthToken> {
+    let access_token = v["access_token"].as_str().filter(|s| !s.is_empty())?.to_string();
+    Some(OAuthToken {
+        access_token,
+        expires_in: v["expires_in"].as_u64(),
+        refresh_token: v["refresh_token"].as_str().filter(|s| !s.is_empty()).map(str::to_string),
+        refresh_token_expires_in: v["refresh_token_expires_in"].as_u64(),
+    })
+}
+
 pub fn parse_device_poll(v: &Value) -> DevicePoll {
-    if let Some(t) = v["access_token"].as_str() {
-        return DevicePoll::Token(t.to_string());
+    if let Some(tok) = parse_oauth_token(v) {
+        return DevicePoll::Token(tok);
     }
     match v["error"].as_str() {
         Some("authorization_pending") => DevicePoll::Pending,
@@ -947,6 +1020,24 @@ pub fn parse_device_poll(v: &Value) -> DevicePoll {
             DevicePoll::Error(desc.to_string())
         }
         None => DevicePoll::Error("Unexpected response from GitHub while checking sign-in.".into()),
+    }
+}
+
+pub fn parse_refresh_token(v: &Value, status: u16) -> Result<OAuthToken> {
+    if let Some(tok) = parse_oauth_token(v) {
+        return Ok(tok);
+    }
+    match v["error"].as_str() {
+        Some("bad_refresh_token" | "invalid_grant" | "expired_token" | "access_denied") => Err(ApiError::Unauthorized),
+        Some("slow_down") => {
+            let wait = v["interval"].as_u64().unwrap_or(10);
+            Err(ApiError::RateLimited { reset_at: unix_now().saturating_add(i64::try_from(wait).unwrap_or(10)) })
+        }
+        Some(err) => {
+            let desc = v["error_description"].as_str().filter(|s| !s.is_empty()).unwrap_or(err);
+            Err(ApiError::Other { status, message: desc.to_string() })
+        }
+        None => Err(ApiError::Other { status, message: "Unexpected response from GitHub while refreshing sign-in.".into() }),
     }
 }
 
@@ -1383,13 +1474,100 @@ mod tests {
     fn device_poll() {
         assert_eq!(parse_device_poll(&json!({"error": "authorization_pending"})), DevicePoll::Pending);
         assert_eq!(parse_device_poll(&json!({"error": "slow_down", "interval": 15})), DevicePoll::SlowDown(15));
-        assert_eq!(parse_device_poll(&json!({"access_token": "gho_x"})), DevicePoll::Token("gho_x".into()));
+        assert_eq!(parse_device_poll(&json!({"access_token": "gho_x"})), DevicePoll::Token(OAuthToken::plain("gho_x")));
+        assert_eq!(
+            parse_device_poll(&json!({
+                "access_token": "gho_new",
+                "expires_in": 28800,
+                "refresh_token": "ghr_rot",
+                "refresh_token_expires_in": 15897600
+            })),
+            DevicePoll::Token(OAuthToken {
+                access_token: "gho_new".into(),
+                expires_in: Some(28800),
+                refresh_token: Some("ghr_rot".into()),
+                refresh_token_expires_in: Some(15897600),
+            })
+        );
         assert_eq!(
             parse_device_poll(&json!({"error": "incorrect_client_credentials", "error_description": "The client_id is invalid."})),
             DevicePoll::Error("The client_id is invalid.".into())
         );
         let err = parse_device_code(&json!({"error": "device_flow_disabled", "error_description": "Device flow is not enabled."}), 200).unwrap_err();
         assert!(matches!(err, ApiError::Other { status: 200, message } if message.contains("Device flow is not enabled")));
+    }
+
+    #[test]
+    fn refresh_token_parsing_and_redacted_debug() {
+        let tok = parse_refresh_token(
+            &json!({
+                "access_token": "gho_secret_access_1234",
+                "expires_in": 28800,
+                "refresh_token": "ghr_secret_refresh_5678",
+                "refresh_token_expires_in": 15897600
+            }),
+            200,
+        )
+        .unwrap();
+        assert_eq!(tok.access_token, "gho_secret_access_1234");
+        assert_eq!(tok.refresh_token.as_deref(), Some("ghr_secret_refresh_5678"));
+        let dbg = format!("{tok:?}");
+        assert!(!dbg.contains("gho_secret_access_1234") && !dbg.contains("ghr_secret_refresh_5678"), "{dbg}");
+
+        for err in ["bad_refresh_token", "invalid_grant", "expired_token", "access_denied"] {
+            assert!(matches!(parse_refresh_token(&json!({"error": err}), 200), Err(ApiError::Unauthorized)), "{err}");
+        }
+        assert!(matches!(parse_refresh_token(&json!({"error": "slow_down", "interval": 30}), 200), Err(ApiError::RateLimited { .. })));
+        assert!(matches!(
+            parse_refresh_token(&json!({"error": "server_error", "error_description": "try later"}), 200),
+            Err(ApiError::Other { status: 200, message }) if message == "try later"
+        ));
+    }
+
+    #[tokio::test]
+    async fn refresh_access_token_sends_device_flow_grant_without_secret() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            // 1. Success response with rotated refresh token.
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let mut req = [0u8; 4096];
+            let n = sock.read(&mut req).await.unwrap();
+            let text = String::from_utf8_lossy(&req[..n]);
+            assert!(text.starts_with("POST /login/oauth/access_token "), "{text}");
+            let body = text.split("\r\n\r\n").nth(1).unwrap_or("");
+            let sent: Value = serde_json::from_str(body).unwrap();
+            assert_eq!(sent["client_id"], "Ov23test");
+            assert_eq!(sent["grant_type"], "refresh_token");
+            assert_eq!(sent["refresh_token"], "ghr_old");
+            assert!(sent.get("client_secret").is_none());
+            let payload = r#"{"access_token":"gho_fresh","expires_in":28800,"refresh_token":"ghr_new","refresh_token_expires_in":15897600}"#;
+            let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}", payload.len());
+            sock.write_all(resp.as_bytes()).await.unwrap();
+
+            // 2. HTTP 400 with bad_refresh_token maps to Unauthorized.
+            let (mut sock, _) = listener.accept().await.unwrap();
+            let _ = sock.read(&mut req).await.unwrap();
+            let payload = r#"{"error":"bad_refresh_token","error_description":"The refresh token passed is incorrect or expired."}"#;
+            let resp = format!(
+                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                payload.len()
+            );
+            sock.write_all(resp.as_bytes()).await.unwrap();
+        });
+
+        let gh = GitHub::new(None).with_api_base(&format!("http://{addr}"));
+        let tok = gh.refresh_access_token("Ov23test", "ghr_old").await.unwrap();
+        assert_eq!(tok.access_token, "gho_fresh");
+        assert_eq!(tok.expires_in, Some(28800));
+        assert_eq!(tok.refresh_token.as_deref(), Some("ghr_new"));
+        assert_eq!(tok.refresh_token_expires_in, Some(15897600));
+
+        let err = gh.refresh_access_token("Ov23test", "ghr_bad").await.unwrap_err();
+        assert!(matches!(err, ApiError::Unauthorized));
+
+        server.await.unwrap();
     }
 
     #[test]
