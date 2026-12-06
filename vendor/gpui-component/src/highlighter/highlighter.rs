@@ -12,7 +12,7 @@ use std::{
 };
 use sum_tree::Bias;
 use tree_sitter::{
-    InputEdit, Node, Parser, Point, Query, QueryCursor, QueryMatch, StreamingIterator, Tree,
+    InputEdit, Node, Parser, Query, QueryCursor, QueryMatch, StreamingIterator, Tree,
 };
 
 /// A syntax highlighter that supports incremental parsing, multiline text,
@@ -317,20 +317,18 @@ impl SyntaxHighlighter {
             return;
         }
 
-        let edit = edit.unwrap_or(InputEdit {
-            start_byte: 0,
-            old_end_byte: 0,
-            new_end_byte: text.len(),
-            start_position: Point::new(0, 0),
-            old_end_position: Point::new(0, 0),
-            new_end_position: Point::new(0, 0),
-        });
-
-        let mut old_tree = self
-            .tree
-            .take()
-            .unwrap_or(self.parser.parse("", None).unwrap());
-        old_tree.edit(&edit);
+        let old_tree = match (edit, self.tree.take()) {
+            (Some(edit), Some(mut tree)) => {
+                tree.edit(&edit);
+                Some(tree)
+            }
+            (Some(edit), None) => {
+                let mut tree = self.parser.parse("", None).unwrap();
+                tree.edit(&edit);
+                Some(tree)
+            }
+            (None, _) => None,
+        };
 
         let new_tree = self.parser.parse_with_options(
             &mut move |offset, _| {
@@ -341,7 +339,7 @@ impl SyntaxHighlighter {
                     &chunk[offset - chunk_byte_ix..]
                 }
             },
-            Some(&old_tree),
+            old_tree.as_ref(),
             None,
         );
 
@@ -627,6 +625,143 @@ impl SyntaxHighlighter {
         // println!("--------------------------------");
 
         styles
+    }
+
+    /// Highlight multiple non-overlapping sorted line ranges in a single tree-sitter
+    /// query pass, avoiding per-line `QueryCursor` and capture-name allocations.
+    pub fn styles_for_lines(
+        &self,
+        lines: &[(usize, Range<usize>)],
+        theme: &HighlightTheme,
+        cancelled: &std::sync::atomic::AtomicBool,
+        out: &mut HashMap<usize, Vec<(Range<usize>, HighlightStyle)>>,
+    ) {
+        use std::sync::atomic::Ordering;
+
+        if lines.is_empty() || cancelled.load(Ordering::Relaxed) {
+            return;
+        }
+        let (Some(tree), Some(query)) = (&self.tree, &self.query) else {
+            return;
+        };
+
+        // Pre-resolve capture styles once instead of allocating Strings per node.
+        let capture_styles: Vec<Option<HighlightStyle>> = query
+            .capture_names()
+            .iter()
+            .map(|name| theme.style(name).filter(|s| *s != HighlightStyle::default()))
+            .collect();
+
+        let total_start = lines.first().map(|(_, r)| r.start).unwrap_or(0);
+        let total_end = lines.last().map(|(_, r)| r.end).unwrap_or(0);
+        if total_start >= total_end {
+            return;
+        }
+
+        let source = &self.text;
+        let mut cursor = QueryCursor::new();
+        cursor.set_byte_range(total_start..total_end);
+        let mut matches = cursor.matches(query, tree.root_node(), TextProvider(&source));
+
+        let mut raw: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+        let mut iter_count = 0usize;
+        while let Some(query_match) = matches.next() {
+            iter_count += 1;
+            if iter_count & 255 == 0 && cancelled.load(Ordering::Relaxed) {
+                return;
+            }
+            if let (Some(language_name), Some(content_node), _) =
+                self.injection_for_match(None, query, query_match)
+            {
+                let styles = self.handle_injection(&language_name, content_node);
+                for (node_range, highlight_name) in styles {
+                    if let Some(style) =
+                        theme.style(&highlight_name).filter(|s| *s != HighlightStyle::default())
+                    {
+                        if node_range.start < node_range.end {
+                            raw.push((node_range, style));
+                        }
+                    }
+                }
+                continue;
+            }
+
+            for cap in query_match.captures {
+                let Some(Some(style)) = capture_styles.get(cap.index as usize) else {
+                    continue;
+                };
+                let node = cap.node;
+                let start = node.start_byte();
+                let end = node.end_byte();
+                if start < end {
+                    raw.push((start..end, *style));
+                }
+            }
+        }
+
+        if raw.is_empty() || cancelled.load(Ordering::Relaxed) {
+            return;
+        }
+
+        // Stable sort by start offset preserves capture precedence for overlapping ranges.
+        raw.sort_by_key(|(r, _)| r.start);
+
+        let mut active: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+        let mut line_buf: Vec<(Range<usize>, HighlightStyle)> = Vec::new();
+        let mut idx = 0usize;
+
+        for (step, &(line_idx, ref r)) in lines.iter().enumerate() {
+            if step & 255 == 0 && cancelled.load(Ordering::Relaxed) {
+                return;
+            }
+            if r.is_empty() {
+                continue;
+            }
+
+            active.retain(|(ar, _)| ar.end > r.start);
+            while idx < raw.len() && raw[idx].0.start < r.end {
+                if raw[idx].0.end > r.start {
+                    active.push(raw[idx].clone());
+                }
+                idx += 1;
+            }
+
+            if active.is_empty() {
+                continue;
+            }
+
+            line_buf.clear();
+            for (ar, style) in &active {
+                let s = ar.start.max(r.start);
+                let e = ar.end.min(r.end);
+                if s < e {
+                    line_buf.push((s..e, *style));
+                }
+            }
+            if line_buf.is_empty() {
+                continue;
+            }
+
+            // Fast path when ranges on this line are already non-overlapping and sorted.
+            let non_overlapping = line_buf
+                .windows(2)
+                .all(|w| w[0].0.end <= w[1].0.start);
+            let runs: Vec<(Range<usize>, HighlightStyle)> = if non_overlapping {
+                line_buf
+                    .iter()
+                    .map(|(sr, s)| (sr.start - r.start..sr.end - r.start, *s))
+                    .collect()
+            } else {
+                unique_styles(r, std::mem::take(&mut line_buf))
+                    .into_iter()
+                    .filter(|(sr, s)| *s != HighlightStyle::default() && !sr.is_empty())
+                    .map(|(sr, s)| (sr.start - r.start..sr.end - r.start, s))
+                    .collect()
+            };
+            if !runs.is_empty() {
+                out.insert(line_idx, runs);
+            }
+        }
     }
 }
 

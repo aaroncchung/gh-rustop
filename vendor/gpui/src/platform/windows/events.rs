@@ -29,7 +29,7 @@ pub(crate) const WM_GPUI_GPU_DEVICE_LOST: u32 = WM_USER + 7;
 
 const SIZE_MOVE_LOOP_TIMER_ID: usize = 1;
 pub(crate) const IDLE_TRIM_TIMER_ID: usize = 2;
-pub(crate) const IDLE_TRIM_DELAY_MS: u32 = 1500;
+pub(crate) const IDLE_TRIM_DELAY_MS: u32 = 1000;
 const AUTO_HIDE_TASKBAR_THICKNESS_PX: i32 = 1;
 
 impl WindowsWindowInner {

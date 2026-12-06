@@ -92,6 +92,7 @@ struct DirectXRenderPipelines {
 struct DirectXGlobalElements {
     global_params_buffer: [Option<ID3D11Buffer>; 1],
     sampler: [Option<ID3D11SamplerState>; 1],
+    rasterizer_state: ID3D11RasterizerState,
 }
 
 struct DirectComposition {
@@ -190,6 +191,9 @@ impl DirectXRenderer {
             }],
         )?;
         unsafe {
+            self.devices
+                .device_context
+                .RSSetState(&self.globals.rasterizer_state);
             self.devices.device_context.ClearRenderTargetView(
                 self.resources.render_target_view[0].as_ref().unwrap(),
                 &[0.0; 4],
@@ -212,7 +216,9 @@ impl DirectXRenderer {
 
     pub(crate) fn trim(&mut self) {
         self.resources.path_intermediate = None;
+        self.pipelines.trim(&self.devices.device);
         unsafe {
+            self.devices.device_context.ClearState();
             self.devices.device_context.Flush();
             if let Ok(dxgi_device) = self.devices.device.cast::<IDXGIDevice3>() {
                 dxgi_device.Trim();
@@ -837,6 +843,16 @@ impl DirectXRenderPipelines {
         }
         Ok(self.poly_sprites.as_mut().unwrap())
     }
+
+    fn trim(&mut self, device: &ID3D11Device) {
+        self.shadow_pipeline.shrink_if_oversized(device);
+        self.quad_pipeline.shrink_if_oversized(device);
+        self.underline_pipeline.shrink_if_oversized(device);
+        self.mono_sprites.shrink_if_oversized(device);
+        self.path_rasterization_pipeline = None;
+        self.path_sprite_pipeline = None;
+        self.poly_sprites = None;
+    }
 }
 
 impl DirectComposition {
@@ -895,9 +911,12 @@ impl DirectXGlobalElements {
             [output]
         };
 
+        let rasterizer_state = create_rasterizer_state(device)?;
+
         Ok(Self {
             global_params_buffer,
             sampler,
+            rasterizer_state,
         })
     }
 }
@@ -917,6 +936,7 @@ struct PipelineState<T> {
     fragment: ID3D11PixelShader,
     buffer: ID3D11Buffer,
     buffer_size: usize,
+    initial_buffer_size: usize,
     view: [Option<ID3D11ShaderResourceView>; 1],
     blend_state: ID3D11BlendState,
     _marker: std::marker::PhantomData<T>,
@@ -947,10 +967,25 @@ impl<T> PipelineState<T> {
             fragment,
             buffer,
             buffer_size,
+            initial_buffer_size: buffer_size,
             view,
             blend_state,
             _marker: std::marker::PhantomData,
         })
+    }
+
+    fn shrink_if_oversized(&mut self, device: &ID3D11Device) {
+        if self.buffer_size > self.initial_buffer_size.saturating_mul(2) {
+            if let Ok(buffer) =
+                create_buffer(device, std::mem::size_of::<T>(), self.initial_buffer_size)
+            {
+                if let Ok(view) = create_buffer_view(device, &buffer) {
+                    self.buffer = buffer;
+                    self.view = view;
+                    self.buffer_size = self.initial_buffer_size;
+                }
+            }
+        }
     }
 
     fn update_buffer(
@@ -1244,7 +1279,7 @@ fn set_viewport(
 }
 
 #[inline]
-fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceContext) -> Result<()> {
+fn create_rasterizer_state(device: &ID3D11Device) -> Result<ID3D11RasterizerState> {
     let desc = D3D11_RASTERIZER_DESC {
         FillMode: D3D11_FILL_SOLID,
         CullMode: D3D11_CULL_NONE,
@@ -1257,11 +1292,16 @@ fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceCont
         MultisampleEnable: true.into(),
         AntialiasedLineEnable: false.into(),
     };
-    let rasterizer_state = unsafe {
+    unsafe {
         let mut state = None;
         device.CreateRasterizerState(&desc, Some(&mut state))?;
-        state.unwrap()
-    };
+        Ok(state.unwrap())
+    }
+}
+
+#[inline]
+fn set_rasterizer_state(device: &ID3D11Device, device_context: &ID3D11DeviceContext) -> Result<()> {
+    let rasterizer_state = create_rasterizer_state(device)?;
     unsafe { device_context.RSSetState(&rasterizer_state) };
     Ok(())
 }
