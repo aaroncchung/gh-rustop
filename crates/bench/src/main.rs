@@ -10,6 +10,9 @@
 //!                     [--repo <name>=<path>]... [--dir bench] [--only <scenario,...>]
 //!                     [--out <report.json>] [--save-baseline] [--json] [--strict]
 //! gh-rustop-bench compare <base.json> <cand.json> [--min-pct 3.0] [--max-regression-pct 5.0] [--memory-only] [--json]
+//! gh-rustop-bench ab --base-app <exe> --cand-app <exe> [--base-harness <exe>] [--rounds 3]
+//!                    [--tier micro|gui|full] [--only ...] [--runs N] [--repo n=p]... [--out-dir <dir>]
+//!                    [--min-pct 3.0] [--max-regression-pct 5.0] [--json]
 //! gh-rustop-bench merge <a.json> <b.json>... [--json]
 //! gh-rustop-bench gate <report.json>
 //! gh-rustop-bench table [--dir bench]
@@ -101,6 +104,7 @@ fn main() {
         }
         Some("run") => cmd_run(&args[1..], &dir),
         Some("compare") => cmd_compare(&args[1..]),
+        Some("ab") => cmd_ab(&args[1..]),
         Some("merge") => cmd_merge(&args[1..]),
         Some("gate") => cmd_gate(&args[1..]),
         Some("table") => match write_table(&dir) {
@@ -111,7 +115,7 @@ fn main() {
             }
         },
         _ => {
-            eprintln!("usage: gh-rustop-bench <fixtures|run|compare|merge|gate|table> [options]");
+            eprintln!("usage: gh-rustop-bench <fixtures|run|ab|compare|merge|gate|table> [options]");
             2
         }
     };
@@ -157,6 +161,7 @@ fn cmd_run(args: &[String], dir: &Path) -> i32 {
     let tier = arg_value(args, "--tier").unwrap_or_else(|| if quick { "gui".into() } else { "full".into() });
     let profile = arg_value(args, "--profile").unwrap_or_else(|| if tier == "full" { "release".into() } else { "bench-fast".into() });
     let json_out = has_flag(args, "--json");
+    let quiet = has_flag(args, "--quiet");
     let strict = has_flag(args, "--strict");
     let save_baseline = has_flag(args, "--save-baseline");
     let out_path = arg_value(args, "--out").map(PathBuf::from);
@@ -284,7 +289,7 @@ fn cmd_run(args: &[String], dir: &Path) -> i32 {
 
     if json_out {
         println!("{}", serde_json::to_string_pretty(&report).unwrap_or_default());
-    } else {
+    } else if !quiet {
         compare::print_agent_report(&report);
         for n in &report.notes {
             println!("note: {n}");
@@ -331,6 +336,105 @@ fn cmd_compare(args: &[String]) -> i32 {
         }
     };
     let cmp = compare::compare(&base, &cand, min_pct, max_reg, memory_only);
+    compare::print_compare(&cmp, json_out);
+    if cmp.accepted { 0 } else { 1 }
+}
+
+/// Interleaved A/B comparison. Each round runs the base build then the
+/// candidate (order swapped every round so drift from heat or background load
+/// hits both equally), each as a separate `run` child, and pools their
+/// samples. GUI scenarios use `--base-app` / `--cand-app`; micro scenarios run
+/// inside the harness, so they need `--base-harness` (a harness binary built
+/// from the base code; this binary is the candidate's).
+fn cmd_ab(args: &[String]) -> i32 {
+    let (Some(base_app), Some(cand_app)) = (arg_value(args, "--base-app"), arg_value(args, "--cand-app")) else {
+        eprintln!("usage: gh-rustop-bench ab --base-app <exe> --cand-app <exe> [--base-harness <exe>] [--rounds 3] [--tier gui] [--only ...]");
+        return 2;
+    };
+    let tier = arg_value(args, "--tier").unwrap_or_else(|| "gui".into());
+    let rounds = arg_value(args, "--rounds").and_then(|v| v.parse::<usize>().ok()).unwrap_or(3).max(1);
+    let min_pct = arg_value(args, "--min-pct").and_then(|v| v.parse::<f64>().ok()).unwrap_or(3.0);
+    let max_reg = arg_value(args, "--max-regression-pct").and_then(|v| v.parse::<f64>().ok()).unwrap_or(5.0);
+    let json_out = has_flag(args, "--json");
+    let sel = match scenarios::Selection::parse(&arg_values(args, "--only")) {
+        Ok(s) => s,
+        Err(e) => {
+            eprintln!("error: {e}");
+            return 2;
+        }
+    };
+    let Ok(self_exe) = std::env::current_exe() else {
+        eprintln!("error: can't locate this harness binary");
+        return 1;
+    };
+    let base_harness = arg_value(args, "--base-harness").map(PathBuf::from);
+    if base_harness.is_none() && sel.wants_any(scenarios::MICRO) {
+        eprintln!(
+            "note: micro scenarios run inside the harness; without --base-harness both sides use this harness, so their deltas are noise. Use --only to pick GUI scenarios, or pass --base-harness."
+        );
+    }
+    let out_dir = match arg_value(args, "--out-dir").map(PathBuf::from) {
+        Some(d) => d,
+        None => match tempfile::tempdir() {
+            Ok(t) => t.keep(),
+            Err(e) => {
+                eprintln!("error: {e}");
+                return 1;
+            }
+        },
+    };
+    if let Err(e) = std::fs::create_dir_all(&out_dir) {
+        eprintln!("error: {e}");
+        return 1;
+    }
+    // Flags forwarded unchanged to each `run` child.
+    let mut forwarded: Vec<String> = vec!["--tier".into(), tier.clone()];
+    for flag in ["--only", "--repo", "--runs", "--dir", "--profile"] {
+        for v in arg_values(args, flag) {
+            forwarded.push(flag.into());
+            forwarded.push(v);
+        }
+    }
+
+    let mut base: Option<EvalReport> = None;
+    let mut cand: Option<EvalReport> = None;
+    for round in 0..rounds {
+        let order = if round % 2 == 0 { [false, true] } else { [true, false] };
+        for is_cand in order {
+            let (side, harness, app) = if is_cand { ("cand", self_exe.clone(), &cand_app) } else { ("base", base_harness.clone().unwrap_or_else(|| self_exe.clone()), &base_app) };
+            let out = out_dir.join(format!("{side}-{round}.json"));
+            eprintln!("ab round {}/{rounds}: {side}", round + 1);
+            let status = Command::new(&harness).arg("run").args(&forwarded).arg("--app").arg(app).arg("--out").arg(&out).arg("--quiet").status();
+            // Exit 3 (failed invariants) still wrote a report; compare vetoes it.
+            if !matches!(status.as_ref().map(|s| s.code()), Ok(Some(0 | 1 | 3))) {
+                eprintln!("error: {side} run {round} failed: {status:?}");
+                return 1;
+            }
+            let rep = match load_report(&out) {
+                Ok(r) => r,
+                Err(e) => {
+                    eprintln!("error: {e}");
+                    return 1;
+                }
+            };
+            let acc = if is_cand { &mut cand } else { &mut base };
+            match acc {
+                Some(a) => a.absorb(rep),
+                None => *acc = Some(rep),
+            }
+        }
+    }
+    let (Some(mut base), Some(mut cand)) = (base, cand) else { return 1 };
+    base.finalize_score();
+    cand.finalize_score();
+    for (side, rep) in [("base", &base), ("cand", &cand)] {
+        let p = out_dir.join(format!("{side}-pooled.json"));
+        if let Err(e) = serde_json::to_string_pretty(rep).map_err(|e| e.to_string()).and_then(|s| std::fs::write(&p, s).map_err(|e| e.to_string())) {
+            eprintln!("error writing {}: {e}", p.display());
+        }
+    }
+    eprintln!("pooled reports in {}", out_dir.display());
+    let cmp = compare::compare(&base, &cand, min_pct, max_reg, false);
     compare::print_compare(&cmp, json_out);
     if cmp.accepted { 0 } else { 1 }
 }

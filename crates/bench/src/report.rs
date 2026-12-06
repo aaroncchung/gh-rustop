@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::stats::{MetricCategory, MetricSummary, MetricUnit, spec_budget};
+use crate::stats::{GateStat, MetricCategory, MetricSummary, MetricUnit, spec_budget};
 use crate::sys::{HostInfo, MemoryBreakdown, WindowResourceSummary};
 
 pub const SCHEMA_VERSION: u32 = 2;
@@ -242,6 +242,39 @@ impl EvalReport {
         };
     }
 
+    /// Pools another run of the same build into this one (`ab` rounds):
+    /// metric samples are concatenated and re-summarised, so even
+    /// single-reading metrics get one sample per round. Allocation stats,
+    /// resources and startup phases keep the first round's values.
+    pub fn absorb(&mut self, other: EvalReport) {
+        for (k, m) in other.metrics {
+            let Some(acc) = self.metrics.get_mut(&k) else {
+                self.metrics.insert(k, m);
+                continue;
+            };
+            let mut samples = std::mem::take(&mut acc.samples);
+            samples.extend(m.samples);
+            let mut pooled = MetricSummary::from_samples(samples, acc.unit, acc.category, acc.budget, acc.alloc.take().or(m.alloc));
+            if acc.gate_stat == GateStat::P95 {
+                pooled = pooled.gated_p95();
+            }
+            pooled.scenario = acc.scenario.take().or(m.scenario);
+            *acc = pooled;
+        }
+        self.invariants.extend(other.invariants);
+        self.notes.extend(other.notes);
+        for (name, info) in other.scenarios {
+            self.scenarios
+                .entry(name)
+                .and_modify(|e| {
+                    e.ok &= info.ok;
+                    e.secs += info.secs;
+                    e.error = e.error.take().or_else(|| info.error.clone());
+                })
+                .or_insert(info);
+        }
+    }
+
     /// Flat map of each metric's gated value (used for `bench/README.md` tables).
     pub fn flat_medians(&self) -> BTreeMap<String, f64> {
         self.metrics.iter().map(|(k, v)| (k.clone(), v.value())).collect()
@@ -310,5 +343,23 @@ fn infer_unit_cat(key: &str) -> (MetricUnit, MetricCategory) {
         (MetricUnit::Count, MetricCategory::Resource)
     } else {
         (MetricUnit::Ms, MetricCategory::Latency)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn absorb_pools_samples_and_keeps_p95_gate() {
+        let mut a = EvalReport::new("linux".into(), "bench-fast".into(), "gui".into(), String::new(), HostInfo::default());
+        a.record_metric("P1.first_start_ms", MetricSummary::single(100.0, MetricUnit::Ms, MetricCategory::Latency, Some(600.0)));
+        a.record_metric("P9.x_p95_ms", MetricSummary::from_samples(vec![5.0, 6.0], MetricUnit::Ms, MetricCategory::Latency, Some(16.67), None).gated_p95());
+        let mut b = a.clone();
+        b.metrics.get_mut("P1.first_start_ms").unwrap().samples = vec![110.0];
+        a.absorb(b);
+        assert_eq!(a.metrics["P1.first_start_ms"].samples.len(), 2);
+        assert_eq!(a.metrics["P9.x_p95_ms"].samples.len(), 4);
+        assert_eq!(a.metrics["P9.x_p95_ms"].gate_stat, GateStat::P95);
     }
 }

@@ -6,6 +6,7 @@
 //!   cross-OS performance & resource eval.
 //! - `eval-compare <base.json> <cand.json> [--min-pct 3.0] [--max-regression-pct 5.0] [--memory-only] [--json]`:
 //!   statistical baseline-vs-candidate comparison with regression veto.
+//! - `eval-ab --base-app <exe> --cand-app <exe> [--rounds 3] [--only ...]`: interleaved A/B comparison.
 //! - `eval-merge <a.json> <b.json>... [--json]`: side-by-side cross-OS scorecard.
 //! - `eval-gate <report.json>`: checks SPEC §3 budgets & invariants.
 //! - `bench [--quick] [--repo name=path]...`: legacy alias for `eval --save-baseline`.
@@ -104,6 +105,11 @@ fn main() -> ExitCode {
             c.args(["run", "--profile", "bench-fast", "-p", "gh-rustop-bench", "--", "compare"]).args(&rest);
             run_code(c)
         }
+        Some("eval-ab") => {
+            let mut c = cargo();
+            c.args(["run", "--profile", "bench-fast", "-p", "gh-rustop-bench", "--", "ab"]).args(&rest);
+            run_code(c)
+        }
         Some("eval-merge") => {
             let mut c = cargo();
             c.args(["run", "--profile", "bench-fast", "-p", "gh-rustop-bench", "--", "merge"]).args(&rest);
@@ -125,7 +131,7 @@ fn main() -> ExitCode {
             run_code(c)
         }
         _ => {
-            eprintln!("usage: cargo xtask <eval|eval-compare|eval-merge|eval-gate|bench|fixtures|bench-table> [options]");
+            eprintln!("usage: cargo xtask <eval|eval-ab|eval-compare|eval-merge|eval-gate|bench|fixtures|bench-table> [options]");
             2
         }
     };

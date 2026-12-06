@@ -18,6 +18,9 @@ cargo xtask eval --tier gui --only P9,P10 --out /tmp/cand.json
 # Agent-loop statistical comparison (Mann-Whitney U + IQR separation + regression veto)
 cargo xtask eval-compare /tmp/base.json /tmp/cand.json
 
+# Interleaved A/B: base and candidate builds alternate each round, samples are pooled
+cargo xtask eval-ab --base-app /tmp/base/gh-rustop --cand-app target/bench-fast/gh-rustop --only P9 --rounds 3
+
 # Side-by-side Ubuntu + Windows scorecard
 cargo xtask eval-merge /tmp/ubuntu.json /tmp/windows.json
 
@@ -31,6 +34,8 @@ cargo xtask bench-table
 ```
 
 Scenarios: micro `status`, `history`, `diff`, `refs`, `state`; GUI `size`, `startup`, `idle`, `switch`, `focus`, `diff_ui`, `changes_ui`, `busy`, `recovery`, `leak`. `--only recovery` also runs `busy` and `idle`, which it depends on. Interactive scenarios always open every repo so state matches an unfiltered run, but compare a filtered run only with runs that used the same filter (`compare` warns otherwise).
+
+Prefer `eval-ab` over comparing against an old report: both builds run on the same machine, minutes apart, in alternating order, so thermal and background drift cancel, and every metric gets at least one sample per round. Copy the base binary aside before editing (`cp target/bench-fast/gh-rustop /tmp/base/`). Micro scenarios run inside the harness, so A/B them with `--base-harness` (a copy of `target/bench-fast/gh-rustop-bench` from the base code); otherwise restrict `--only` to GUI scenarios. Pooled reports and each round's report land in `--out-dir` (a temp dir by default).
 
 For repeat runs, build the app with `cargo build --release -p gh-rustop --features bench` and add `--no-build` to the full eval while the binary matches the source. Record build and eval time separately. The Windows full eval took about four minutes with the binaries and fixtures ready.
 
