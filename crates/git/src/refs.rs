@@ -94,80 +94,6 @@ pub fn ahead_behind(repo: &gix::Repository, a: ObjectId, b: ObjectId) -> Result<
     Ok((count(a, b)?, count(b, a)?))
 }
 
-/// Local and remote branches with upstream and ahead/behind information.
-pub fn branches(paths: &RepoPaths) -> Result<Vec<Branch>, GitError> {
-    let repo = paths.open_gix()?;
-    let mut out = Vec::new();
-    let refs = repo.references().map_err(gerr)?;
-    for r in refs.local_branches().map_err(gerr)? {
-        let mut r = r.map_err(gerr)?;
-        let full = r.name().as_bstr().to_str_lossy().into_owned();
-        let short = r.name().shorten().to_str_lossy().into_owned();
-        let Ok(id) = r.peel_to_id() else { continue };
-        let oid = id.detach();
-        let (mut upstream, mut up_remote, mut up_branch) = (None, None, None);
-        if let Some(Ok(track)) = repo.branch_remote_tracking_ref_name(r.name(), gix::remote::Direction::Fetch) {
-            upstream = Some(track.as_bstr().to_str_lossy().into_owned());
-        }
-        if let Some(Ok(merge)) = repo.branch_remote_ref_name(r.name(), gix::remote::Direction::Fetch) {
-            up_branch = Some(merge.shorten().to_str_lossy().into_owned());
-        }
-        if let Some(remote) = repo.branch_remote_name(r.name().shorten(), gix::remote::Direction::Fetch) {
-            up_remote = Some(remote.as_bstr().to_str_lossy().into_owned());
-        }
-        let (mut ahead, mut behind) = (0, 0);
-        if let Some(u) = &upstream {
-            if let Ok(mut ur) = repo.find_reference(u.as_str()) {
-                if let Ok(uid) = ur.peel_to_id() {
-                    (ahead, behind) = ahead_behind(&repo, oid, uid.detach()).unwrap_or((0, 0));
-                }
-            } else {
-                // Upstream configured but the remote branch is gone.
-                upstream = None;
-            }
-        }
-        let (tip_time, tip_summary) = tip_info(&repo, oid);
-        out.push(Branch {
-            name: short,
-            full_name: full,
-            oid: oid.to_string(),
-            is_remote: false,
-            upstream,
-            upstream_remote: up_remote,
-            upstream_branch: up_branch,
-            ahead,
-            behind,
-            tip_time,
-            tip_summary,
-        });
-    }
-    for r in refs.remote_branches().map_err(gerr)? {
-        let mut r = r.map_err(gerr)?;
-        let full = r.name().as_bstr().to_str_lossy().into_owned();
-        if full.ends_with("/HEAD") {
-            continue;
-        }
-        let short = r.name().shorten().to_str_lossy().into_owned();
-        let Ok(id) = r.peel_to_id() else { continue };
-        let oid = id.detach();
-        let (tip_time, tip_summary) = tip_info(&repo, oid);
-        out.push(Branch {
-            name: short,
-            full_name: full,
-            oid: oid.to_string(),
-            is_remote: true,
-            upstream: None,
-            upstream_remote: None,
-            upstream_branch: None,
-            ahead: 0,
-            behind: 0,
-            tip_time,
-            tip_summary,
-        });
-    }
-    Ok(out)
-}
-
 fn tip_info(repo: &gix::Repository, oid: ObjectId) -> (i64, String) {
     match repo.find_commit(oid) {
         Ok(c) => {
@@ -233,22 +159,6 @@ pub struct Tag {
     pub oid: String,
 }
 
-pub fn tags(paths: &RepoPaths) -> Result<Vec<Tag>, GitError> {
-    let repo = paths.open_gix()?;
-    let refs = repo.references().map_err(gerr)?;
-    let mut v = Vec::new();
-    for r in refs.tags().map_err(gerr)? {
-        let Ok(mut r) = r else { continue };
-        let name = r.name().shorten().to_str_lossy().into_owned();
-        let oid = r.try_id().map(|id| id.detach().to_string());
-        if let Ok(id) = r.peel_to_id() {
-            let target = id.detach().to_string();
-            v.push(Tag { name, oid: oid.unwrap_or_else(|| target.clone()), target });
-        }
-    }
-    Ok(v)
-}
-
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Remote {
     pub name: String,
@@ -257,17 +167,7 @@ pub struct Remote {
 }
 
 pub fn remotes(paths: &RepoPaths) -> Result<Vec<Remote>, GitError> {
-    let repo = paths.open_gix()?;
-    let mut out = Vec::new();
-    for name in repo.remote_names() {
-        let n = name.to_str_lossy().into_owned();
-        if let Ok(r) = repo.find_remote(gix::bstr::BStr::new(name.as_slice())) {
-            let fetch_url = r.url(gix::remote::Direction::Fetch).map(|u| u.to_bstring().to_str_lossy().into_owned());
-            let push_url = r.url(gix::remote::Direction::Push).map(|u| u.to_bstring().to_str_lossy().into_owned());
-            out.push(Remote { name: n, fetch_url, push_url });
-        }
-    }
-    Ok(out)
+    Ok(remotes_of(&paths.open_gix()?))
 }
 
 /// Resolves any revision to a full object id.

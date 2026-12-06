@@ -86,9 +86,8 @@ opt-level = 2
 # xattr 0.2.3 (pulled in by gpui 0.2.2) uses libc::ENOATTR, which current libc no
 # longer defines on Linux. vendor/xattr is 0.2.3 with that one constant fixed.
 xattr = { path = "vendor/xattr" }
-# gpui 0.2.2 patched for demand-driven Windows VSync, lazy MSAA path textures,
-# double-buffered flip-model swapchain, single D3D11 device init, and DXGI trim.
-gpui = { path = "vendor/gpui" }
-# gpui-component 0.5.1 patched so BlinkCursor stops on blur/window deactivation
-# and does not start when set_value updates an unfocused input.
-gpui-component = { path = "vendor/gpui-component" }
+# gpui 0.2.2 and gpui-component 0.5.1 with idle CPU/memory patches (demand-driven
+# Windows VSync, DXGI trim, cursor blink stops on blur, ...). The repo's first
+# commit is the unmodified crates.io source; the rest are the patches.
+gpui = { git = "https://github.com/aaroncchung/gpui-patched", rev = "3ca694a" }
+gpui-component = { git = "https://github.com/aaroncchung/gpui-patched", rev = "3ca694a" }

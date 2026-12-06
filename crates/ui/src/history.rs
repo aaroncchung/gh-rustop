@@ -255,8 +255,11 @@ impl AppView {
             let o = oid.to_string();
             let (prev, next, multi_list, is_github) = view
                 .read_with(cx, |v, _| {
-                    let prev = if i > 0 { v.row_data(i - 1).map(|r| r.oid.to_string()) } else { None };
-                    let next = v.row_data(i + 1).map(|r| r.oid.to_string());
+                    // The list may have changed since this row was drawn: only
+                    // offer neighbours while row `i` is still this commit.
+                    let same = v.row_data(i).is_some_and(|r| r.oid == oid);
+                    let prev = if same && i > 0 { v.row_data(i - 1).map(|r| r.oid.to_string()) } else { None };
+                    let next = if same { v.row_data(i + 1).map(|r| r.oid.to_string()) } else { None };
                     let multi_list: Vec<String> =
                         v.repo().and_then(|r| r.history.as_ref()).map(|h| h.multi.iter().map(|x| x.to_string()).collect()).unwrap_or_default();
                     let is_github = v.repo().is_some_and(|r| r.is_github);

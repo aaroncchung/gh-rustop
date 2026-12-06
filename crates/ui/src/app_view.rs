@@ -496,16 +496,21 @@ impl AppView {
     fn schedule_draft_save(&mut self, cx: &mut Context<Self>) {
         // Debounced with a single replaceable timer: typing N chars schedules
         // at most one pending timer instead of N detached timers.
+        let key = self.draft_key.clone();
         self.draft_save_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(500)).await;
             let _ = this.update(cx, |v, cx| {
                 v.draft_save_task = None;
+                // The fields hold the draft of `key`: never save them into a
+                // repo or branch selected since (its draft isn't loaded yet).
+                let Some(r) = v.state.repo.as_ref() else { return };
+                if key.is_none() || v.draft_key != key || key != Some((r.id, r.current_branch().unwrap_or("").to_string())) {
+                    return;
+                }
                 let s = v.summary.read(cx).value().to_string();
                 let d = v.description.read(cx).value().to_string();
-                if let Some(r) = v.state.repo.as_ref() {
-                    if r.draft == (s.clone(), d.clone()) {
-                        return;
-                    }
+                if r.draft == (s.clone(), d.clone()) {
+                    return;
                 }
                 v.send(Action::SaveDraft { summary: s, description: d });
             });
