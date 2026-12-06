@@ -895,6 +895,11 @@ impl Engine {
             SelectFile(p) => self.select_file(p),
             SetFileChecked { path, checked } => self.set_file_checked(&path, checked),
             SetAllChecked(c) => self.set_all_checked(c),
+            SetFilesChecked { paths, checked } => {
+                for p in &paths {
+                    self.set_file_checked(p, checked);
+                }
+            }
             SetLinesSelected { path, lines, on, fingerprint } => self.set_lines_selected(&path, &lines, on, fingerprint),
             LoadLargeDiff => self.load_large_diff(),
             DiscardFiles(p) => self.discard_files(p, true),

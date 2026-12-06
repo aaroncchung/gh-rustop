@@ -264,7 +264,9 @@ pub struct CompareState {
     /// were computed for, so both describe the same pair (R-162).
     pub head_oid: String,
     pub other_oid: String,
+    /// Commits on `branch` that HEAD doesn't have (what a merge brings in).
     pub ahead: Arc<Vec<ObjectId>>,
+    /// Commits on HEAD that `branch` doesn't have.
     pub behind: Arc<Vec<ObjectId>>,
     pub preview: Option<MergePreview>,
 }

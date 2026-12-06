@@ -1,5 +1,5 @@
-//! The History tab (F6): a virtualised commit list over the streaming walk,
-//! search, commit details with files and diff, compare, and the commit
+//! The History panel (F6): a virtualised commit list over the streaming
+//! walk, search, commit details with files and diff, and the commit
 //! context menu (branch, tag, revert, reset, reword, squash, reorder,
 //! cherry-pick).
 
@@ -7,19 +7,19 @@ use gh_rustop_state::Action;
 use gh_rustop_state::git::ObjectId;
 use gh_rustop_state::git::history::PAGE_SIZE;
 use gh_rustop_state::git::refs::RefLabelKind;
-use gh_rustop_state::*;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::Input;
 use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
-use gpui_component::resizable::{h_resizable, resizable_panel, v_resizable};
-use gpui_component::{ActiveTheme, Disableable, Sizable, h_flex, v_flex};
+use gpui_component::resizable::{resizable_panel, v_resizable};
+use gpui_component::{ActiveTheme, Sizable, h_flex, v_flex};
 
 use crate::app_view::{AppView, on_menu};
 use crate::dialogs::Modal;
 use crate::diff::DiffSource;
 use crate::keymap::CTX_LIST;
+use crate::kit::{self, Ico, icon};
+use crate::shell::Panel;
 use crate::util;
 
 /// One visible row of the list (plain history or search results).
@@ -121,74 +121,45 @@ impl AppView {
         }
     }
 
-    pub fn render_history_tab(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    pub fn render_history_side(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         if self.repo().is_some_and(|r| r.history.is_none() && r.format_problem.is_none()) {
             self.send(Action::LoadHistoryPage(0));
         }
-        let t = cx.theme().clone();
-        let compare = self.repo().and_then(|r| r.compare.clone());
-        let left = v_flex()
+        let p = self.palette(cx);
+        let m = self.metrics();
+        let header = kit::panel_header("History", p, m).child(
+            kit::icon_button("compare", Ico::GitCompare, self.tip("Compare with a branch"))
+                .on_click(cx.listener(|this, _, _, cx| this.select_panel(Panel::Branches, cx))),
+        );
+        v_flex()
             .size_full()
+            .child(header)
             .child(
-                h_flex().p_2().gap_2().border_b_1().border_color(t.border).child(div().flex_1().child(Input::new(&self.history_search))).child(
-                    Button::new("compare")
-                        .ghost()
-                        .xsmall()
-                        .label("Compare…")
-                        .on_click(cx.listener(|this, _, w, cx| this.open_modal(Modal::Branches(crate::dialogs::BranchMode::Compare), w, cx))),
-                ),
+                h_flex()
+                    .flex_none()
+                    .px_2()
+                    .py_1p5()
+                    .border_b_1()
+                    .border_color(p.border)
+                    .child(Input::new(&self.history_search).small().prefix(icon(Ico::Search).size(px(13.)).text_color(p.faint))),
             )
-            .when_some(compare, |el, c| el.child(self.render_compare(&c, cx)))
-            .child(self.render_commit_list(window, cx));
-        let right = self.render_commit_detail(window, cx);
-        h_resizable("history-split")
-            .child(resizable_panel().size(px(360.)).size_range(px(240.)..px(720.)).child(left))
-            .child(resizable_panel().child(div().size_full().border_l_1().border_color(cx.theme().border).child(right)))
+            .child(self.render_commit_list(window, cx))
+            .children(self.render_undo_bar(cx))
+            .into_any_element()
     }
 
-    fn render_compare(&self, c: &CompareState, cx: &mut Context<Self>) -> impl IntoElement {
-        let t = cx.theme().clone();
-        let branch = c.branch.clone();
-        let b2 = branch.clone();
-        let cur = self.repo().and_then(|r| r.current_branch()).unwrap_or("current").to_string();
-        let preview = match &c.preview {
-            None => "Checking whether it merges cleanly…".to_string(),
-            Some(p) => p.summary(),
-        };
-        v_flex()
-            .p_2()
-            .gap_1()
-            .border_b_1()
-            .border_color(t.border)
-            .bg(t.secondary)
-            .text_sm()
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(div().flex_1().child(format!("{cur} vs {branch}")))
-                    .child(Button::new("compare-close").ghost().xsmall().label("✕").on_click(cx.listener(|this, _, _, _| this.send(Action::Compare(None))))),
-            )
-            .child(div().text_xs().text_color(t.muted_foreground).child(format!("{} behind · {} ahead · {}", c.behind.len(), c.ahead.len(), preview)))
-            .child(
-                h_flex()
-                    .gap_2()
-                    .child(
-                        Button::new("compare-merge")
-                            .xsmall()
-                            .primary()
-                            .label(format!("Merge {branch} into {cur}"))
-                            .disabled(c.behind.is_empty())
-                            .on_click(cx.listener(move |this, _, _, _| this.send(Action::MergeBranch { branch: b2.clone(), squash: false }))),
-                    )
-                    .children(c.behind.iter().take(1).map(|_| div())),
-            )
+    fn history_row_h(&self) -> Pixels {
+        self.metrics().row + px(4.)
     }
 
     fn render_commit_list(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = self.palette(cx);
+        let m = self.metrics();
         let (n, more) = self.history_rows();
         let count = n + usize::from(more);
         let err = self.repo().and_then(|r| r.history.as_ref()).and_then(|h| h.walk.error());
         let searching = self.repo().and_then(|r| r.history.as_ref()).is_some_and(|h| h.search.is_some());
+        let row_h = self.history_row_h();
         let list = uniform_list(
             "history-list",
             count,
@@ -203,12 +174,12 @@ impl AppView {
                             }
                             return div()
                                 .id(("hist-loading", i))
-                                .h(px(44.))
+                                .h(row_h)
                                 .px_3()
                                 .flex()
                                 .items_center()
-                                .text_sm()
-                                .text_color(cx.theme().muted_foreground)
+                                .text_size(m.small)
+                                .text_color(p.muted)
                                 .child(if searching { "Searching…" } else { "Loading…" })
                                 .into_any_element();
                         }
@@ -216,7 +187,7 @@ impl AppView {
                             Some(row) => this.render_commit_row(i, row, cx),
                             None => {
                                 this.request_page_for(i);
-                                div().id(("hist-pending", i)).h(px(44.)).into_any_element()
+                                div().id(("hist-pending", i)).h(row_h).into_any_element()
                             }
                         }
                     })
@@ -232,16 +203,14 @@ impl AppView {
             .flex_1()
             .min_h_0()
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, _| this.list_focus.focus(window)))
-            .when_some(err, |el, e| el.child(div().p_2().text_sm().text_color(cx.theme().danger).child(e)))
-            .when(n == 0 && !more, |el| {
-                el.child(div().p_3().text_sm().text_color(cx.theme().muted_foreground).child(if searching { "No commits match." } else { "No commits yet." }))
-            })
-            .child(list)
+            .when_some(err, |el, e| el.child(div().p_2().text_size(m.small).text_color(p.bad).child(e)))
+            .when(n == 0 && !more, |el| el.child(kit::empty_state(Ico::History, if searching { "No commits match" } else { "No commits yet" }, None, p, m)))
+            .when(n > 0 || more, |el| el.child(list))
     }
 
     fn render_commit_row(&self, i: usize, row: RowData, cx: &mut Context<Self>) -> AnyElement {
         let Some(h) = self.repo().and_then(|r| r.history.as_ref()) else { return div().into_any_element() };
-        let t = cx.theme().clone();
+        let t = crate::kit::palette(cx);
         let selected = h.selected == Some(row.oid);
         let multi = h.multi.contains(&row.oid);
         let unpushed = h.unpushed.contains(&row.oid);
@@ -250,16 +219,17 @@ impl AppView {
         let oid_s = oid.to_string();
         let prev = if i > 0 { self.row_data(i - 1).map(|r| r.oid.to_string()) } else { None };
         let next = self.row_data(i + 1).map(|r| r.oid.to_string());
-        let el = v_flex()
+        let m = self.metrics();
+        let el = h_flex()
             .id(("commit", i))
-            .h(px(44.))
-            .px_3()
-            .justify_center()
-            .border_b_1()
-            .border_color(t.border.opacity(0.5))
+            .w_full()
+            .h(self.history_row_h())
+            .px_2()
+            .gap_2()
+            .text_size(m.body)
             .cursor_pointer()
-            .when(selected || multi, |el| el.bg(t.list_active))
-            .when(!(selected || multi), |el| el.hover(|s| s.bg(t.list_hover)))
+            .when(selected || multi, |el| el.bg(t.sel))
+            .when(!(selected || multi), |el| el.hover(|s| s.bg(t.s2)))
             .on_click(cx.listener(move |this, ev: &ClickEvent, window, _| {
                 this.list_focus.focus(window);
                 if ev.modifiers().control || ev.modifiers().platform {
@@ -268,27 +238,18 @@ impl AppView {
                     this.send(Action::SelectCommit(Some(oid)));
                 }
             }))
-            .child(
-                h_flex()
-                    .gap_1()
-                    .text_sm()
-                    .child(div().flex_1().min_w_0().truncate().child(row.summary.clone()))
-                    .children(labels.iter().take(3).map(|l| {
-                        let c = match l.kind {
-                            RefLabelKind::Local => t.primary,
-                            RefLabelKind::Remote => t.info,
-                            RefLabelKind::Tag => t.warning,
-                        };
-                        div().px_1().rounded(px(3.)).border_1().border_color(c).text_color(c).text_xs().child(l.name.clone())
-                    }))
-                    .when(unpushed, |el| el.child(div().text_xs().text_color(t.muted_foreground).child("↑"))),
-            )
-            .child(div().text_xs().text_color(t.muted_foreground).truncate().child(format!(
-                "{} · {}{}",
-                row.author,
-                util::relative_time(row.time),
-                if row.merge { " · merge" } else { "" }
-            )));
+            .child(kit::initials_avatar(&row.author, 18., t))
+            .child(div().flex_1().min_w_0().truncate().when(row.merge, |el| el.text_color(t.muted)).child(row.summary))
+            .children(labels.iter().take(2).map(|l| {
+                let c = match l.kind {
+                    RefLabelKind::Local | RefLabelKind::Remote => t.accent,
+                    RefLabelKind::Tag => t.warn,
+                };
+                kit::ref_tag(l.name.clone(), c, m)
+            }))
+            .when(labels.len() > 2, |el| el.child(div().flex_none().text_size(m.caption).text_color(t.faint).child(format!("+{}", labels.len() - 2))))
+            .when(unpushed, |el| el.child(icon(Ico::ArrowUp).size(px(12.)).text_color(t.accent)))
+            .child(div().flex_none().text_size(m.caption).text_color(t.faint).child(util::relative_time(row.time)));
         let view = cx.entity().downgrade();
         let multi_list: Vec<String> = h.multi.iter().map(|o| o.to_string()).collect();
         let is_github = self.repo().is_some_and(|r| r.is_github);
@@ -363,83 +324,131 @@ impl AppView {
         Some(format!("https://github.com/{owner}/{repo}/commit/{oid}"))
     }
 
-    fn render_commit_detail(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    pub fn render_history_main(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.palette(cx);
+        let m = self.metrics();
         let Some(h) = self.repo().and_then(|r| r.history.as_ref()) else { return div().into_any_element() };
-        let t = cx.theme().clone();
         if h.multi.len() >= 2 {
-            return v_flex()
-                .size_full()
-                .items_center()
-                .justify_center()
-                .gap_2()
-                .child(format!("{} commits selected", h.multi.len()))
-                .child(div().text_sm().text_color(t.muted_foreground).child("Right-click to squash or cherry-pick them."))
-                .into_any_element();
+            return kit::empty_state(
+                Ico::GitCommit,
+                format!("{} commits selected", h.multi.len()),
+                Some("Right-click to squash or cherry-pick them.".into()),
+                p,
+                m,
+            )
+            .into_any_element();
         }
         let Some(d) = h.detail.clone() else {
-            return v_flex()
-                .size_full()
-                .items_center()
-                .justify_center()
-                .text_color(t.muted_foreground)
-                .child(if h.selected.is_some() { "Loading…" } else { "Select a commit" })
-                .into_any_element();
+            return kit::empty_state(Ico::GitCommit, if h.selected.is_some() { "Loading…" } else { "Select a commit" }, None, p, m).into_any_element();
         };
         let info = d.info.clone();
         let files = d.files.clone();
         let sel = d.selected_file;
+        let mono = cx.theme().mono_font_family.clone();
+        let sha = info.id.clone();
         let header = v_flex()
-            .p_3()
-            .gap_1()
+            .flex_none()
+            .px_4()
+            .py_3()
+            .gap_1p5()
             .border_b_1()
-            .border_color(t.border)
-            .child(div().text_base().font_weight(FontWeight::SEMIBOLD).child(info.summary.clone()))
+            .border_color(p.border)
+            .child(div().text_size(px(14.)).font_weight(FontWeight::SEMIBOLD).child(info.summary.clone()))
             .when(!info.body.trim().is_empty(), |el| {
-                el.child(div().id("commit-body").max_h(px(120.)).overflow_y_scroll().text_sm().whitespace_normal().child(info.body.clone()))
+                el.child(
+                    div()
+                        .id("commit-body")
+                        .max_h(px(120.))
+                        .overflow_y_scroll()
+                        .text_size(m.small)
+                        .text_color(p.muted)
+                        .whitespace_normal()
+                        .child(info.body.clone()),
+                )
             })
             .child(
                 h_flex()
                     .gap_2()
-                    .text_xs()
-                    .text_color(t.muted_foreground)
-                    .child(format!("{} <{}>", info.author.name, info.author.email))
-                    .child(util::relative_time(info.author.time))
-                    .child(div().font_family(t.mono_font_family.clone()).child(util::short(&info.id).to_string()))
+                    .text_size(m.small)
+                    .text_color(p.muted)
+                    .child(kit::initials_avatar(&info.author.name, 18., p))
+                    .child(div().min_w_0().truncate().child(format!("{} <{}>", info.author.name, info.author.email)))
+                    .child(div().flex_none().text_color(p.faint).child(util::relative_time(info.author.time)))
+                    .child(
+                        h_flex()
+                            .id("sha-chip")
+                            .flex_none()
+                            .h(px(20.))
+                            .px_1p5()
+                            .gap_1()
+                            .rounded(p.radius)
+                            .border_1()
+                            .border_color(p.border)
+                            .bg(p.s2)
+                            .font_family(mono.clone())
+                            .cursor_pointer()
+                            .hover(|s| s.bg(p.s3))
+                            .when_some(self.tip("Copy SHA"), |el, t| el.tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(t.clone()).build(w, cx)))
+                            .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(sha.clone())))
+                            .child(util::short(&info.id).to_string())
+                            .child(icon(Ico::Copy).size(px(11.))),
+                    )
                     .when(info.parents.len() > 1, |el| {
-                        el.child(format!("merge of {}", info.parents.iter().map(|p| util::short(p).to_string()).collect::<Vec<_>>().join(", ")))
+                        el.child(
+                            div()
+                                .flex_none()
+                                .font_family(mono.clone())
+                                .text_color(p.faint)
+                                .child(format!("merge of {}", info.parents.iter().map(|p| util::short(p).to_string()).collect::<Vec<_>>().join(", "))),
+                        )
                     }),
             );
-        let file_list = v_flex().id("commit-files").size_full().overflow_y_scroll().children(files.iter().enumerate().map(|(i, f)| {
-            let path = if f.new_path.is_empty() { f.old_path.clone() } else { f.new_path.clone() };
-            let (letter, color) = match f.status {
-                gh_rustop_state::git::diff::RawStatus::Added => ("A", t.success),
-                gh_rustop_state::git::diff::RawStatus::Deleted => ("D", t.danger),
-                gh_rustop_state::git::diff::RawStatus::Renamed => ("R", t.info),
-                gh_rustop_state::git::diff::RawStatus::Copied => ("C", t.info),
-                _ => ("M", t.muted_foreground),
-            };
-            h_flex()
-                .id(("commit-file", i))
-                .px_3()
-                .h(px(26.))
-                .gap_2()
-                .text_sm()
-                .cursor_pointer()
-                .when(sel == Some(i), |el| el.bg(t.list_active))
-                .hover(|s| s.bg(t.list_hover))
-                .on_click(cx.listener(move |this, _, _, _| this.send(Action::SelectCommitFile(i))))
-                .child(div().flex_1().min_w_0().truncate().child(path))
-                .child(div().text_xs().font_weight(FontWeight::BOLD).text_color(color).child(letter))
-        }));
+        let row_h = m.row;
+        let file_list = uniform_list(
+            "commit-files",
+            files.len(),
+            cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                let p = this.palette(cx);
+                let m = this.metrics();
+                range
+                    .filter_map(|i| {
+                        let f = files.get(i)?;
+                        let path = if f.new_path.is_empty() { f.old_path.clone() } else { f.new_path.clone() };
+                        let (letter, color) = match f.status {
+                            gh_rustop_state::git::diff::RawStatus::Added => ("A", p.ok),
+                            gh_rustop_state::git::diff::RawStatus::Deleted => ("D", p.bad),
+                            gh_rustop_state::git::diff::RawStatus::Renamed => ("R", p.accent),
+                            gh_rustop_state::git::diff::RawStatus::Copied => ("C", p.accent),
+                            _ => ("M", p.warn),
+                        };
+                        Some(
+                            kit::list_row(("commit-file", i), sel == Some(i), p, m)
+                                .h(row_h)
+                                .px_3()
+                                .on_click(cx.listener(move |this, _, _, _| this.send(Action::SelectCommitFile(i))))
+                                .child(div().flex_none().max_w(px(260.)).truncate().child(util::file_name(&path).to_string()))
+                                .child(div().flex_1().min_w_0().truncate().text_size(m.small).text_color(p.faint).child(util::dir_name(&path).to_string()))
+                                .child(kit::status_badge(letter, color, m))
+                                .into_any_element(),
+                        )
+                    })
+                    .collect()
+            }),
+        )
+        .size_full();
+        let n_files = d.files.len();
+        // The file list takes what it needs, up to about 30 % of the pane.
+        let list_h = px(((n_files.max(1) as f32) * f32::from(row_h) + 8.).min(220.));
         let diff = self.render_diff(DiffSource::History, window, cx);
         v_flex()
             .size_full()
+            .child(self.render_file_tabs(cx))
             .child(header)
             .child(
                 div().flex_1().min_h_0().child(
                     v_resizable("commit-split")
-                        .child(resizable_panel().size(px(160.)).size_range(px(60.)..px(480.)).child(file_list))
-                        .child(resizable_panel().child(div().size_full().border_t_1().border_color(cx.theme().border).child(diff))),
+                        .child(resizable_panel().size(list_h).size_range(px(40.)..px(480.)).child(div().size_full().py_1().child(file_list)))
+                        .child(resizable_panel().child(div().size_full().border_t_1().border_color(p.border).child(diff))),
                 ),
             )
             .into_any_element()

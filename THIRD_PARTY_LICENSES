@@ -44,7 +44,8 @@ Licensed under Apache-2.0. A copy of the Apache License 2.0 is in
 vendor/xattr/LICENSE-APACHE.
 
 ================================================================================
-Lucide icons — https://lucide.dev (bundled in gpui-component-assets)
+Lucide icons — https://lucide.dev (bundled in gpui-component-assets, plus
+extra icons from lucide-static 0.460.0 in crates/ui/assets/icons)
 
 ISC License
 

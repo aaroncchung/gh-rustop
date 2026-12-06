@@ -10,15 +10,14 @@ use gh_rustop_state::git::diff::{DiffContent, DiffText, FileDiff, LineKind, word
 use gh_rustop_state::{FileSel, ImagePair, LoadedDiff, Tab, diff_lines_fingerprint};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
-use gpui_component::button::{Button, ButtonVariants};
+use gpui_component::button::Button;
 use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
-use gpui_component::{ActiveTheme, Disableable, Sizable, h_flex, v_flex};
+use gpui_component::{ActiveTheme, Disableable, Selectable, Sizable, h_flex, v_flex};
 
 use crate::app_view::{AppView, on_menu};
 use crate::keymap::{CTX_DIFF, DiffNextLine, DiffPrevLine, DiffToggleHunk, DiffToggleLine, FocusFileList};
+use crate::kit::{self, Ico};
 use crate::util;
-
-pub const ROW_HEIGHT: f32 = 20.;
 
 /// Word highlights aren't computed for line pairs longer than this.
 const MAX_WORD_DIFF_BYTES: usize = 4000;
@@ -548,18 +547,15 @@ impl AppView {
 
     pub fn render_diff(&mut self, src: DiffSource, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(ld) = self.diff_for(src) else {
-            return v_flex()
-                .size_full()
-                .items_center()
-                .justify_center()
-                .text_color(cx.theme().muted_foreground)
-                .child("Select a file to see its changes")
+            return crate::kit::empty_state(crate::kit::Ico::FileDiff, "Select a file to see its changes", None, self.palette(cx), self.metrics())
                 .into_any_element();
         };
         let header = self.render_diff_header(&ld, src, cx);
         let body: AnyElement = if ld.index_only {
-            self.diff_message(
-                "This file differs only in the index (staged by another tool). Its working copy matches the last commit, so there's nothing to commit here.",
+            self.diff_state(
+                Ico::Info,
+                "Only the index differs",
+                "This file was staged by another tool. Its working copy matches the last commit, so there's nothing to commit here.",
                 cx,
             )
         } else if let Some(images) = ld.images.clone() {
@@ -570,104 +566,110 @@ impl AppView {
                     let text = text.clone();
                     self.render_text_diff(src, &ld, &text, window, cx)
                 }
-                DiffContent::Binary => self.diff_message("Binary file not shown.", cx),
+                DiffContent::Binary => self.diff_state(Ico::File, "Binary file", "Binary files aren't shown.", cx),
                 DiffContent::Empty => {
                     if ld.diff.mode_changed() {
-                        self.diff_message(&format!("File mode changed from {:o} to {:o}.", ld.diff.old_mode, ld.diff.new_mode), cx)
+                        self.diff_state(Ico::Info, "Mode changed", &format!("File mode changed from {:o} to {:o}.", ld.diff.old_mode, ld.diff.new_mode), cx)
                     } else {
-                        self.diff_message("No changes to show.", cx)
+                        self.diff_state(Ico::Info, "No changes to show", "", cx)
                     }
                 }
                 DiffContent::Submodule { old, new } => {
                     let o = old.as_deref().map(util::short).unwrap_or("(none)");
                     let n = new.as_deref().map(util::short).unwrap_or("(none)");
-                    self.diff_message(&format!("Submodule commit changed: {o} → {n}"), cx)
+                    self.diff_state(Ico::GitCommit, "Submodule changed", &format!("Its commit changed: {o} → {n}"), cx)
                 }
-                DiffContent::TooLarge { bytes, lines } => v_flex()
-                    .size_full()
-                    .items_center()
-                    .justify_center()
-                    .gap_2()
-                    .child(format!("This diff is large ({} lines, {:.1} MB).", lines, *bytes as f64 / 1_048_576.0))
-                    .child(
-                        Button::new("load-large")
-                            .label("Load diff")
-                            .when(src == DiffSource::History, |b| b.disabled(true).tooltip("Large commit diffs aren't loaded in History"))
-                            .on_click(cx.listener(|this, _, _, _| this.send(gh_rustop_state::Action::LoadLargeDiff))),
-                    )
-                    .into_any_element(),
+                DiffContent::TooLarge { bytes, lines } => crate::kit::empty_state(
+                    Ico::FileDiff,
+                    "This diff is large",
+                    Some(format!("{} lines, {:.1} MB.", lines, *bytes as f64 / 1_048_576.0).into()),
+                    self.palette(cx),
+                    self.metrics(),
+                )
+                .child(
+                    Button::new("load-large")
+                        .small()
+                        .label("Load diff")
+                        .when(src == DiffSource::History, |b| b.disabled(true).tooltip("Large commit diffs aren't loaded in History"))
+                        .on_click(cx.listener(|this, _, _, _| this.send(gh_rustop_state::Action::LoadLargeDiff))),
+                )
+                .into_any_element(),
             }
         };
         v_flex().size_full().min_w_0().child(header).child(div().flex_1().min_h_0().child(body)).into_any_element()
     }
 
-    fn diff_message(&self, msg: &str, cx: &mut Context<Self>) -> AnyElement {
-        v_flex().size_full().items_center().justify_center().px_6().text_sm().text_color(cx.theme().muted_foreground).child(msg.to_string()).into_any_element()
+    fn diff_state(&self, i: Ico, title: &'static str, detail: &str, cx: &mut Context<Self>) -> AnyElement {
+        let detail = (!detail.is_empty()).then(|| SharedString::from(detail.to_string()));
+        crate::kit::empty_state(i, title, detail, self.palette(cx), self.metrics()).into_any_element()
     }
 
     fn render_diff_header(&self, ld: &LoadedDiff, src: DiffSource, cx: &mut Context<Self>) -> AnyElement {
-        let t = cx.theme().clone();
-        let stats = ld.diff.text().map(|t| format!("+{} −{}", t.added(), t.deleted()));
+        let p = self.palette(cx);
+        let m = self.metrics();
+        let text = ld.diff.text();
+        let path = ld.path.clone();
+        let hide_ws = self.state.settings.diffs.hide_whitespace;
+        let changes = src == DiffSource::Changes;
+        // The file tab names a Changes file, so the header only names the
+        // path in History, or while another tab's diff is still loading.
+        let show_name = !changes || self.repo().and_then(|r| r.selected_file.as_deref()) != Some(ld.path.as_str());
+        let hunks = text.map(|t| t.hunks.len()).unwrap_or(0);
         let name = match &ld.old_path {
             Some(o) if o != &ld.path => format!("{o} → {}", ld.path),
             _ => ld.path.clone(),
         };
-        let path = ld.path.clone();
-        let hide_ws = self.state.settings.diffs.hide_whitespace;
         h_flex()
+            .flex_none()
             .w_full()
-            .px_3()
-            .py_1()
+            .h(m.diff_header)
+            .pl_3()
+            .pr_1()
             .gap_2()
             .border_b_1()
-            .border_color(t.border)
-            .text_sm()
-            .child(div().flex_1().min_w_0().truncate().font_family(t.mono_font_family.clone()).child(name))
-            .when(ld.diff.mode_changed(), |el| {
-                el.child(div().text_xs().text_color(t.warning).child(format!("mode {:o} → {:o}", ld.diff.old_mode, ld.diff.new_mode)))
+            .border_color(p.border)
+            .text_size(m.small)
+            .when_some(text, |el, t| {
+                el.child(div().flex_none().text_color(p.ok).child(format!("+{}", t.added())))
+                    .child(div().flex_none().text_color(p.bad).child(format!("−{}", t.deleted())))
+                    .child(div().flex_none().text_color(p.faint).child(if hunks == 1 { "· 1 hunk".to_string() } else { format!("· {hunks} hunks") }))
             })
-            .when_some(stats, |el, s| el.child(div().text_xs().text_color(t.muted_foreground).child(s)))
-            .when(src == DiffSource::Changes && ld.diff.text().is_some(), |el| {
+            .when(ld.diff.mode_changed(), |el| {
+                el.child(div().flex_none().text_color(p.warn).child(format!("mode {:o} → {:o}", ld.diff.old_mode, ld.diff.new_mode)))
+            })
+            .child(div().flex_1().min_w_0().truncate().text_color(p.faint).when(show_name, |el| el.child(name)))
+            .child(kit::segmented("diff-layout", &["Unified", "Split"], usize::from(self.diff_split), p, m, {
+                let view = cx.entity().downgrade();
+                move |i, _, cx| {
+                    let _ = view.update(cx, |v, cx| {
+                        v.diff_split = i == 1;
+                        cx.notify();
+                    });
+                }
+            }))
+            .child(
+                kit::icon_button(
+                    "ws-toggle",
+                    Ico::Pilcrow,
+                    self.tip(if hide_ws { "Show whitespace changes" } else { "Hide whitespace changes (line picking is off while hidden)" }),
+                )
+                .selected(hide_ws)
+                .on_click(cx.listener(move |this, _, _, _| {
+                    let mut s = (*this.state.settings).clone();
+                    s.diffs.hide_whitespace = !s.diffs.hide_whitespace;
+                    this.send(gh_rustop_state::Action::UpdateSettings(Box::new(s)));
+                    this.send(gh_rustop_state::Action::RefreshStatus);
+                })),
+            )
+            .when(changes && text.is_some(), |el| {
                 el.child(
-                    Button::new("more-context")
-                        .ghost()
-                        .xsmall()
-                        .label("More context")
-                        .tooltip("Show 10 more lines around each change")
+                    kit::icon_button("more-context", Ico::UnfoldVertical, self.tip("Show 10 more lines around each change"))
                         .on_click(cx.listener(|this, _, _, _| this.send(gh_rustop_state::Action::ContextExpand { lines: 10 }))),
                 )
             })
-            .child(
-                Button::new("ws-toggle")
-                    .ghost()
-                    .xsmall()
-                    .label(if hide_ws { "Showing: no whitespace" } else { "Hide whitespace" })
-                    .tooltip("Hide whitespace changes (line picking is off while hidden)")
-                    .on_click(cx.listener(move |this, _, _, _| {
-                        let mut s = (*this.state.settings).clone();
-                        s.diffs.hide_whitespace = !s.diffs.hide_whitespace;
-                        this.send(gh_rustop_state::Action::UpdateSettings(Box::new(s)));
-                        this.send(gh_rustop_state::Action::RefreshStatus);
-                    })),
-            )
-            .child(
-                Button::new("layout-toggle")
-                    .ghost()
-                    .xsmall()
-                    .label(if self.diff_split { "Unified" } else { "Split" })
-                    .tooltip("Toggle diff layout (Ctrl+Shift+D)")
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.diff_split = !this.diff_split;
-                        cx.notify();
-                    })),
-            )
-            .when(src == DiffSource::Changes, |el| {
+            .when(changes, |el| {
                 el.child(
-                    Button::new("open-file")
-                        .ghost()
-                        .xsmall()
-                        .label("Open")
-                        .tooltip("Open in editor")
+                    kit::icon_button("open-file", Ico::Code, self.tip("Open in editor"))
                         .on_click(cx.listener(move |this, _, _, _| this.send(gh_rustop_state::Action::OpenInEditor(Some(path.clone()))))),
                 )
             })
@@ -676,16 +678,16 @@ impl AppView {
 
     fn render_images(&self, images: &Arc<ImagePair>, cx: &mut Context<Self>) -> AnyElement {
         if image_format(&images.ext).is_none() {
-            return self.diff_message("Image preview isn't available for this format.", cx);
+            return self.diff_state(Ico::File, "No preview", "Image preview isn't available for this format.", cx);
         }
         // Built in `on_state`, off the render path (R-115).
-        let Some(sides) = self.image_previews.sides_for(images) else { return self.diff_message("Loading preview…", cx) };
+        let Some(sides) = self.image_previews.sides_for(images) else { return self.diff_state(Ico::File, "Loading preview…", "", cx) };
         let side = |label: &'static str, side: &PreviewSide, cx: &mut Context<Self>| {
-            let t = cx.theme().clone();
+            let t = crate::kit::palette(cx);
             let (info, body): (String, AnyElement) = match side {
-                PreviewSide::Missing => (String::new(), div().text_sm().text_color(t.muted_foreground).child("(none)").into_any_element()),
+                PreviewSide::Missing => (String::new(), div().text_sm().text_color(t.muted).child("(none)").into_any_element()),
                 PreviewSide::TooLarge { width, height } => {
-                    (format!(" · {width}×{height}"), div().text_sm().text_color(t.muted_foreground).child("Too large to preview").into_any_element())
+                    (format!(" · {width}×{height}"), div().text_sm().text_color(t.muted).child("Too large to preview").into_any_element())
                 }
                 PreviewSide::Image { image, dims, bytes } => (
                     format!("{} · {:.1} KB", dims.map(|(w, h)| format!(" · {w}×{h}")).unwrap_or_default(), *bytes as f64 / 1024.0),
@@ -697,7 +699,7 @@ impl AppView {
                         .into_any_element(),
                 ),
             };
-            v_flex().flex_1().min_w_0().gap_1().items_center().child(div().text_xs().text_color(t.muted_foreground).child(format!("{label}{info}"))).child(body)
+            v_flex().flex_1().min_w_0().gap_1().items_center().child(div().text_xs().text_color(t.muted).child(format!("{label}{info}"))).child(body)
         };
         h_flex()
             .id("image-diff")
@@ -754,7 +756,7 @@ impl AppView {
         .track_scroll(self.diff_scroll.clone())
         .size_full()
         .font_family(cx.theme().mono_font_family.clone())
-        .text_size(px(12.5));
+        .text_size(self.metrics().diff_text);
         let el = div()
             .id("diff-body")
             .size_full()
@@ -843,9 +845,13 @@ impl AppView {
         }
     }
 
-    fn render_gutter(&self, text: &DiffText, i: usize, at: DragPoint, sel: Option<&[bool]>, cx: &mut Context<Self>) -> AnyElement {
-        let Some(sel) = sel else { return div().w(px(6.)).h_full().into_any_element() };
-        let colors = util::diff_colors(cx);
+    /// The line-number gutter. In the Changes diff a picked line gets a
+    /// 3 px accent bar at its left edge; clicking or dragging over changed
+    /// lines picks them.
+    fn render_gutter(&self, text: &DiffText, i: usize, at: DragPoint, sel: Option<&[bool]>, numbers: Vec<Div>, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.palette(cx);
+        let gutter = h_flex().id(("gutter", i)).h_full().flex_none();
+        let Some(sel) = sel else { return gutter.child(div().w(px(3.)).h_full()).children(numbers).into_any_element() };
         let l = &text.lines[i];
         // A drag only shows on the diff and layout it started on (R-46).
         let drag = self.diff_drag.as_ref().filter(|d| d.split == self.diff_split && self.is_changes_diff(&d.path, &d.diff));
@@ -863,17 +869,13 @@ impl AppView {
         };
         let clickable = l.kind != LineKind::Context;
         let is_cursor = self.diff_cursor_line() == Some(i);
-        let ring = cx.theme().ring;
-        div()
-            .id(("gutter", i))
-            .w(px(14.))
-            .h_full()
-            .flex_none()
-            .when(is_cursor, |el| el.border_2().border_color(ring))
+        gutter
+            .when(is_cursor, |el| el.bg(p.accent.opacity(0.22)))
+            .child(div().w(px(3.)).h_full().flex_none().when(selected, |el| el.bg(p.accent)))
+            .children(numbers)
             .when(clickable, |el| {
                 el.cursor_pointer()
-                    .bg(if selected { colors.selected_gutter } else { colors.gutter })
-                    .hover(|s| s.opacity(0.8))
+                    .when(!is_cursor, |el| el.hover(|s| s.bg(p.s3.opacity(0.6))))
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, _, _, cx| {
@@ -930,7 +932,7 @@ impl AppView {
     }
 
     fn line_no(n: Option<u32>, cx: &App) -> Div {
-        div().w(px(44.)).flex_none().pr_1().text_right().text_color(cx.theme().muted_foreground).child(n.map(|n| n.to_string()).unwrap_or_default())
+        div().w(px(44.)).flex_none().pr_2().text_right().text_color(crate::kit::palette(cx).faint).child(n.map(|n| n.to_string()).unwrap_or_default())
     }
 
     fn render_unified_row(&self, ld: &LoadedDiff, text: &DiffText, i: usize, sel: Option<&[bool]>, cx: &mut Context<Self>) -> AnyElement {
@@ -942,22 +944,27 @@ impl AppView {
             _ => " ",
         };
         let content: AnyElement = if l.kind == LineKind::HunkHeader {
-            div().text_color(cx.theme().muted_foreground).child(text.line_str(i).to_string()).into_any_element()
+            div().text_color(crate::kit::palette(cx).muted).child(text.line_str(i).to_string()).into_any_element()
         } else {
             self.line_text(ld, text, i, cx).into_any_element()
         };
         h_flex()
             .id(("diff-row", i))
-            .h(px(ROW_HEIGHT))
+            .h(self.metrics().diff_row)
             .w_full()
             .whitespace_nowrap()
             .when_some(bg, |el, bg| el.bg(bg))
-            .child(self.render_gutter(text, i, DragPoint { pos: i, side: Side::Unified }, sel, cx))
-            .child(Self::line_no(l.old_no, cx))
-            .child(Self::line_no(l.new_no, cx))
-            .child(div().w(px(14.)).flex_none().text_color(cx.theme().muted_foreground).child(marker))
+            .child(self.render_gutter(
+                text,
+                i,
+                DragPoint { pos: i, side: Side::Unified },
+                sel,
+                vec![Self::line_no(l.old_no, cx), Self::line_no(l.new_no, cx)],
+                cx,
+            ))
+            .child(div().w(px(14.)).flex_none().pl_1().text_color(crate::kit::palette(cx).faint).child(marker))
             .child(content)
-            .when(l.no_newline, |el| el.child(div().pl_2().text_color(cx.theme().muted_foreground).child("⏎̸ no newline at end")))
+            .when(l.no_newline, |el| el.child(div().pl_2().text_color(crate::kit::palette(cx).muted).child("⏎̸ no newline at end")))
             .into_any_element()
     }
 
@@ -977,17 +984,17 @@ impl AppView {
             if text.lines[h].kind == LineKind::HunkHeader {
                 return h_flex()
                     .id(("split-row", ix))
-                    .h(px(ROW_HEIGHT))
+                    .h(self.metrics().diff_row)
                     .w_full()
                     .bg(util::diff_colors(cx).hunk_bg)
-                    .child(self.render_gutter(text, h, DragPoint { pos: ix, side: Side::Old }, sel, cx))
-                    .child(div().pl_2().text_color(cx.theme().muted_foreground).child(text.line_str(h).to_string()))
+                    .child(self.render_gutter(text, h, DragPoint { pos: ix, side: Side::Old }, sel, vec![Self::line_no(None, cx)], cx))
+                    .child(div().pl_2().text_color(crate::kit::palette(cx).muted).child(text.line_str(h).to_string()))
                     .into_any_element();
             }
         }
         let side = |this: &Self, i: Option<usize>, new_side: bool, cx: &mut Context<Self>| -> AnyElement {
             match i {
-                None => div().flex_1().h_full().bg(cx.theme().muted.opacity(0.4)).into_any_element(),
+                None => div().flex_1().h_full().bg(crate::kit::palette(cx).s2.opacity(0.4)).into_any_element(),
                 Some(i) => {
                     let l = text.lines[i];
                     let bg = if l.kind == LineKind::Context { None } else { this.line_bg(l.kind, cx) };
@@ -998,12 +1005,10 @@ impl AppView {
                         .h_full()
                         .overflow_hidden()
                         .when_some(bg, |el, bg| el.bg(bg))
-                        .when(l.kind != LineKind::Context || new_side, |el| {
+                        .child({
                             let at = DragPoint { pos: ix, side: if new_side { Side::New } else { Side::Old } };
-                            el.child(this.render_gutter(text, i, at, if l.kind == LineKind::Context { None } else { sel }, cx))
+                            this.render_gutter(text, i, at, if l.kind == LineKind::Context { None } else { sel }, vec![Self::line_no(no, cx)], cx)
                         })
-                        .when(l.kind == LineKind::Context && !new_side, |el| el.child(div().w(px(14.)).flex_none()))
-                        .child(Self::line_no(no, cx))
                         .child(this.line_text(ld, text, i, cx))
                         .into_any_element()
                 }
@@ -1013,11 +1018,11 @@ impl AppView {
         let right = side(self, b.filter(|i| text.lines[*i].kind != LineKind::Delete), true, cx);
         h_flex()
             .id(("split-row", ix))
-            .h(px(ROW_HEIGHT))
+            .h(self.metrics().diff_row)
             .w_full()
             .whitespace_nowrap()
             .child(left)
-            .child(div().w(px(1.)).h_full().bg(cx.theme().border))
+            .child(div().w(px(1.)).h_full().bg(crate::kit::palette(cx).border))
             .child(right)
             .into_any_element()
     }
