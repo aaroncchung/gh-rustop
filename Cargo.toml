@@ -4,7 +4,7 @@ members = ["crates/*", "xtask"]
 default-members = ["crates/app"]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.2.1"
 edition = "2024"
 license = "MIT"
 
@@ -49,6 +49,7 @@ libc = "0.2"
 # Windows-only OS calls (already in the tree via interprocess, mio, etc.).
 windows-sys = "0.61"
 widestring = "1"
+sha2 = "0.10"
 
 [workspace.lints.clippy]
 # GitError carries Git's output for the error banner; boxing it everywhere

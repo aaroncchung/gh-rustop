@@ -7,20 +7,16 @@ use std::time::{Duration, Instant};
 
 use gh_rustop_git::errors::{GitError, GitErrorKind};
 use gh_rustop_git::{commit, ops, refs};
-use gh_rustop_github::{ApiError, CheckState, Conditional, DevicePoll, GitHub, PullRequest};
+use gh_rustop_github::{ApiError, CheckState, DevicePoll, GitHub, PullRequest};
 use gh_rustop_platform::ipc::HelperPermissions;
 use gh_rustop_platform::{keychain, launch, url};
 use gh_rustop_store::RepoId;
 
-use crate::controller::{Engine, other};
+use crate::controller::Engine;
 use crate::model::*;
 use crate::{Action, PublishOptions};
 
 const ENDPOINT: &str = "github.com";
-const RELEASE_REPO: &str = match option_env!("GH_RUSTOP_RELEASE_REPO") {
-    Some(r) => r,
-    None => "aaroncchung/gh-rustop",
-};
 
 #[derive(serde::Serialize, serde::Deserialize)]
 struct SavedAccount {
@@ -540,6 +536,10 @@ impl Engine {
     }
 
     pub fn start_clone(&mut self, u: String, dest: PathBuf) {
+        if self.is_installing_update() {
+            self.toast("An update is being installed; wait for it to finish");
+            return;
+        }
         let u = u.trim().to_string();
         let followup = self.state.clone.as_ref().and_then(|c| c.followup.clone());
         // Accept owner/repo shorthand and github.com web URLs.
@@ -1195,75 +1195,6 @@ impl Engine {
             }
         });
     }
-
-    // ------------------------------------------------------------ updates
-
-    /// §11.3: at most once a day, with an ETag; off on apt installs.
-    pub fn check_updates(&mut self, user: bool) {
-        if !self.state.settings.advanced.check_for_updates && !user {
-            return;
-        }
-        if cfg!(target_os = "linux") && std::path::Path::new("/etc/apt/sources.list.d/gh-rustop.sources").exists() {
-            return;
-        }
-        let store = self.store.clone();
-        let cached = store.cache_get("latest_release").ok().flatten();
-        if !user {
-            if let Some((_, _, at)) = &cached {
-                if crate::controller::now() - at < 86400 {
-                    if let Some((json, _, _)) = &cached {
-                        self.apply_release(json);
-                    }
-                    return;
-                }
-            }
-        }
-        let etag = cached.as_ref().and_then(|c| c.1.clone());
-        let gh = GitHub::new(None);
-        let (owner, repo) = RELEASE_REPO.split_once('/').unwrap_or(("", ""));
-        let (owner, repo) = (owner.to_string(), repo.to_string());
-        self.spawn(
-            async move {
-                match gh.latest_release(&owner, &repo, etag.as_deref()).await {
-                    Ok(Conditional::Fresh { value, etag }) => {
-                        let json = serde_json::to_string(&value).map_err(other)?;
-                        let _ = store.cache_put("latest_release", &json, etag.as_deref());
-                        Ok(Some(json))
-                    }
-                    Ok(Conditional::NotModified) => {
-                        let json = cached.map(|c| c.0);
-                        if let Some(j) = &json {
-                            let _ = store.cache_put("latest_release", j, etag.as_deref());
-                        }
-                        Ok(json)
-                    }
-                    Err(e) => Err(other(e)),
-                }
-            },
-            move |e, r: Result<Option<String>, GitError>| match r {
-                Ok(Some(json)) => {
-                    e.apply_release(&json);
-                    if user && e.state.update_available.is_none() {
-                        e.toast("gh-rustop is up to date");
-                    }
-                }
-                Ok(None) => {}
-                Err(err) => {
-                    if user {
-                        e.error("Couldn't check for updates", &err)
-                    }
-                }
-            },
-        );
-    }
-
-    fn apply_release(&mut self, json: &str) {
-        let Ok(rel) = serde_json::from_str::<gh_rustop_github::Release>(json) else { return };
-        let latest = rel.tag_name.trim_start_matches('v');
-        if version_newer(latest, env!("CARGO_PKG_VERSION")) {
-            self.state.update_available = Some((latest.to_string(), rel.html_url));
-        }
-    }
 }
 
 fn default_clone_folder() -> PathBuf {
@@ -1272,23 +1203,11 @@ fn default_clone_folder() -> PathBuf {
     if docs.is_dir() { docs.join("GitHub") } else { home.join("GitHub") }
 }
 
-pub fn version_newer(a: &str, b: &str) -> bool {
-    let parse = |s: &str| -> Vec<u64> { s.split(['.', '-']).take(3).map(|x| x.parse().unwrap_or(0)).collect() };
-    parse(a) > parse(b)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use gh_rustop_git::refs::Remote;
     use std::sync::atomic::{AtomicUsize, Ordering};
-
-    #[test]
-    fn versions() {
-        assert!(super::version_newer("0.2.0", "0.1.9"));
-        assert!(!super::version_newer("0.1.0", "0.1.0"));
-        assert!(super::version_newer("1.0.0", "0.9.12"));
-    }
 
     fn remote(name: &str, u: &str) -> Remote {
         Remote { name: name.into(), fetch_url: Some(u.into()), push_url: None }

@@ -1138,6 +1138,11 @@ impl Engine {
     // ---------------------------------------------------------- actions
 
     pub fn init_repo(&mut self, path: PathBuf, readme: bool, gitignore: Option<String>, license: Option<String>, publish: Option<crate::PublishOptions>) {
+        if self.is_installing_update() {
+            self.toast("An update is being installed; wait for it to finish");
+            return;
+        }
+        self.active_init_repos += 1;
         let runner = self.runner.clone();
         let branch = self.state.settings.git.default_branch.clone();
         let p2 = path.clone();
@@ -1175,15 +1180,18 @@ impl Engine {
                 }
                 Ok(())
             },
-            move |e, r: Result<(), GitError>| match r {
-                Ok(()) => {
-                    e.add_local_repo_then(path, true, move |e, _id| {
-                        if let Some(p) = publish {
-                            e.publish_repo(p);
-                        }
-                    });
+            move |e, r: Result<(), GitError>| {
+                e.active_init_repos = e.active_init_repos.saturating_sub(1);
+                match r {
+                    Ok(()) => {
+                        e.add_local_repo_then(path, true, move |e, _id| {
+                            if let Some(p) = publish {
+                                e.publish_repo(p);
+                            }
+                        });
+                    }
+                    Err(err) => e.error("Couldn't create the repository", &err),
                 }
-                Err(err) => e.error("Couldn't create the repository", &err),
             },
         );
     }

@@ -301,6 +301,10 @@ impl AppView {
     fn on_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let new = self.ctrl.snapshot();
         let old = std::mem::replace(&mut self.state, new);
+        if self.state.update.status == UpdateStatus::Restarting {
+            cx.quit();
+            return;
+        }
         // Branches and Stashes show until the controller's tab changes.
         if old.tab != self.state.tab {
             self.panel_override = None;

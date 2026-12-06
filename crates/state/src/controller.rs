@@ -172,18 +172,28 @@ impl Controller {
             // R-94: the configured `git.path` is used from the very first
             // Git call, not only once `check_git` has finished.
             let configured_git = cfg.settings.git.path.clone();
+            let exe_for_init = cfg.exe.clone();
+            let os_int = cfg.os_integration;
             let init = tokio::task::spawn_blocking(move || {
                 let (store, db_error) = open_store(in_memory, &dirs);
                 let runner = GitRunner::find(configured_git.as_deref()).unwrap_or_else(|| GitRunner::new(configured_git.unwrap_or_else(|| "git".into())));
                 let helper = helper_ctrl.and_then(|h| HelperServer::start(Arc::new(move |req| h.helper_request(req))).ok());
-                (store, db_error, runner, helper)
+                let install_kind = gh_rustop_platform::updater::detect_install_kind(&exe_for_init);
+                if os_int {
+                    gh_rustop_platform::updater::cleanup_old_exe_backups(&exe_for_init);
+                }
+                (store, db_error, runner, helper, install_kind)
             })
             .await;
-            let Ok((store, db_error, mut runner, helper)) = init else { return };
+            let Ok((store, db_error, mut runner, helper, install_kind)) = init else { return };
             for (k, v) in &cfg.git_env {
                 runner = runner.with_env(k, v);
             }
             state.db_error = db_error;
+            state.update.install_kind = install_kind;
+            if install_kind == gh_rustop_platform::updater::InstallKind::LinuxAptRepo {
+                state.update.status = UpdateStatus::ManagedByApt;
+            }
             let mut engine = Engine {
                 state,
                 store: Arc::new(store),
@@ -252,14 +262,26 @@ impl Controller {
                 deferred_launch: Vec::new(),
                 fetch_schedule: HashMap::new(),
                 fetch_after_refs: None,
+                update_task: None,
+                update_gen: 0,
+                update_part_path: None,
+                update_cancel: None,
+                update_stage_lock: Arc::new(parking_lot::Mutex::new(())),
+                active_init_repos: 0,
+                last_update_check: None,
                 dirty: false,
             };
-            if engine.state.db_error.is_some() {
-                engine.publish();
-            }
+            engine.publish();
             engine.run(rx).await;
         });
         ctrl
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_api_base_for_test(&self, base: String) {
+        let _ = self.tx.send(Msg::Apply(Box::new(move |e: &mut Engine| {
+            e.api_base = Some(base);
+        })));
     }
 
     pub fn send(&self, a: Action) {
@@ -461,6 +483,22 @@ pub(crate) struct Engine {
     /// A repo just selected whose scheduled fetch waits for its refs (and so
     /// its remotes) to load (R-95).
     pub fetch_after_refs: Option<RepoId>,
+    /// Active update check or download task.
+    pub update_task: Option<AbortHandle>,
+    /// Bumped whenever an update check, download, cancel or install starts so
+    /// stale progress or completion messages are ignored.
+    pub update_gen: u64,
+    /// Temporary `.part` download file currently being written, cleaned up on cancel.
+    pub update_part_path: Option<PathBuf>,
+    /// Cancellation flag shared with the active update download/promotion task.
+    pub update_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
+    /// Serializes cancellation with staging-file promotion so a cancelled
+    /// finalizer can never race with a retry.
+    pub update_stage_lock: Arc<parking_lot::Mutex<()>>,
+    /// Number of in-flight `init_repo` operations (which run outside `WriteQueue`).
+    pub active_init_repos: usize,
+    /// Last automatic update check attempt (for the daily 24-hour check, §11.3).
+    pub last_update_check: Option<Instant>,
     dirty: bool,
 }
 
@@ -551,6 +589,12 @@ impl Engine {
         fut: impl Future<Output = T> + Send + 'static,
         apply: impl FnOnce(&mut Engine, T) + Send + 'static,
     ) {
+        if self.is_installing_update() {
+            if label.is_some() {
+                self.toast("An update is being installed; wait for it to finish");
+            }
+            return;
+        }
         self.next_seq += 1;
         let seq = self.next_seq;
         let job: Job = Box::pin(async move {
@@ -582,6 +626,17 @@ impl Engine {
     /// Whether any write is queued or running on `key`.
     pub(crate) fn has_queued_write(&self, key: &QueueKey) -> bool {
         self.queues.get(key).is_some_and(|q| !q.pending.is_empty())
+    }
+
+    /// Whether any Git write, repo creation or clone is currently running.
+    pub(crate) fn has_active_git_work(&self) -> bool {
+        self.queues.values().any(|q| !q.pending.is_empty()) || self.active_init_repos > 0 || self.state.clone.as_ref().is_some_and(|c| c.running)
+    }
+
+    /// Whether an update installation or app restart is in progress, during
+    /// which new Git writes and background network work must not start.
+    pub(crate) fn is_installing_update(&self) -> bool {
+        matches!(self.state.update.status, UpdateStatus::Installing | UpdateStatus::Restarting)
     }
 
     /// Derives the selected repo's busy indicator from its write queue.
@@ -855,6 +910,9 @@ impl Engine {
             }
             RecheckGit => self.check_git(),
             CheckForUpdates => self.check_updates(true),
+            DownloadUpdate => self.download_update(true),
+            CancelUpdateDownload => self.cancel_update_download(),
+            InstallUpdate => self.install_update(),
             ShowCrashReport { report, all } => self.show_crash_report(report, all),
             AcknowledgeCrashReports(all) => self.acknowledge_crash_reports(all),
             OpenLogsFolder => {
@@ -1199,6 +1257,7 @@ impl Engine {
             self.error_text("Couldn't save settings", &e.to_string(), None);
         }
         let links_changed = s.advanced.handle_links != self.state.settings.advanced.handle_links;
+        let auto_dl_enabled = !self.state.settings.advanced.auto_download_updates && s.advanced.auto_download_updates;
         self.state.settings = Arc::new(s);
         let def_branch = self.default_branch();
         if let Some(r) = self.state.repo.as_deref_mut() {
@@ -1206,6 +1265,12 @@ impl Engine {
         }
         if links_changed && !self.state.settings.advanced.handle_links {
             let _ = gh_rustop_platform::scheme::unregister(&self.exe);
+        }
+        if auto_dl_enabled
+            && self.state.update.status == UpdateStatus::Available
+            && self.state.update.release.as_ref().is_some_and(UpdateRelease::can_self_install)
+        {
+            self.download_update(false);
         }
         self.schedule_tick();
     }
@@ -1303,13 +1368,19 @@ impl Engine {
     }
 
     fn tick(&mut self) {
-        if !self.state.focused {
+        if !self.state.focused || self.is_installing_update() {
             return;
         }
         let interval = Duration::from_secs(u64::from(self.state.settings.behaviour.fetch_interval_minutes) * 60);
         self.background_fetch_if_due(interval);
         if self.state.tab == Tab::PullRequests && self.last_pr_refresh.map(|t| t.elapsed() > Duration::from_secs(300)).unwrap_or(true) {
             self.refresh_pull_requests(false);
+        }
+        if self.os_integration
+            && self.state.settings.advanced.check_for_updates
+            && self.last_update_check.is_some_and(|t| t.elapsed() >= Duration::from_secs(86_400))
+        {
+            self.check_updates(false);
         }
         self.dirty = true;
     }
@@ -1319,7 +1390,7 @@ impl Engine {
     /// `base` ago (with exponential back-off after failures, R-95), nothing
     /// else is running, and its remotes are known.
     pub fn background_fetch_if_due(&mut self, base: Duration) {
-        if self.state.settings.behaviour.fetch_interval_minutes == 0 {
+        if self.state.settings.behaviour.fetch_interval_minutes == 0 || self.is_installing_update() {
             return;
         }
         let Some(r) = self.repo() else { return };

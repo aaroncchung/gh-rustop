@@ -592,6 +592,69 @@ pub struct GitIdentity {
     pub repo_email: Option<String>,
 }
 
+/// Metadata for an available GitHub release discovered by the updater.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateRelease {
+    pub version: String,
+    pub tag: String,
+    pub name: Option<String>,
+    pub release_notes: String,
+    pub html_url: String,
+    pub published_at: Option<String>,
+    /// Selected package asset for this platform/install kind, if self-install is available.
+    pub asset_name: Option<String>,
+    pub asset_url: Option<String>,
+    pub asset_size: Option<u64>,
+    /// Corresponding `SHA256SUMS-*.txt` asset URL on the same release.
+    pub checksums_url: Option<String>,
+}
+
+impl UpdateRelease {
+    /// Whether this release includes both a matching package asset and checksums
+    /// for in-app download and installation.
+    pub fn can_self_install(&self) -> bool {
+        self.asset_name.is_some() && self.asset_url.is_some() && self.checksums_url.is_some()
+    }
+}
+
+/// A downloaded and SHA-256-verified update package staged on disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedUpdate {
+    pub version: String,
+    pub path: PathBuf,
+    pub sha256: String,
+    pub asset_name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub enum UpdateStatus {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    /// Installed via the configured Ubuntu apt repository; apt manages updates.
+    ManagedByApt,
+    Available,
+    Downloading {
+        downloaded: u64,
+        total: Option<u64>,
+    },
+    Verifying,
+    ReadyToInstall(StagedUpdate),
+    Installing,
+    /// The installer or relaunched binary has started; the UI should quit now.
+    Restarting,
+    Error(String),
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct UpdateState {
+    pub install_kind: gh_rustop_platform::updater::InstallKind,
+    pub status: UpdateStatus,
+    pub release: Option<UpdateRelease>,
+    pub last_checked: Option<i64>,
+}
+
 #[derive(Clone)]
 pub struct AppState {
     pub settings: Arc<Settings>,
@@ -614,7 +677,7 @@ pub struct AppState {
     pub prompt_id: u64,
     pub clone: Option<CloneState>,
     pub focused: bool,
-    pub update_available: Option<(String, String)>,
+    pub update: UpdateState,
     pub links_disabled_notice: bool,
     /// Messages for the status line / toasts.
     pub toasts: Vec<(u64, String)>,
@@ -643,7 +706,7 @@ impl AppState {
             prompt_id: 0,
             clone: None,
             focused: true,
-            update_available: None,
+            update: UpdateState::default(),
             links_disabled_notice: false,
             toasts: Vec::new(),
             editors: Arc::new(Vec::new()),

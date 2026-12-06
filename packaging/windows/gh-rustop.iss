@@ -1,8 +1,8 @@
 ; Per-user Windows installer for gh-rustop (SPEC §11.1, R-124).
-; Built with Inno Setup 6 (`iscc /DMyAppVersion=0.1.8 packaging\windows\gh-rustop.iss`).
+; Built with Inno Setup 6 (`iscc /DMyAppVersion=0.2.1 packaging\windows\gh-rustop.iss`).
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.1.8"
+  #define MyAppVersion "0.2.1"
 #endif
 
 #ifndef MyExePath
@@ -30,6 +30,8 @@ WizardStyle=modern
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 UninstallDisplayIcon={app}\gh-rustop.exe
+CloseApplications=yes
+RestartApplications=no
 
 [Tasks]
 ; Strictly opt-in (`unchecked`) so neither interactive nor silent installs
@@ -53,6 +55,7 @@ Root: HKCU; Subkey: "Software\Classes\x-github-client\shell\open\command"; Value
 
 [Run]
 Filename: "{app}\gh-rustop.exe"; Description: "Launch gh-rustop"; Flags: nowait postinstall skipifsilent
+Filename: "{app}\gh-rustop.exe"; Flags: nowait postinstall; Check: ShouldRelaunchAfterUpdate
 
 [Code]
 const
@@ -110,6 +113,11 @@ begin
     Result := PointsToGhRustop(Existing)
   else
     Result := True;
+end;
+
+function ShouldRelaunchAfterUpdate: Boolean;
+begin
+  Result := WizardSilent and (ExpandConstant('{param:RELAUNCH|0}') = '1');
 end;
 
 procedure CurUninstallStepChanged(CurUninstallStep: TUninstallStep);

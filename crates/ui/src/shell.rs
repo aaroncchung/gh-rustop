@@ -479,16 +479,71 @@ impl AppView {
                 }
             }
         }
-        if let Some((v, url)) = self.state.update_available.clone() {
-            right = right.child(
-                kit::status_item("sb-update", p, m)
-                    .text_color(p.accent)
-                    .on_click(move |_, _, cx| util::open_safe_url(cx, &url))
-                    .child(format!("Update available: {v}")),
-            );
+        match &self.state.update.status {
+            UpdateStatus::Available => {
+                if let Some(rel) = self.state.update.release.as_ref() {
+                    let v = rel.version.clone();
+                    right = right.child(
+                        kit::status_item("sb-update", p, m)
+                            .text_color(p.accent)
+                            .on_click(cx.listener(|this, _, w, cx| this.open_modal(Modal::Update, w, cx)))
+                            .child(format!("Update available: v{v}")),
+                    );
+                }
+            }
+            UpdateStatus::Downloading { downloaded, total } => {
+                let v = self.state.update.release.as_ref().map(|r| r.version.as_str()).unwrap_or("");
+                let label = match total.filter(|&t| t > 0) {
+                    Some(t) => format!("Downloading v{v} ({}%)", ((*downloaded).min(t) * 100) / t),
+                    None => format!("Downloading v{v}…"),
+                };
+                right = right.child(
+                    kit::status_item("sb-update", p, m)
+                        .text_color(p.accent)
+                        .on_click(cx.listener(|this, _, w, cx| this.open_modal(Modal::Update, w, cx)))
+                        .child(Spinner::new().xsmall())
+                        .child(label),
+                );
+            }
+            UpdateStatus::Verifying => {
+                right = right.child(
+                    kit::status_item("sb-update", p, m)
+                        .text_color(p.accent)
+                        .on_click(cx.listener(|this, _, w, cx| this.open_modal(Modal::Update, w, cx)))
+                        .child(Spinner::new().xsmall())
+                        .child("Verifying update…"),
+                );
+            }
+            UpdateStatus::ReadyToInstall(staged) => {
+                let v = staged.version.clone();
+                right = right.child(
+                    kit::status_item("sb-update", p, m)
+                        .text_color(p.ok)
+                        .on_click(cx.listener(|this, _, w, cx| this.open_modal(Modal::Update, w, cx)))
+                        .child(format!("Restart to update: v{v}")),
+                );
+            }
+            UpdateStatus::Installing | UpdateStatus::Restarting => {
+                right = right.child(kit::status_item("sb-update", p, m).text_color(p.accent).child(Spinner::new().xsmall()).child("Installing update…"));
+            }
+            UpdateStatus::Checking => {
+                right = right.child(
+                    kit::status_item("sb-update", p, m)
+                        .text_color(p.muted)
+                        .on_click(cx.listener(|this, _, w, cx| this.open_modal(Modal::Update, w, cx)))
+                        .child(Spinner::new().xsmall())
+                        .child("Checking for updates…"),
+                );
+            }
+            UpdateStatus::Idle | UpdateStatus::UpToDate | UpdateStatus::ManagedByApt | UpdateStatus::Error(_) => {}
         }
         if !narrow {
-            right = right.child(div().flex_none().px_2().text_size(m.caption).text_color(p.faint).child(concat!("v", env!("CARGO_PKG_VERSION"))));
+            right = right.child(
+                kit::status_item("sb-version", p, m)
+                    .text_color(p.faint)
+                    .on_click(cx.listener(|this, _, w, cx| this.open_modal(Modal::Update, w, cx)))
+                    .child(concat!("v", env!("CARGO_PKG_VERSION"))),
+            );
         }
         h_flex().flex_none().w_full().h(m.status_bar).bg(p.s1).border_t_1().border_color(p.border).child(left.flex_1()).child(right)
     }

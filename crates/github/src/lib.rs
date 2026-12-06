@@ -4,11 +4,14 @@
 //! Avatar requests use `avatars.githubusercontent.com` (§9.2).
 
 use std::collections::HashSet;
+use std::path::Path;
 use std::time::{Duration, SystemTime};
 
 use reqwest::{StatusCode, Url, header, redirect};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use tokio::io::AsyncWriteExt;
 
 pub const API: &str = "https://api.github.com";
 pub const WEB: &str = "https://github.com";
@@ -64,8 +67,13 @@ pub type Result<T> = std::result::Result<T, ApiError>;
 #[derive(Clone)]
 pub struct GitHub {
     http: reqwest::Client,
+    /// Unauthenticated client for public release-asset downloads, allowing
+    /// HTTPS redirects strictly to GitHub's release asset CDN hosts.
+    download_http: reqwest::Client,
     token: Option<String>,
     api: String,
+    /// Loopback test server origin set only via [`Self::with_api_base`].
+    test_origin: Option<String>,
 }
 
 impl std::fmt::Debug for GitHub {
@@ -179,10 +187,34 @@ pub struct PullRequest {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReleaseAsset {
+    pub name: String,
+    pub browser_download_url: String,
+    #[serde(default)]
+    pub size: u64,
+    #[serde(default)]
+    pub content_type: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Release {
     pub tag_name: String,
     pub html_url: String,
+    #[serde(default)]
     pub name: Option<String>,
+    #[serde(default)]
+    pub body: Option<String>,
+    #[serde(default)]
+    pub published_at: Option<String>,
+    #[serde(default)]
+    pub assets: Vec<ReleaseAsset>,
+}
+
+/// Outcome of streaming a release asset to disk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DownloadedFile {
+    pub bytes: u64,
+    pub sha256: String,
 }
 
 pub enum Conditional<T> {
@@ -268,6 +300,90 @@ fn check_redirect(destination: &Url, previous: &[Url]) -> std::result::Result<()
     Ok(())
 }
 
+fn release_download_url(url: &Url) -> bool {
+    url.scheme() == "https"
+        && matches!(url.host_str(), Some("github.com" | "objects.githubusercontent.com" | "release-assets.githubusercontent.com"))
+        && url.port().is_none()
+        && url.username().is_empty()
+        && url.password().is_none()
+}
+
+fn check_release_redirect(destination: &Url, previous: &[Url], test_origin: Option<&str>) -> std::result::Result<(), &'static str> {
+    if previous.len() > MAX_REDIRECTS {
+        return Err("GitHub release download redirect limit exceeded");
+    }
+    if let Some(origin) = test_origin {
+        if destination.origin().ascii_serialization() == origin {
+            return Ok(());
+        }
+    }
+    if !release_download_url(destination) {
+        return Err("GitHub release download redirect is outside the HTTPS host allowlist");
+    }
+    Ok(())
+}
+
+/// Checks that a release asset URL belongs to `https://github.com/{owner}/{repo}/releases/download/...`
+/// (or the loopback test server when [`GitHub::with_api_base`] is active).
+pub fn validate_release_asset_url(url_str: &str, owner: &str, repo: &str) -> Result<Url> {
+    validate_release_asset_url_with_test(url_str, owner, repo, None)
+}
+
+fn validate_release_asset_url_with_test(url_str: &str, owner: &str, repo: &str, test_origin: Option<&str>) -> Result<Url> {
+    let url = Url::parse(url_str).map_err(|_| ApiError::Forbidden("invalid release asset URL".into()))?;
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err(ApiError::Forbidden("release asset URL must not contain credentials".into()));
+    }
+    if let Some(origin) = test_origin {
+        if url.origin().ascii_serialization() == origin {
+            return Ok(url);
+        }
+    }
+    if url.scheme() != "https" || url.host_str() != Some("github.com") || url.port().is_some() {
+        return Err(ApiError::Forbidden("release asset URL must use https://github.com".into()));
+    }
+    let segments: Vec<&str> = url.path_segments().map(|s| s.collect()).unwrap_or_default();
+    if segments.len() < 6
+        || !segments[0].eq_ignore_ascii_case(owner)
+        || !segments[1].eq_ignore_ascii_case(repo)
+        || segments[2] != "releases"
+        || segments[3] != "download"
+        || segments.iter().any(|s| s.is_empty() || *s == "." || *s == "..")
+    {
+        return Err(ApiError::Forbidden("release asset URL does not match the release repository".into()));
+    }
+    Ok(url)
+}
+
+fn build_download_client(test_origin: Option<String>) -> reqwest::Client {
+    reqwest::Client::builder()
+        .user_agent(concat!("gh-rustop/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(15))
+        .read_timeout(Duration::from_secs(60))
+        .redirect(redirect::Policy::custom(move |attempt| match check_release_redirect(attempt.url(), attempt.previous(), test_origin.as_deref()) {
+            Ok(()) => attempt.follow(),
+            Err(error) => attempt.error(error),
+        }))
+        .build()
+        .expect("download http client")
+}
+
+fn loopback_origin(base: &str) -> Option<String> {
+    let url = Url::parse(base).ok()?;
+    let is_loopback = matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]"));
+    (url.scheme() == "http" && is_loopback).then(|| url.origin().ascii_serialization())
+}
+
+fn hex_lower(bytes: &[u8]) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = String::with_capacity(bytes.len() * 2);
+    for &b in bytes {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
 fn net(e: reqwest::Error) -> ApiError {
     ApiError::Network(e.without_url().to_string())
 }
@@ -284,12 +400,14 @@ impl GitHub {
             }))
             .build()
             .expect("http client");
-        Self { http, token, api: API.into() }
+        Self { http, download_http: build_download_client(None), token, api: API.into(), test_origin: None }
     }
 
     /// For tests against a local server.
     pub fn with_api_base(mut self, base: &str) -> Self {
         self.api = base.trim_end_matches('/').to_string();
+        self.test_origin = loopback_origin(&self.api);
+        self.download_http = build_download_client(self.test_origin.clone());
         self
     }
 
@@ -451,6 +569,75 @@ impl GitHub {
         let etag = resp.headers().get(header::ETAG).and_then(|v| v.to_str().ok()).map(str::to_string);
         let value = resp.json().await.map_err(net)?;
         Ok(Conditional::Fresh { value, etag })
+    }
+
+    /// Downloads a small text release asset (such as `SHA256SUMS-*.txt`) over
+    /// HTTPS without sending credentials, enforcing a strict size cap.
+    pub async fn download_release_text(&self, url: &str, owner: &str, repo: &str, max_bytes: u64) -> Result<String> {
+        let url = validate_release_asset_url_with_test(url, owner, repo, self.test_origin.as_deref())?;
+        let mut resp = Self::check(self.download_http.get(url).send().await.map_err(net)?).await?;
+        if resp.content_length().is_some_and(|n| n > max_bytes) {
+            return Err(ApiError::Network(format!("release checksum file exceeds {} byte limit", max_bytes)));
+        }
+        let mut buf = Vec::new();
+        while let Some(chunk) = resp.chunk().await.map_err(net)? {
+            if (buf.len() as u64).saturating_add(chunk.len() as u64) > max_bytes {
+                return Err(ApiError::Network(format!("release checksum file exceeds {} byte limit", max_bytes)));
+            }
+            buf.extend_from_slice(&chunk);
+        }
+        String::from_utf8(buf).map_err(|_| ApiError::Network("release checksum file is not valid UTF-8".into()))
+    }
+
+    /// Streams a release package asset to `dest`, hashing it with SHA-256 on
+    /// the fly and reporting `(downloaded_bytes, total_bytes)`. Removes `dest`
+    /// if the transfer fails or exceeds `max_bytes`.
+    pub async fn download_release_file(
+        &self,
+        url: &str,
+        owner: &str,
+        repo: &str,
+        dest: &Path,
+        max_bytes: u64,
+        mut on_progress: impl FnMut(u64, Option<u64>),
+    ) -> Result<DownloadedFile> {
+        let url = validate_release_asset_url_with_test(url, owner, repo, self.test_origin.as_deref())?;
+        let mut resp = Self::check(self.download_http.get(url).send().await.map_err(net)?).await?;
+        let total = resp.content_length();
+        if total.is_some_and(|n| n > max_bytes) {
+            return Err(ApiError::Network(format!("release package exceeds {} byte limit", max_bytes)));
+        }
+        let mut opts = tokio::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(dest).await.map_err(|e| ApiError::Network(format!("couldn't create {}: {e}", dest.display())))?;
+        let mut hasher = Sha256::new();
+        let mut written: u64 = 0;
+        let result: Result<()> = async {
+            while let Some(chunk) = resp.chunk().await.map_err(net)? {
+                let next = written.saturating_add(chunk.len() as u64);
+                if next > max_bytes {
+                    return Err(ApiError::Network(format!("release package exceeds {} byte limit", max_bytes)));
+                }
+                hasher.update(&chunk);
+                file.write_all(&chunk).await.map_err(|e| ApiError::Network(format!("couldn't write update file: {e}")))?;
+                written = next;
+                on_progress(written, total);
+            }
+            file.flush().await.map_err(|e| ApiError::Network(format!("couldn't flush update file: {e}")))?;
+            file.sync_all().await.map_err(|e| ApiError::Network(format!("couldn't sync update file: {e}")))?;
+            Ok(())
+        }
+        .await;
+        drop(file);
+        if let Err(err) = result {
+            let _ = tokio::fs::remove_file(dest).await;
+            return Err(err);
+        }
+        Ok(DownloadedFile { bytes: written, sha256: hex_lower(&hasher.finalize()) })
     }
 
     // ------------------------------------------------------------ avatars
@@ -1209,5 +1396,132 @@ mod tests {
     fn avatar_urls() {
         assert_eq!(avatar_url_for_email("123+octo@users.noreply.github.com", 64), "https://avatars.githubusercontent.com/octo?s=64");
         assert!(avatar_url_for_email("a@b.com", 64).contains("email=a%40b.com"));
+    }
+
+    #[test]
+    fn release_asset_url_allowlist() {
+        assert!(
+            validate_release_asset_url("https://github.com/aaroncchung/gh-rustop/releases/download/v0.2.1/gh-rustop.exe", "aaroncchung", "gh-rustop").is_ok()
+        );
+        assert!(
+            validate_release_asset_url("https://github.com/AaronCChung/gh-rustop/releases/download/v0.2.1/SHA256SUMS-windows.txt", "aaroncchung", "gh-rustop")
+                .is_ok()
+        );
+        // Reject HTTP, wrong repo, wrong host, port, credentials, traversal.
+        for bad in [
+            "http://github.com/aaroncchung/gh-rustop/releases/download/v0.2.1/a.exe",
+            "https://evil.example/aaroncchung/gh-rustop/releases/download/v0.2.1/a.exe",
+            "https://github.com/other/gh-rustop/releases/download/v0.2.1/a.exe",
+            "https://github.com:444/aaroncchung/gh-rustop/releases/download/v0.2.1/a.exe",
+            "https://user:pass@github.com/aaroncchung/gh-rustop/releases/download/v0.2.1/a.exe",
+            "https://github.com/aaroncchung/gh-rustop/releases/download/v0.2.1/../evil.exe",
+            "https://objects.githubusercontent.com/github-production-release-asset/foo",
+        ] {
+            assert!(validate_release_asset_url(bad, "aaroncchung", "gh-rustop").is_err(), "accepted {bad}");
+        }
+    }
+
+    #[test]
+    fn release_redirect_allowlist() {
+        let origin = vec![Url::parse("https://github.com/aaroncchung/gh-rustop/releases/download/v0.2.1/a.exe").unwrap()];
+        for ok in [
+            "https://objects.githubusercontent.com/github-production-release-asset-2e65be/123",
+            "https://release-assets.githubusercontent.com/github-production-release-asset/123",
+            "https://github.com/aaroncchung/gh-rustop/releases/download/v0.2.1/b.exe",
+        ] {
+            let dest = Url::parse(ok).unwrap();
+            assert!(check_release_redirect(&dest, &origin, None).is_ok(), "rejected {ok}");
+        }
+        for bad in [
+            "http://objects.githubusercontent.com/123",
+            "https://evil.example/a.exe",
+            "https://objects.githubusercontent.com:8443/123",
+            "https://user@objects.githubusercontent.com/123",
+        ] {
+            let dest = Url::parse(bad).unwrap();
+            assert!(check_release_redirect(&dest, &origin, None).is_err(), "accepted {bad}");
+        }
+        let too_many: Vec<Url> = (0..=MAX_REDIRECTS).map(|_| origin[0].clone()).collect();
+        let dest = Url::parse("https://objects.githubusercontent.com/123").unwrap();
+        assert!(check_release_redirect(&dest, &too_many, None).is_err());
+    }
+
+    #[test]
+    fn release_deserializes_legacy_and_full_payloads() {
+        let legacy: Release = serde_json::from_value(json!({
+            "tag_name": "v0.2.0",
+            "html_url": "https://github.com/o/r/releases/tag/v0.2.0",
+            "name": "v0.2.0"
+        }))
+        .unwrap();
+        assert!(legacy.assets.is_empty());
+        assert_eq!(legacy.body, None);
+
+        let full: Release = serde_json::from_value(json!({
+            "tag_name": "v0.2.1",
+            "html_url": "https://github.com/o/r/releases/tag/v0.2.1",
+            "name": "v0.2.1",
+            "body": "## Changes\n- Added updater",
+            "published_at": "2026-12-06T00:00:00Z",
+            "assets": [{
+                "name": "gh-rustop.exe",
+                "browser_download_url": "https://github.com/o/r/releases/download/v0.2.1/gh-rustop.exe",
+                "size": 12345,
+                "content_type": "application/octet-stream"
+            }]
+        }))
+        .unwrap();
+        assert_eq!(full.assets.len(), 1);
+        assert_eq!(full.assets[0].size, 12345);
+        assert_eq!(full.body.as_deref(), Some("## Changes\n- Added updater"));
+    }
+
+    #[tokio::test]
+    async fn download_release_file_streams_and_hashes() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let payload = b"hello gh-rustop updater payload".to_vec();
+        let expected_sha = hex_lower(&Sha256::digest(&payload));
+        let server_payload = payload.clone();
+        let server = tokio::spawn(async move {
+            for _ in 0..3 {
+                let (mut sock, _) = listener.accept().await.unwrap();
+                let mut req = [0u8; 1024];
+                let n = sock.read(&mut req).await.unwrap();
+                let text = String::from_utf8_lossy(&req[..n]);
+                assert!(!text.to_ascii_lowercase().contains("authorization:"), "download must not send auth header");
+                let resp = format!("HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", server_payload.len());
+                sock.write_all(resp.as_bytes()).await.unwrap();
+                sock.write_all(&server_payload).await.unwrap();
+            }
+        });
+        let base = format!("http://{addr}");
+        let gh = GitHub::new(Some("gho_secret_token".into())).with_api_base(&base);
+        let dir = std::env::temp_dir().join(format!("gh-rustop-dl-test-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let dest = dir.join("payload.bin");
+        let mut progress = Vec::new();
+        let dl = gh.download_release_file(&format!("{base}/asset"), "o", "r", &dest, 1024, |got, total| progress.push((got, total))).await.unwrap();
+        assert_eq!(dl.bytes, payload.len() as u64);
+        assert_eq!(dl.sha256, expected_sha);
+        assert_eq!(std::fs::read(&dest).unwrap(), payload);
+        assert!(!progress.is_empty());
+
+        // Exceeding max_bytes fails and removes the partial file.
+        let capped = dir.join("capped.bin");
+        let err = gh.download_release_file(&format!("{base}/asset"), "o", "r", &capped, 8, |_, _| {}).await.unwrap_err();
+        assert!(err.to_string().contains("limit"));
+        assert!(!capped.exists());
+
+        // Refuses to overwrite an already-existing file (`create_new`).
+        let existing = dir.join("existing.bin");
+        std::fs::write(&existing, b"keep-me").unwrap();
+        let err = gh.download_release_file(&format!("{base}/asset"), "o", "r", &existing, 1024, |_, _| {}).await.unwrap_err();
+        assert!(err.to_string().contains("couldn't create"));
+        assert_eq!(std::fs::read(&existing).unwrap(), b"keep-me");
+
+        let _ = std::fs::remove_dir_all(&dir);
+        server.await.unwrap();
     }
 }

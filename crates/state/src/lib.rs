@@ -16,6 +16,7 @@ mod history;
 pub mod links;
 mod repos;
 mod sync;
+mod updater;
 
 pub use action::{Action, PublishOptions};
 pub use controller::{Controller, ControllerConfig};
