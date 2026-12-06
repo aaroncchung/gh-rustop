@@ -197,7 +197,11 @@ pub fn run_all(report: &mut EvalReport, repos: &BTreeMap<String, PathBuf>, opts:
         return;
     }
     if !sys::has_display() {
-        report.notes.push("No GUI display detected (WAYLAND_DISPLAY/DISPLAY unset); skipped live GUI scenarios (P1-P4, P6, P9-P12).".into());
+        report.record_invariant(
+            "invariant.gui.display",
+            false,
+            "no GUI display detected (WAYLAND_DISPLAY/DISPLAY unset); live GUI scenarios (P1-P4, P6, P9-P12) were skipped",
+        );
         return;
     }
 

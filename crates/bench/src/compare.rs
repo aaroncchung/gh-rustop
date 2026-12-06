@@ -115,10 +115,16 @@ pub fn compare(base: &EvalReport, cand: &EvalReport, min_pct: f64, max_regressio
     for k in keys {
         let b = &base.metrics[&k];
         let c = &cand.metrics[&k];
-        let (delta_abs, delta_pct, p_value, verdict) = classify_delta(b, c, min_pct);
+        let (delta_abs, delta_pct, p_value, mut verdict) = classify_delta(b, c, min_pct);
         let (bv, cv) = compared_values(b, c);
         if b.gate_stat != c.gate_stat {
-            warnings.push(format!("{k}: baseline gated on {} but candidate on {}; use a baseline from the same harness version", stat_name(b), stat_name(c)));
+            // e.g. a legacy report with one precomputed p95 per run vs raw frame times.
+            warnings.push(format!(
+                "{k}: baseline gated on {} but candidate on {}; not compared, use a baseline from the same harness version",
+                stat_name(b),
+                stat_name(c)
+            ));
+            verdict = ChangeVerdict::Noisy;
         }
         let budget_regressed = b.budget_pass == Some(true) && c.budget_pass == Some(false);
         let gate_metric = !memory_only || b.category == MetricCategory::Memory;
