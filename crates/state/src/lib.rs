@@ -12,6 +12,7 @@ mod branches;
 mod changes;
 mod conflicts;
 mod github;
+mod graph;
 mod history;
 pub mod links;
 mod repos;

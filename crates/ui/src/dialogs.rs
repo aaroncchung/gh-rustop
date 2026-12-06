@@ -475,6 +475,7 @@ impl AppView {
             cmd!("Show pull requests", sc("ShowPullRequests"), |v: &mut AppView, _w, cx| v.select_panel(crate::shell::Panel::PullRequests, cx));
             cmd!("Show branches", sc("ShowBranches"), |v: &mut AppView, _w, cx| v.select_panel(crate::shell::Panel::Branches, cx));
             cmd!("Show stashes", sc("ShowStashes"), |v: &mut AppView, _w, cx| v.select_panel(crate::shell::Panel::Stashes, cx));
+            cmd!("Show graph", sc("ShowGraph"), |v: &mut AppView, _w, cx| v.select_panel(crate::shell::Panel::Graph, cx));
             cmd!("Switch branch…", sc("BranchPicker"), |v: &mut AppView, w, cx| v.open_modal(Modal::Branches(BranchMode::Switch), w, cx));
             cmd!("New branch…", sc("NewBranch"), |v: &mut AppView, w, cx| v.open_modal(Modal::CreateBranch { start: None }, w, cx));
             if let Some(b) = self.repo().and_then(|r| r.current_branch()).map(String::from) {

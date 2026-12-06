@@ -73,6 +73,11 @@ pub struct AppView {
     /// R-118: `End` was pressed for this history generation; `true` once
     /// the walk is done and the last row's page was requested.
     pub history_end_pending: Option<(u64, bool)>,
+    pub graph_scroll: UniformListScrollHandle,
+    /// A ref picked in the Graph panel whose commit isn't laid out yet.
+    pub graph_jump: Option<gh_rustop_state::git::ObjectId>,
+    /// Rows laid out when the jump started, to bound how far it walks.
+    pub graph_jump_start: usize,
     pub diff_scroll: UniformListScrollHandle,
     /// Gutter drag in progress, tied to its file and diff (R-46).
     pub diff_drag: Option<crate::diff::DiffDrag>,
@@ -266,6 +271,9 @@ impl AppView {
             lines_picked_cache: None,
             history_scroll: UniformListScrollHandle::new(),
             history_end_pending: None,
+            graph_scroll: UniformListScrollHandle::new(),
+            graph_jump: None,
+            graph_jump_start: 0,
             diff_scroll: UniformListScrollHandle::new(),
             diff_drag: None,
             diff_cursor: None,
@@ -336,6 +344,7 @@ impl AppView {
             self.selected_pr = None;
             self.selected_branch = None;
             self.selected_stash = None;
+            self.graph_jump = None;
             self.collapsed.clear();
             self.collapse_gen += 1;
             self.tree_cache = None;
@@ -418,6 +427,9 @@ impl AppView {
                 crate::history::EndStep::Jump if self.state.tab == Tab::History => self.move_history_selection(i64::MAX),
                 crate::history::EndStep::Jump => self.history_end_pending = None,
             }
+        }
+        if self.graph_jump.is_some() {
+            self.continue_graph_jump();
         }
         if old.settings.diffs.layout != self.state.settings.diffs.layout {
             self.diff_split = self.state.settings.diffs.layout == DiffLayout::Split;
@@ -537,6 +549,11 @@ impl AppView {
             self.select_panel(Panel::Branches, cx);
         }
     }
+    fn on_show_graph(&mut self, _: &ShowGraph, _: &mut Window, cx: &mut Context<Self>) {
+        if self.repo().is_some() {
+            self.select_panel(Panel::Graph, cx);
+        }
+    }
     fn on_show_stashes(&mut self, _: &ShowStashes, _: &mut Window, cx: &mut Context<Self>) {
         if self.repo().is_some() {
             self.select_panel(Panel::Stashes, cx);
@@ -653,6 +670,7 @@ impl AppView {
         match self.panel() {
             Panel::Changes => self.move_changes_selection(delta),
             Panel::History => self.move_history_selection(delta),
+            Panel::Graph => self.move_graph_selection(delta),
             Panel::PullRequests | Panel::Branches | Panel::Stashes => {}
         }
         let _ = window;
@@ -780,6 +798,7 @@ impl Render for AppView {
             .on_action(cx.listener(Self::on_show_prs))
             .on_action(cx.listener(Self::on_show_branches))
             .on_action(cx.listener(Self::on_show_stashes))
+            .on_action(cx.listener(Self::on_show_graph))
             .on_action(cx.listener(Self::on_switch_repo))
             .on_action(cx.listener(Self::on_branch_picker))
             .on_action(cx.listener(Self::on_new_branch))
@@ -822,7 +841,13 @@ impl Render for AppView {
             // `TitleBar` don't call `window.prevent_default()` and block Windows
             // non-client hit testing (minimize, maximize, close, caption drag).
             .child(
-                h_flex().flex_1().min_h_0().w_full().track_focus(&self.focus).child(self.render_rail(cx)).child(div().flex_1().min_w_0().h_full().child(main)),
+                h_flex()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .track_focus(&self.focus)
+                    .child(self.render_rail(cx))
+                    .child(v_flex().flex_1().min_w_0().h_full().child(main)),
             )
             .child(self.render_status_bar(window, cx))
             .child(self.render_toasts(cx))
