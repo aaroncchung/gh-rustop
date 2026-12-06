@@ -39,6 +39,16 @@ pub enum MetricCategory {
     Resource,
 }
 
+/// Which statistic a metric's budget, score and comparison use.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GateStat {
+    #[default]
+    Median,
+    /// Per-frame / per-key metrics (P9, P11) keep every sample and gate on p95.
+    P95,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MetricSummary {
     pub unit: MetricUnit,
@@ -57,6 +67,12 @@ pub struct MetricSummary {
     /// Robust spread: `iqr / median * 100.0` (0 when single sample or median == 0).
     pub spread_pct: f64,
     pub noisy: bool,
+    #[serde(default)]
+    pub gate_stat: GateStat,
+    /// Scenario that produced the metric (`--only` names), used by `compare`
+    /// to tell a dropped metric from one whose scenario wasn't run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scenario: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub alloc: Option<AllocStats>,
 }
@@ -76,7 +92,22 @@ impl MetricSummary {
         let spread_pct = if n >= 3 && median.abs() > 1e-6 { (iqr / median.abs()) * 100.0 } else { 0.0 };
         let noisy = n >= 3 && spread_pct > 15.0 && iqr > 1.0;
         let budget_pass = budget.map(|b| median <= b);
-        Self { unit, category, budget, budget_pass, samples, median, p95, min, max, iqr, spread_pct, noisy, alloc }
+        Self { unit, category, budget, budget_pass, samples, median, p95, min, max, iqr, spread_pct, noisy, gate_stat: GateStat::Median, scenario: None, alloc }
+    }
+
+    /// Gates, scores and compares on p95 instead of the median.
+    pub fn gated_p95(mut self) -> Self {
+        self.gate_stat = GateStat::P95;
+        self.budget_pass = self.budget.map(|b| self.p95 <= b);
+        self
+    }
+
+    /// The gated statistic (median or p95).
+    pub fn value(&self) -> f64 {
+        match self.gate_stat {
+            GateStat::Median => self.median,
+            GateStat::P95 => self.p95,
+        }
     }
 
     pub fn single(value: f64, unit: MetricUnit, category: MetricCategory, budget: Option<f64>) -> Self {
@@ -194,10 +225,11 @@ pub enum ChangeVerdict {
 
 /// Classifies a metric delta (lower is better) using both effect size and distribution separation.
 pub fn classify_delta(base: &MetricSummary, cand: &MetricSummary, min_pct: f64) -> (f64, f64, f64, ChangeVerdict) {
-    let delta_abs = cand.median - base.median;
-    let delta_pct = if base.median.abs() > 1e-6 {
-        (delta_abs / base.median.abs()) * 100.0
-    } else if cand.median.abs() <= 1e-6 {
+    let (bv, cv) = (base.value(), cand.value());
+    let delta_abs = cv - bv;
+    let delta_pct = if bv.abs() > 1e-6 {
+        (delta_abs / bv.abs()) * 100.0
+    } else if cv.abs() <= 1e-6 {
         0.0
     } else {
         100.0
@@ -225,7 +257,9 @@ pub fn classify_delta(base: &MetricSummary, cand: &MetricSummary, min_pct: f64) 
         if p_val > 0.10 {
             return (delta_abs, delta_pct, p_val, ChangeVerdict::Noisy);
         }
-    } else if base.noisy || cand.noisy {
+    } else if base.noisy || cand.noisy || matches!(base.category, MetricCategory::Latency | MetricCategory::Cpu) {
+        // A single timing or CPU reading can't be told apart from jitter;
+        // memory, size and count readings are stable enough to classify.
         return (delta_abs, delta_pct, p_val, ChangeVerdict::Noisy);
     }
 
@@ -250,5 +284,26 @@ mod tests {
 
         let (_, _, _, vn) = classify_delta(&base, &noisy, 3.0);
         assert!(matches!(vn, ChangeVerdict::Noisy | ChangeVerdict::Unchanged));
+    }
+
+    #[test]
+    fn single_latency_samples_are_noisy_but_memory_is_classified() {
+        let b = MetricSummary::single(100.0, MetricUnit::Ms, MetricCategory::Latency, None);
+        let c = MetricSummary::single(150.0, MetricUnit::Ms, MetricCategory::Latency, None);
+        assert_eq!(classify_delta(&b, &c, 3.0).3, ChangeVerdict::Noisy);
+        let bm = MetricSummary::single(80.0, MetricUnit::Mb, MetricCategory::Memory, None);
+        let cm = MetricSummary::single(100.0, MetricUnit::Mb, MetricCategory::Memory, None);
+        assert_eq!(classify_delta(&bm, &cm, 3.0).3, ChangeVerdict::Regressed);
+    }
+
+    #[test]
+    fn p95_gate_uses_tail_not_median() {
+        let mut frames = vec![8.0; 18];
+        frames.extend([40.0, 40.0]);
+        let m = MetricSummary::from_samples(frames, MetricUnit::Ms, MetricCategory::Latency, Some(16.67), None);
+        assert_eq!(m.budget_pass, Some(true));
+        let m = m.gated_p95();
+        assert!(m.value() > 16.67);
+        assert_eq!(m.budget_pass, Some(false));
     }
 }

@@ -109,7 +109,10 @@ pub fn sample_tree(root: u32, elapsed_ms: f64) -> Option<ResourceSample> {
     if pids.is_empty() {
         return None;
     }
-    let mut sample = ResourceSample { elapsed_ms, process_count: pids.len() as u32, total_processes_spawned: pids.len() as u32, ..Default::default() };
+    // `total_processes_spawned` stays 0: /proc only shows live children, so
+    // short-lived `git` runs are invisible here. The app's own git counters
+    // (scenario `git_spawns`) cover both OSes.
+    let mut sample = ResourceSample { elapsed_ms, process_count: pids.len() as u32, ..Default::default() };
     let mut seen = 0u32;
     for pid in pids {
         if let Ok(rollup) = fs::read_to_string(format!("/proc/{pid}/smaps_rollup")) {
