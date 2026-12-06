@@ -1029,10 +1029,6 @@ pub fn parse_refresh_token(v: &Value, status: u16) -> Result<OAuthToken> {
     }
     match v["error"].as_str() {
         Some("bad_refresh_token" | "invalid_grant" | "expired_token" | "access_denied") => Err(ApiError::Unauthorized),
-        Some("slow_down") => {
-            let wait = v["interval"].as_u64().unwrap_or(10);
-            Err(ApiError::RateLimited { reset_at: unix_now().saturating_add(i64::try_from(wait).unwrap_or(10)) })
-        }
         Some(err) => {
             let desc = v["error_description"].as_str().filter(|s| !s.is_empty()).unwrap_or(err);
             Err(ApiError::Other { status, message: desc.to_string() })
@@ -1517,57 +1513,10 @@ mod tests {
         for err in ["bad_refresh_token", "invalid_grant", "expired_token", "access_denied"] {
             assert!(matches!(parse_refresh_token(&json!({"error": err}), 200), Err(ApiError::Unauthorized)), "{err}");
         }
-        assert!(matches!(parse_refresh_token(&json!({"error": "slow_down", "interval": 30}), 200), Err(ApiError::RateLimited { .. })));
         assert!(matches!(
             parse_refresh_token(&json!({"error": "server_error", "error_description": "try later"}), 200),
             Err(ApiError::Other { status: 200, message }) if message == "try later"
         ));
-    }
-
-    #[tokio::test]
-    async fn refresh_access_token_sends_device_flow_grant_without_secret() {
-        use tokio::io::{AsyncReadExt, AsyncWriteExt};
-        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-        let addr = listener.local_addr().unwrap();
-        let server = tokio::spawn(async move {
-            // 1. Success response with rotated refresh token.
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let mut req = [0u8; 4096];
-            let n = sock.read(&mut req).await.unwrap();
-            let text = String::from_utf8_lossy(&req[..n]);
-            assert!(text.starts_with("POST /login/oauth/access_token "), "{text}");
-            let body = text.split("\r\n\r\n").nth(1).unwrap_or("");
-            let sent: Value = serde_json::from_str(body).unwrap();
-            assert_eq!(sent["client_id"], "Ov23test");
-            assert_eq!(sent["grant_type"], "refresh_token");
-            assert_eq!(sent["refresh_token"], "ghr_old");
-            assert!(sent.get("client_secret").is_none());
-            let payload = r#"{"access_token":"gho_fresh","expires_in":28800,"refresh_token":"ghr_new","refresh_token_expires_in":15897600}"#;
-            let resp = format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}", payload.len());
-            sock.write_all(resp.as_bytes()).await.unwrap();
-
-            // 2. HTTP 400 with bad_refresh_token maps to Unauthorized.
-            let (mut sock, _) = listener.accept().await.unwrap();
-            let _ = sock.read(&mut req).await.unwrap();
-            let payload = r#"{"error":"bad_refresh_token","error_description":"The refresh token passed is incorrect or expired."}"#;
-            let resp = format!(
-                "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
-                payload.len()
-            );
-            sock.write_all(resp.as_bytes()).await.unwrap();
-        });
-
-        let gh = GitHub::new(None).with_api_base(&format!("http://{addr}"));
-        let tok = gh.refresh_access_token("Ov23test", "ghr_old").await.unwrap();
-        assert_eq!(tok.access_token, "gho_fresh");
-        assert_eq!(tok.expires_in, Some(28800));
-        assert_eq!(tok.refresh_token.as_deref(), Some("ghr_new"));
-        assert_eq!(tok.refresh_token_expires_in, Some(15897600));
-
-        let err = gh.refresh_access_token("Ov23test", "ghr_bad").await.unwrap_err();
-        assert!(matches!(err, ApiError::Unauthorized));
-
-        server.await.unwrap();
     }
 
     #[test]

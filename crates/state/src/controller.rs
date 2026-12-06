@@ -416,7 +416,7 @@ pub(crate) struct Engine {
     pub token: Option<String>,
     pub(crate) auth: Option<crate::github::StoredAuth>,
     pub(crate) refresh_in_flight: bool,
-    pub(crate) refresh_waiters: Vec<Box<dyn FnOnce(&mut Engine, crate::github::RefreshOutcome) + Send>>,
+    pub(crate) refresh_waiters: Vec<crate::github::RefreshWaiter>,
     pub(crate) refresh_retry_after: Option<Instant>,
     pub(crate) verify_in_flight: bool,
     pub(crate) user_profile_verified: bool,
@@ -1297,10 +1297,10 @@ impl Engine {
             HelperRequest::Credential { action, input } => {
                 if self.should_refresh_before_credential(&action, &input) {
                     let auth_gen = self.auth_gen;
-                    self.refresh_auth(Some(Box::new(move |e, _| {
+                    self.refresh_auth(move |e, _| {
                         let resp = if e.auth_gen == auth_gen { e.credential_answer(&action, &input) } else { HelperResponse::Text(String::new()) };
                         let _ = reply.send(resp);
-                    })));
+                    });
                 } else {
                     let _ = reply.send(self.credential_answer(&action, &input));
                 }
@@ -2211,10 +2211,10 @@ mod tests {
             r.prs.loading = true;
             let old_gen = e.auth_gen;
             e.bump_auth_gen();
-            e.finish_pr_refresh(id, old_gen, base.clone(), Ok(vec![test_pr(1, None)]));
+            e.finish_pr_refresh(id, old_gen, base.clone(), false, false, Ok(vec![test_pr(1, None)]));
             let r = e.repo().unwrap();
             let stale = (r.prs.list.len(), r.prs.owner_repo.clone(), r.prs.loading);
-            e.finish_pr_refresh(id, e.auth_gen, base, Ok(vec![test_pr(1, None)]));
+            e.finish_pr_refresh(id, e.auth_gen, base, false, false, Ok(vec![test_pr(1, None)]));
             (stale, e.repo().unwrap().prs.list.len())
         })
         .await;
@@ -2232,11 +2232,11 @@ mod tests {
         let denied = on_engine(&ctrl, move |e| {
             let base = ("o".to_string(), "r".to_string());
             e.repo_mut().unwrap().prs.base_repo = Some(base.clone());
-            e.finish_pr_refresh(id, e.auth_gen, base.clone(), Ok(vec![test_pr(5, Some("old")), test_pr(6, Some("same"))]));
+            e.finish_pr_refresh(id, e.auth_gen, base.clone(), false, false, Ok(vec![test_pr(5, Some("old")), test_pr(6, Some("same"))]));
             e.finish_rerun(id, 5, RerunOutcome { started: 0, denied: 1, err: None });
             e.finish_rerun(id, 6, RerunOutcome { started: 0, denied: 1, err: None });
             let before = e.repo().unwrap().prs.rerun_denied.clone();
-            e.finish_pr_refresh(id, e.auth_gen, base, Ok(vec![test_pr(5, Some("new")), test_pr(6, Some("same"))]));
+            e.finish_pr_refresh(id, e.auth_gen, base, false, false, Ok(vec![test_pr(5, Some("new")), test_pr(6, Some("same"))]));
             (before, e.repo().unwrap().prs.rerun_denied.clone())
         })
         .await;
@@ -2388,14 +2388,17 @@ mod tests {
 
     #[tokio::test]
     async fn oauth_refresh_coalesces_concurrent_callers_and_rotates_token() {
-        use crate::github::{RefreshOutcome, StoredAuth};
+        use crate::github::StoredAuth;
         use std::sync::atomic::AtomicUsize;
 
         let refresh_calls = Arc::new(AtomicUsize::new(0));
         let calls = refresh_calls.clone();
         let (base, server) = spawn_mock_oauth_server(move |line, req| {
             assert!(line.starts_with("POST /login/oauth/access_token "), "{line}");
-            assert!(req.contains("ghr_old_token"), "{req}");
+            let body = req.split_once("\r\n\r\n").map_or("", |(_, b)| b);
+            let body: serde_json::Value = serde_json::from_str(body).unwrap();
+            // Device Flow refreshes send no client_secret.
+            assert_eq!(body, serde_json::json!({ "client_id": "Ov23test", "grant_type": "refresh_token", "refresh_token": "ghr_old_token" }));
             calls.fetch_add(1, Ordering::SeqCst);
             ("200 OK", r#"{"access_token":"gho_new_token","expires_in":28800,"refresh_token":"ghr_new_token","refresh_token_expires_in":15897600}"#.into())
         })
@@ -2416,8 +2419,8 @@ mod tests {
                 refresh_token_expires_at: Some(now() + 3600),
                 client_id: Some("Ov23test".into()),
             });
-            e.refresh_auth(Some(Box::new(move |_, out| o1.lock().push(out))));
-            e.refresh_auth(Some(Box::new(move |_, out| o2.lock().push(out))));
+            e.refresh_auth(move |_, refreshed| o1.lock().push(refreshed));
+            e.refresh_auth(move |_, refreshed| o2.lock().push(refreshed));
         })
         .await;
 
@@ -2425,7 +2428,7 @@ mod tests {
         while outcomes.lock().len() < 2 && Instant::now() < deadline {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
-        assert_eq!(*outcomes.lock(), vec![RefreshOutcome::Refreshed, RefreshOutcome::Refreshed]);
+        assert_eq!(*outcomes.lock(), vec![true, true]);
         assert_eq!(refresh_calls.load(Ordering::SeqCst), 1, "concurrent refreshes must coalesce into a single exchange");
         let (tok, ref_tok) = on_engine(&ctrl, |e| (e.token.clone(), e.auth.as_ref().and_then(|a| a.refresh_token.clone()))).await;
         assert_eq!(tok.as_deref(), Some("gho_new_token"));
@@ -2541,18 +2544,11 @@ mod tests {
         .await;
 
         // Wait for the failed refresh attempt to finish.
-        assert!(
-            ctrl.wait_for(Duration::from_secs(5), |_| true).await && {
-                let deadline = Instant::now() + Duration::from_secs(5);
-                loop {
-                    let done = on_engine(&ctrl, |e| !e.refresh_in_flight && e.refresh_retry_after.is_some()).await;
-                    if done || Instant::now() >= deadline {
-                        break done;
-                    }
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-            }
-        );
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !on_engine(&ctrl, |e| !e.refresh_in_flight && e.refresh_retry_after.is_some()).await {
+            assert!(Instant::now() < deadline, "refresh never finished");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
         let (user, has_token, has_refresh, notices) = on_engine(&ctrl, |e| {
             (
                 e.state.account.user.as_ref().map(|u| u.login.clone()),
@@ -2573,7 +2569,7 @@ mod tests {
         use crate::github::StoredAuth;
 
         let (base, server) = spawn_mock_oauth_server(move |_, _| {
-            ("200 OK", r#"{"error":"bad_refresh_token","error_description":"The refresh token passed is incorrect or expired."}"#.into())
+            ("400 Bad Request", r#"{"error":"bad_refresh_token","error_description":"The refresh token passed is incorrect or expired."}"#.into())
         })
         .await;
 

@@ -72,12 +72,6 @@ impl std::fmt::Debug for StoredAuth {
     }
 }
 
-impl From<String> for StoredAuth {
-    fn from(access_token: String) -> Self {
-        Self::plain(access_token)
-    }
-}
-
 impl StoredAuth {
     pub(crate) fn plain(access_token: String) -> Self {
         Self { access_token, refresh_token: None, expires_at: None, refresh_token_expires_at: None, client_id: None }
@@ -120,16 +114,10 @@ impl StoredAuth {
     }
 }
 
-/// Result of a single-flight OAuth token refresh attempt.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum RefreshOutcome {
-    /// A fresh access token is now active on `Engine`.
-    Refreshed,
-    /// The refresh token was rejected/expired/revoked; the session has expired.
-    Expired,
-    /// Network/rate-limit/server error; existing credentials were kept.
-    TransientError,
-}
+/// Called when a token refresh ends; the `bool` says whether a fresh access
+/// token is now active (otherwise the old credentials were kept, or the
+/// session ended and `auth_gen` moved on).
+pub(crate) type RefreshWaiter = Box<dyn FnOnce(&mut Engine, bool) + Send>;
 
 /// Proactively refresh an expiring access token this many seconds before expiry
 /// during startup, window focus, or periodic ticks.
@@ -374,20 +362,10 @@ impl Engine {
     }
 
     pub(crate) fn apply_restored_account(&mut self, cached_user: gh_rustop_github::User, auth: StoredAuth) {
-        let auth_gen = self.auth_gen;
-        let needs_refresh = auth.needs_refresh(crate::controller::now(), PROACTIVE_REFRESH_LEAD_SECS);
         self.state.account.user = Some(cached_user);
         self.user_profile_verified = false;
         self.set_auth(Some(auth));
-        if needs_refresh {
-            self.refresh_auth(Some(Box::new(move |e, outcome| {
-                if e.auth_gen == auth_gen && outcome == RefreshOutcome::Refreshed {
-                    e.verify_account_user(true);
-                }
-            })));
-        } else {
-            self.verify_account_user(false);
-        }
+        self.maybe_refresh_token();
     }
 
     pub(crate) fn verify_account_user(&mut self, after_refresh: bool) {
@@ -412,17 +390,8 @@ impl Engine {
                     e.refresh_pull_requests(false);
                     e.check_protected_branch();
                 }
-                Err(ApiError::Unauthorized) => {
-                    if !after_refresh && e.auth.as_ref().is_some_and(StoredAuth::can_refresh) {
-                        e.refresh_auth(Some(Box::new(move |e, outcome| {
-                            if e.auth_gen == auth_gen && outcome == RefreshOutcome::Refreshed {
-                                e.verify_account_user(true);
-                            }
-                        })));
-                    } else {
-                        e.expire_session();
-                    }
-                }
+                Err(ApiError::Unauthorized) if !after_refresh && e.auth.as_ref().is_some_and(StoredAuth::can_refresh) => e.refresh_then_verify(),
+                Err(ApiError::Unauthorized) => e.expire_session(),
                 Err(err) => {
                     e.note_rate_limit(&err);
                     tracing::info!(error = %err, "couldn't refresh the GitHub user");
@@ -435,27 +404,48 @@ impl Engine {
     /// refreshes an expiring OAuth token before it lapses, or retries startup
     /// user verification if it previously failed while offline.
     pub(crate) fn maybe_refresh_token(&mut self) {
-        if self.token.is_none() || self.refresh_in_flight || self.rate_limit_wait().is_some() {
-            return;
-        }
-        if self.refresh_retry_after.is_some_and(|t| t > Instant::now()) {
+        if self.token.is_none() || self.refresh_in_flight || self.rate_limit_wait().is_some() || self.refresh_retry_after.is_some_and(|t| t > Instant::now()) {
             return;
         }
         if self.auth.as_ref().is_some_and(|a| a.needs_refresh(crate::controller::now(), PROACTIVE_REFRESH_LEAD_SECS)) {
-            let auth_gen = self.auth_gen;
-            let need_verify = !self.user_profile_verified;
-            self.refresh_auth(if need_verify {
-                Some(Box::new(move |e, outcome| {
-                    if e.auth_gen == auth_gen && outcome == RefreshOutcome::Refreshed {
-                        e.verify_account_user(true);
-                    }
-                }))
-            } else {
-                None
-            });
+            self.refresh_then_verify();
         } else if !self.user_profile_verified {
             self.verify_account_user(false);
         }
+    }
+
+    /// Refreshes the token, then checks the account with it unless that
+    /// already succeeded.
+    fn refresh_then_verify(&mut self) {
+        self.refresh_then(|e, refreshed| {
+            if refreshed && !e.user_profile_verified {
+                e.verify_account_user(true);
+            }
+        });
+    }
+
+    /// Whether a GitHub call should refresh the token before it runs: it
+    /// wasn't already retried, and a refresh is running or the token expires
+    /// within `CREDENTIAL_REFRESH_LEAD_SECS`.
+    fn refresh_first(&self, retried: bool) -> bool {
+        !retried && (self.refresh_in_flight || self.auth.as_ref().is_some_and(|a| a.needs_refresh(crate::controller::now(), CREDENTIAL_REFRESH_LEAD_SECS)))
+    }
+
+    /// Whether a GitHub call that failed with `err` should refresh the token
+    /// and run once more.
+    fn refresh_after(&self, retried: bool, err: Option<&ApiError>) -> bool {
+        !retried && matches!(err, Some(ApiError::Unauthorized)) && self.auth.as_ref().is_some_and(StoredAuth::can_refresh)
+    }
+
+    /// Refreshes the token, then runs `then` unless the account changed or
+    /// the session expired meanwhile.
+    fn refresh_then(&mut self, then: impl FnOnce(&mut Engine, bool) + Send + 'static) {
+        let auth_gen = self.auth_gen;
+        self.refresh_auth(move |e, refreshed| {
+            if e.auth_gen == auth_gen {
+                then(e, refreshed);
+            }
+        });
     }
 
     /// Whether a `git credential` request for `https://github.com` should wait
@@ -473,25 +463,20 @@ impl Engine {
                 protocol = v;
             }
         }
-        if protocol != "https" || host != "github.com" {
-            return false;
-        }
-        self.refresh_in_flight || self.auth.as_ref().is_some_and(|a| a.needs_refresh(crate::controller::now(), CREDENTIAL_REFRESH_LEAD_SECS))
+        protocol == "https" && host == "github.com" && self.refresh_first(false)
     }
 
     /// Single-flight OAuth token refresh. Because GitHub rotates single-use
     /// refresh tokens on every exchange, at most one refresh request runs at a
     /// time; concurrent callers attach to `refresh_waiters` and receive the
     /// same outcome once the rotated credentials have been stored.
-    pub(crate) fn refresh_auth(&mut self, on_done: Option<Box<dyn FnOnce(&mut Engine, RefreshOutcome) + Send>>) {
-        if let Some(cb) = on_done {
-            self.refresh_waiters.push(cb);
-        }
+    pub(crate) fn refresh_auth(&mut self, on_done: impl FnOnce(&mut Engine, bool) + Send + 'static) {
+        self.refresh_waiters.push(Box::new(on_done));
         if self.refresh_in_flight {
             return;
         }
         let Some((refresh_token, client_id)) = self.auth.as_ref().and_then(|a| a.refresh_token.clone().zip(a.refresh_client_id())) else {
-            self.drain_refresh_waiters(RefreshOutcome::Expired);
+            self.drain_refresh_waiters(false);
             return;
         };
         let auth_gen = self.auth_gen;
@@ -536,26 +521,23 @@ impl Engine {
                         e.refresh_retry_after = None;
                         e.set_auth(Some(next));
                         e.state.errors.retain(|err| err.fix != Some(ErrorFix::SignInAgain));
-                        e.drain_refresh_waiters(RefreshOutcome::Refreshed);
+                        e.drain_refresh_waiters(true);
                     }
-                    Err(ApiError::Unauthorized) => {
-                        e.expire_session();
-                    }
+                    Err(ApiError::Unauthorized) => e.expire_session(),
                     Err(err) => {
                         let backoff = e.note_rate_limit(&err).unwrap_or(REFRESH_RETRY_BACKOFF);
                         e.refresh_retry_after = Some(Instant::now() + backoff);
                         tracing::info!(error = %err, "couldn't refresh the GitHub access token");
-                        e.drain_refresh_waiters(RefreshOutcome::TransientError);
+                        e.drain_refresh_waiters(false);
                     }
                 }
             },
         );
     }
 
-    pub(crate) fn drain_refresh_waiters(&mut self, outcome: RefreshOutcome) {
-        let waiters = std::mem::take(&mut self.refresh_waiters);
-        for cb in waiters {
-            cb(self, outcome);
+    fn drain_refresh_waiters(&mut self, refreshed: bool) {
+        for cb in std::mem::take(&mut self.refresh_waiters) {
+            cb(self, refreshed);
         }
     }
 
@@ -566,13 +548,7 @@ impl Engine {
             self.auth.as_ref().filter(|a| a.can_refresh()).and_then(|a| self.state.account.user.as_ref().map(|u| (u.login.clone(), a.to_keychain_secret())));
         self.set_auth(None);
         self.state.account.user = None;
-        self.user_profile_verified = false;
-        self.refresh_retry_after = None;
-        self.auth_gen += 1;
-        self.auth_gen_live.store(self.auth_gen, Ordering::SeqCst);
-        self.refresh_in_flight = false;
-        self.verify_in_flight = false;
-        self.drain_refresh_waiters(RefreshOutcome::Expired);
+        self.bump_auth_gen();
         if let Some((login, dead_secret)) = dead_refresh {
             if !self.state.account.memory_only && self.os_integration {
                 self.delete_token_if_current(account_key(&login), Some(dead_secret));
@@ -606,6 +582,10 @@ impl Engine {
     fn set_auth(&mut self, auth: Option<StoredAuth>) {
         let token = auth.as_ref().map(|a| a.access_token.clone());
         self.github = self.gh_client(token.clone());
+        if auth.is_none() {
+            self.user_profile_verified = false;
+            self.refresh_retry_after = None;
+        }
         self.token = token;
         self.auth = auth;
         // A new client (or account) starts without the old one's back-off.
@@ -723,7 +703,7 @@ impl Engine {
         self.auth_gen_live.store(self.auth_gen, Ordering::SeqCst);
         self.refresh_in_flight = false;
         self.verify_in_flight = false;
-        self.drain_refresh_waiters(RefreshOutcome::TransientError);
+        self.drain_refresh_waiters(false);
     }
 
     /// Deletes `key`'s token off the controller task, unless another sign-in
@@ -848,8 +828,6 @@ impl Engine {
         }
         let _ = self.store.set_ui::<Option<SavedAccount>>("account", &None);
         self.set_auth(None);
-        self.user_profile_verified = false;
-        self.refresh_retry_after = None;
         let signed_in_gen = self.state.account.signed_in_gen;
         self.state.account = Account { signed_in_gen, ..Account::default() };
         if let Some(r) = self.repo_mut() {
@@ -866,42 +844,19 @@ impl Engine {
         if self.token.is_none() {
             return;
         }
-        if !retried && (self.refresh_in_flight || self.auth.as_ref().is_some_and(|a| a.needs_refresh(crate::controller::now(), CREDENTIAL_REFRESH_LEAD_SECS))) {
-            let auth_gen = self.auth_gen;
-            self.state.account.repos_loading = true;
-            self.refresh_auth(Some(Box::new(move |e, outcome| {
-                if e.auth_gen != auth_gen {
-                    return;
-                }
-                match outcome {
-                    RefreshOutcome::Refreshed => e.load_github_repos_inner(true),
-                    RefreshOutcome::Expired => e.state.account.repos_loading = false,
-                    RefreshOutcome::TransientError => e.load_github_repos_inner(true),
-                }
-            })));
+        self.state.account.repos_loading = true;
+        if self.refresh_first(retried) {
+            self.refresh_then(|e, _| e.load_github_repos_inner(true));
             return;
         }
-        self.state.account.repos_loading = true;
         let gh = self.github.clone();
         let auth_gen = self.auth_gen;
         self.spawn(async move { gh.repositories().await }, move |e, r| {
             if e.auth_gen != auth_gen {
                 return;
             }
-            if !retried && matches!(r, Err(ApiError::Unauthorized)) && e.auth.as_ref().is_some_and(StoredAuth::can_refresh) {
-                e.refresh_auth(Some(Box::new(move |e, outcome| {
-                    if e.auth_gen != auth_gen {
-                        return;
-                    }
-                    match outcome {
-                        RefreshOutcome::Refreshed => e.load_github_repos_inner(true),
-                        RefreshOutcome::Expired => e.state.account.repos_loading = false,
-                        RefreshOutcome::TransientError => {
-                            e.state.account.repos_loading = false;
-                            e.error_text("Couldn't load your repositories", "Couldn't refresh your GitHub sign-in. Check your connection and try again.", None);
-                        }
-                    }
-                })));
+            if e.refresh_after(retried, r.as_ref().err()) {
+                e.refresh_then(|e, _| e.load_github_repos_inner(true));
                 return;
             }
             e.state.account.repos_loading = false;
@@ -1064,16 +1019,13 @@ impl Engine {
             self.error_text("Couldn't publish", "This repository already has an origin remote.", None);
             return;
         }
-        if !after_refresh
-            && (self.refresh_in_flight || self.auth.as_ref().is_some_and(|a| a.needs_refresh(crate::controller::now(), CREDENTIAL_REFRESH_LEAD_SECS)))
-        {
+        if self.refresh_first(after_refresh) {
             let repo_id = r.id;
-            let auth_gen = self.auth_gen;
-            self.refresh_auth(Some(Box::new(move |e, outcome| {
-                if e.auth_gen == auth_gen && e.is_current(repo_id) && outcome != RefreshOutcome::Expired {
+            self.refresh_then(move |e, _| {
+                if e.is_current(repo_id) {
                     e.publish_repo_inner(o, true);
                 }
-            })));
+            });
             return;
         }
         let gh = self.github.clone();
@@ -1162,12 +1114,12 @@ impl Engine {
             if e.auth_gen != auth_gen {
                 return;
             }
-            if !retried && matches!(r, Err(ApiError::Unauthorized)) && e.auth.as_ref().is_some_and(StoredAuth::can_refresh) {
-                e.refresh_auth(Some(Box::new(move |e, outcome| {
-                    if e.auth_gen == auth_gen && outcome == RefreshOutcome::Refreshed {
+            if e.refresh_after(retried, r.as_ref().err()) {
+                e.refresh_then(move |e, refreshed| {
+                    if refreshed {
                         e.start_fork_check_inner(origin, user, true);
                     }
-                })));
+                });
                 return;
             }
             match r {
@@ -1225,21 +1177,8 @@ impl Engine {
             return;
         }
         let Some(id) = self.repo().map(|r| r.id) else { return };
-        if !retried && (self.refresh_in_flight || self.auth.as_ref().is_some_and(|a| a.needs_refresh(crate::controller::now(), CREDENTIAL_REFRESH_LEAD_SECS))) {
-            let auth_gen = self.auth_gen;
-            self.refresh_auth(Some(Box::new(move |e, outcome| {
-                if e.auth_gen == auth_gen && e.is_current(id) {
-                    match outcome {
-                        RefreshOutcome::Refreshed => e.refresh_pull_requests_inner(user, true),
-                        RefreshOutcome::TransientError if user => {
-                            if let Some(r) = e.repo_mut_if(id) {
-                                r.prs.error = Some("Couldn't refresh your GitHub sign-in. Check your connection and try again.".into());
-                            }
-                        }
-                        RefreshOutcome::TransientError | RefreshOutcome::Expired => {}
-                    }
-                }
-            })));
+        if self.refresh_first(retried) {
+            self.retry_pull_requests_after_refresh(id, user);
             return;
         }
         let override_remote = self.store.answer(id, PR_BASE_KEY).ok().flatten();
@@ -1272,17 +1211,22 @@ impl Engine {
         let gh = self.github.clone();
         let (o2, n2) = (owner.clone(), name.clone());
         let auth_gen = self.auth_gen;
-        self.spawn(async move { gh.pull_requests(&o2, &n2).await }, move |e, res| e.finish_pr_refresh_inner(id, auth_gen, (owner, name), user, retried, res));
+        self.spawn(async move { gh.pull_requests(&o2, &n2).await }, move |e, res| e.finish_pr_refresh(id, auth_gen, (owner, name), user, retried, res));
+    }
+
+    /// Refreshes the token, then loads `id`'s PRs again. Background polls
+    /// only retry with a fresh token.
+    fn retry_pull_requests_after_refresh(&mut self, id: RepoId, user: bool) {
+        self.refresh_then(move |e, refreshed| {
+            if (refreshed || user) && e.is_current(id) {
+                e.refresh_pull_requests_inner(user, true);
+            }
+        });
     }
 
     /// Applies a PR list fetched for `id`'s `base` while `auth_gen` was
-    /// current.
-    #[cfg(test)]
-    pub(crate) fn finish_pr_refresh(&mut self, id: RepoId, auth_gen: u64, base: (String, String), res: Result<Vec<PullRequest>, ApiError>) {
-        self.finish_pr_refresh_inner(id, auth_gen, base, false, false, res);
-    }
-
-    fn finish_pr_refresh_inner(
+    /// current. `user` and `retried` are the request's.
+    pub(crate) fn finish_pr_refresh(
         &mut self,
         id: RepoId,
         auth_gen: u64,
@@ -1304,32 +1248,17 @@ impl Engine {
             self.note_rate_limit(err);
         }
         let wait = self.rate_limit_wait().unwrap_or(DEFAULT_RATE_LIMIT_BACKOFF);
-        let can_refresh = self.auth.as_ref().is_some_and(StoredAuth::can_refresh);
-        {
-            let Some(r) = self.repo_mut().filter(|r| r.id == id) else { return };
-            // The base changed while this loaded: it isn't this list (R-42).
-            if r.prs.base_repo.as_ref() != Some(&base) {
-                return;
-            }
-            r.prs.loading = false;
-        }
-        if !retried && matches!(res, Err(ApiError::Unauthorized)) && can_refresh {
-            self.refresh_auth(Some(Box::new(move |e, outcome| {
-                if e.auth_gen == auth_gen && e.is_current(id) {
-                    match outcome {
-                        RefreshOutcome::Refreshed => e.refresh_pull_requests_inner(user, true),
-                        RefreshOutcome::TransientError => {
-                            if let Some(r) = e.repo_mut_if(id) {
-                                r.prs.error = Some("Couldn't refresh your GitHub sign-in. Check your connection and try again.".into());
-                            }
-                        }
-                        RefreshOutcome::Expired => {}
-                    }
-                }
-            })));
+        let retry = self.refresh_after(retried, res.as_ref().err());
+        let Some(r) = self.repo_mut().filter(|r| r.id == id) else { return };
+        // The base changed while this loaded: it isn't this list (R-42).
+        if r.prs.base_repo.as_ref() != Some(&base) {
             return;
         }
-        let Some(r) = self.repo_mut().filter(|r| r.id == id) else { return };
+        r.prs.loading = false;
+        if retry {
+            self.retry_pull_requests_after_refresh(id, user);
+            return;
+        }
         match res {
             Ok(list) => {
                 // R-108: a new push gets new check runs, which may be
@@ -1563,13 +1492,13 @@ impl Engine {
             self.toast("None of the failed checks can be re-run from gh-rustop");
             return;
         }
-        if !retried && (self.refresh_in_flight || self.auth.as_ref().is_some_and(|a| a.needs_refresh(crate::controller::now(), CREDENTIAL_REFRESH_LEAD_SECS))) {
-            let auth_gen = self.auth_gen;
-            self.refresh_auth(Some(Box::new(move |e, outcome| {
-                if e.auth_gen == auth_gen && e.is_current(id) && outcome != RefreshOutcome::Expired {
-                    e.rerun_failed_checks_inner(number, true);
-                }
-            })));
+        let retry = move |e: &mut Engine, _: bool| {
+            if e.is_current(id) {
+                e.rerun_failed_checks_inner(number, true);
+            }
+        };
+        if self.refresh_first(retried) {
+            self.refresh_then(retry);
             return;
         }
         let gh = self.github.clone();
@@ -1597,22 +1526,8 @@ impl Engine {
                 if e.auth_gen != auth_gen {
                     return;
                 }
-                if !retried && out.started == 0 && matches!(out.err, Some(ApiError::Unauthorized)) && e.auth.as_ref().is_some_and(StoredAuth::can_refresh) {
-                    e.refresh_auth(Some(Box::new(move |e, outcome| {
-                        if e.auth_gen == auth_gen && e.is_current(id) {
-                            match outcome {
-                                RefreshOutcome::Refreshed => e.rerun_failed_checks_inner(number, true),
-                                RefreshOutcome::TransientError => {
-                                    e.error_text(
-                                        "Couldn't re-run the checks",
-                                        "Couldn't refresh your GitHub sign-in. Check your connection and try again.",
-                                        None,
-                                    );
-                                }
-                                RefreshOutcome::Expired => {}
-                            }
-                        }
-                    })));
+                if out.started == 0 && e.refresh_after(retried, out.err.as_ref()) {
+                    e.refresh_then(retry);
                     return;
                 }
                 e.finish_rerun(id, number, out);
@@ -1698,13 +1613,14 @@ impl Engine {
         let branch = info.upstream_branch.clone().unwrap_or(info.name.clone());
         let id = r.id;
         let local = info.name.clone();
-        if !retried && (self.refresh_in_flight || self.auth.as_ref().is_some_and(|a| a.needs_refresh(crate::controller::now(), CREDENTIAL_REFRESH_LEAD_SECS))) {
-            let auth_gen = self.auth_gen;
-            self.refresh_auth(Some(Box::new(move |e, outcome| {
-                if e.auth_gen == auth_gen && e.is_current(id) && outcome == RefreshOutcome::Refreshed {
-                    e.check_protected_branch_inner(true);
-                }
-            })));
+        // A background check: only retried with a fresh token.
+        let retry = move |e: &mut Engine, refreshed: bool| {
+            if refreshed && e.is_current(id) {
+                e.check_protected_branch_inner(true);
+            }
+        };
+        if self.refresh_first(retried) {
+            self.refresh_then(retry);
             return;
         }
         let gh = self.github.clone();
@@ -1714,12 +1630,8 @@ impl Engine {
             if e.auth_gen != auth_gen {
                 return;
             }
-            if !retried && matches!(res, Err(ApiError::Unauthorized)) && e.auth.as_ref().is_some_and(StoredAuth::can_refresh) {
-                e.refresh_auth(Some(Box::new(move |e, outcome| {
-                    if e.auth_gen == auth_gen && e.is_current(id) && outcome == RefreshOutcome::Refreshed {
-                        e.check_protected_branch_inner(true);
-                    }
-                })));
+            if e.refresh_after(retried, res.as_ref().err()) {
+                e.refresh_then(retry);
                 return;
             }
             if let Err(err) = &res {
