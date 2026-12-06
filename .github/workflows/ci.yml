@@ -228,17 +228,18 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
-      # Nightly runs only when something landed since the last one: the
-      # build is ~97% of this job, and an unchanged tree measures the same.
-      - name: Skip if nothing changed in the last day
+      # Nightly runs only when something landed recently: the build is ~97%
+      # of this job, and an unchanged tree measures the same. The 50 h window
+      # covers one missed or failed nightly.
+      - name: Skip if nothing changed in the last two days
         id: changed
         shell: bash
         run: |
-          if [ "${{ github.event_name }}" != "schedule" ] || [ $(( $(date +%s) - $(git log -1 --format=%ct) )) -lt 93600 ]; then
+          if [ "${{ github.event_name }}" != "schedule" ] || [ $(( $(date +%s) - $(git log -1 --format=%ct) )) -lt 180000 ]; then
             echo "run=true" >> "$GITHUB_OUTPUT"
           else
             echo "run=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::No commits in the last 26 h; skipping the nightly eval."
+            echo "::notice::No commits in the last 50 h; skipping the nightly eval."
           fi
       - name: Stabilize vendored crate mtimes
         if: steps.changed.outputs.run == 'true'
@@ -268,10 +269,11 @@ jobs:
           else
             os_tag="linux"
           fi
-          # Newest schema v2 micro baseline for this OS (v1 files have no `alloc` data).
+          # Newest unfiltered schema v2 micro baseline for this OS (v1 files
+          # have no `alloc` data; an `--only` report would leave scenarios ungated).
           baseline=""
           for f in $(ls -1 bench/results/*-"${os_tag}"-micro.json 2>/dev/null | sort); do
-            if grep -q '"schema_version"[[:space:]]*:[[:space:]]*2' "$f"; then
+            if grep -q '"schema_version"[[:space:]]*:[[:space:]]*2' "$f" && ! grep -q '"only"[[:space:]]*:' "$f"; then
               baseline="$f"
             fi
           done

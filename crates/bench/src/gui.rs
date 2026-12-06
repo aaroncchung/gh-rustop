@@ -568,6 +568,7 @@ fn recovery(report: &mut EvalReport, app: &SpawnedApp, ids: &BTreeMap<String, i6
     let max = Duration::from_secs(opts.recovery_max_secs);
     let t0 = Instant::now();
     let mut points: Vec<(f64, f64)> = Vec::new();
+    let mut settled = false;
     loop {
         std::thread::sleep(Duration::from_millis(500));
         if let Some(s) = app.tracker.sample(t0) {
@@ -577,6 +578,7 @@ fn recovery(report: &mut EvalReport, app: &SpawnedApp, ids: &BTreeMap<String, i6
             let last = &points[points.len() - 4..];
             let (lo, hi) = last.iter().fold((f64::MAX, f64::MIN), |(lo, hi), &(_, v)| (lo.min(v), hi.max(v)));
             if hi - lo <= 0.5 && last[3].1 - p3 <= budget {
+                settled = true;
                 break;
             }
         }
@@ -587,7 +589,12 @@ fn recovery(report: &mut EvalReport, app: &SpawnedApp, ids: &BTreeMap<String, i6
     let &(secs, mb) = points.last().ok_or("no memory samples during recovery")?;
     report.record_metric("P4.recovery_mem_mb", MetricSummary::single(mb, MetricUnit::Mb, MetricCategory::Memory, None));
     report.record_metric("P4.recovery_delta_over_p3_mb", MetricSummary::single((mb - p3).max(0.0), MetricUnit::Mb, MetricCategory::Memory, Some(budget)));
-    report.record_metric("P4.recovery_settle_ms", MetricSummary::single(secs * 1000.0, MetricUnit::Ms, MetricCategory::Latency, None));
+    // A settle time only means something if memory actually settled.
+    if settled {
+        report.record_metric("P4.recovery_settle_ms", MetricSummary::single(secs * 1000.0, MetricUnit::Ms, MetricCategory::Latency, None));
+    } else {
+        report.notes.push(format!("recovery: memory not stable within budget after {:.0} s; P4 values are the last reading", secs));
+    }
     report.resources.recovery_after_close_mb = Some(points);
     Ok(())
 }

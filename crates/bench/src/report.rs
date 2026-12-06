@@ -239,14 +239,22 @@ impl EvalReport {
 
     /// Pools another run of the same build into this one (`ab` rounds):
     /// metric samples are concatenated and re-summarised, so even
-    /// single-reading metrics get one sample per round. Allocation stats,
-    /// resources and startup phases keep the first round's values.
+    /// single-reading metrics get one sample per round, and p95 metrics keep
+    /// each round's p95. Scenario time and git counters are summed.
+    /// Allocation stats, resources and startup phases keep the first round's values.
     pub fn absorb(&mut self, other: EvalReport) {
         for (k, m) in other.metrics {
             let Some(acc) = self.metrics.get_mut(&k) else {
                 self.metrics.insert(k, m);
                 continue;
             };
+            let mut rounds = std::mem::take(&mut acc.round_values);
+            if acc.gate_stat == GateStat::P95 {
+                if rounds.is_empty() {
+                    rounds.push(acc.value());
+                }
+                rounds.push(m.value());
+            }
             let mut samples = std::mem::take(&mut acc.samples);
             samples.extend(m.samples);
             let mut pooled = MetricSummary::from_samples(samples, acc.unit, acc.category, acc.budget, acc.alloc.take().or(m.alloc));
@@ -254,6 +262,7 @@ impl EvalReport {
                 pooled = pooled.gated_p95();
             }
             pooled.scenario = acc.scenario.take().or(m.scenario);
+            pooled.round_values = rounds;
             *acc = pooled;
         }
         self.invariants.extend(other.invariants);
@@ -264,6 +273,8 @@ impl EvalReport {
                 .and_modify(|e| {
                     e.ok &= info.ok;
                     e.secs += info.secs;
+                    e.git_spawns = e.git_spawns.zip(info.git_spawns).map(|(a, b)| a + b);
+                    e.git_wall_ms = e.git_wall_ms.zip(info.git_wall_ms).map(|(a, b)| a + b);
                     e.error = e.error.take().or_else(|| info.error.clone());
                 })
                 .or_insert(info);
@@ -356,5 +367,6 @@ mod tests {
         assert_eq!(a.metrics["P1.first_start_ms"].samples.len(), 2);
         assert_eq!(a.metrics["P9.x_p95_ms"].samples.len(), 4);
         assert_eq!(a.metrics["P9.x_p95_ms"].gate_stat, GateStat::P95);
+        assert_eq!(a.metrics["P9.x_p95_ms"].round_values.len(), 2);
     }
 }

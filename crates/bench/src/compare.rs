@@ -216,7 +216,8 @@ fn missing_metrics(base: &EvalReport, cand: &EvalReport, warnings: &mut Vec<Stri
     let mut missing = Vec::new();
     let mut other_repos = BTreeSet::new();
     for (k, m) in &base.metrics {
-        if cand.metrics.contains_key(k) {
+        // `P13.deb_mb` exists only when a `.deb` was built beforehand.
+        if cand.metrics.contains_key(k) || k == "P13.deb_mb" {
             continue;
         }
         // Untagged (pre-scenario) metrics can't be attributed, so they never veto.

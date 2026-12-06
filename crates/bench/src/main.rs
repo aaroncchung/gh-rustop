@@ -176,6 +176,10 @@ fn cmd_run(args: &[String], dir: &Path) -> i32 {
             return 2;
         }
     };
+    if save_baseline && sel.is_filtered() {
+        eprintln!("error: --save-baseline needs an unfiltered run (drop --only); a partial baseline would leave the CI gate blind");
+        return 2;
+    }
 
     let default_runs = match tier.as_str() {
         "micro" => 7,
@@ -367,6 +371,11 @@ fn cmd_ab(args: &[String]) -> i32 {
             return 2;
         }
     };
+    let runnable: Vec<&str> = if tier == "micro" { scenarios::MICRO.to_vec() } else { scenarios::MICRO.iter().chain(scenarios::GUI).copied().collect() };
+    if !sel.wants_any(&runnable) {
+        eprintln!("error: --only selects no scenario that the '{tier}' tier runs");
+        return 2;
+    }
     let Ok(self_exe) = std::env::current_exe() else {
         eprintln!("error: can't locate this harness binary");
         return 1;
@@ -409,9 +418,12 @@ fn cmd_ab(args: &[String]) -> i32 {
                 if is_cand { ("cand", self_exe.clone(), &cand_app) } else { ("base", base_harness.clone().unwrap_or_else(|| self_exe.clone()), &base_app) };
             let out = out_dir.join(format!("{side}-{round}.json"));
             eprintln!("ab round {}/{rounds}: {side}", round + 1);
+            // Never read a report left over from an earlier `ab` in the same --out-dir.
+            let _ = std::fs::remove_file(&out);
             let status = Command::new(&harness).arg("run").args(&forwarded).arg("--app").arg(app).arg("--out").arg(&out).arg("--quiet").status();
-            // Exit 3 (failed invariants) still wrote a report; compare vetoes it.
-            if !matches!(status.as_ref().map(|s| s.code()), Ok(Some(0 | 1 | 3))) {
+            // Exit 3 (failed invariants) still wrote a report, which compare
+            // vetoes; any other non-zero exit is a failed run.
+            if !matches!(status.as_ref().map(|s| s.code()), Ok(Some(0 | 3))) {
                 eprintln!("error: {side} run {round} failed: {status:?}");
                 return 1;
             }
@@ -430,8 +442,17 @@ fn cmd_ab(args: &[String]) -> i32 {
         }
     }
     let (Some(mut base), Some(mut cand)) = (base, cand) else { return 1 };
-    base.finalize_score();
-    cand.finalize_score();
+    if !base.metrics.keys().any(|k| cand.metrics.contains_key(k)) {
+        eprintln!("error: base and candidate share no measurements; nothing to compare");
+        return 1;
+    }
+    for rep in [&mut base, &mut cand] {
+        // Each side is a binary built elsewhere; this checkout's commit says nothing about it.
+        rep.commit.clear();
+        rep.dirty_tree = false;
+        rep.notes.push(format!("ab: pooled over {rounds} rounds; build commit unknown"));
+        rep.finalize_score();
+    }
     for (side, rep) in [("base", &base), ("cand", &cand)] {
         let p = out_dir.join(format!("{side}-pooled.json"));
         if let Err(e) = serde_json::to_string_pretty(rep).map_err(|e| e.to_string()).and_then(|s| std::fs::write(&p, s).map_err(|e| e.to_string())) {
