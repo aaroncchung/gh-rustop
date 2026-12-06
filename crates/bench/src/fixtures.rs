@@ -18,13 +18,13 @@ fn stamp_path(root: &Path, name: &str) -> PathBuf {
 }
 
 /// Generating replaces the fixture directory, so only replace one that is
-/// provably ours: empty apart from `.git`, or with a HEAD commit by one of the
-/// generators' `@example.invalid` committers.
+/// provably ours: a HEAD commit by one of the generators' `@example.invalid`
+/// committers. Generation happens in `<name>.tmp`, so a half-built fixture
+/// never sits at the final path.
 fn ensure_replaceable(p: &Path) -> Result<()> {
-    if !p.exists() {
+    if !p.exists() || std::fs::read_dir(p).is_ok_and(|mut rd| rd.next().is_none()) {
         return Ok(());
     }
-    let only_git = std::fs::read_dir(p).map(|rd| rd.flatten().all(|e| e.file_name() == ".git")).unwrap_or(false);
     let ours = Command::new("git")
         .current_dir(p)
         .args(["log", "-1", "--format=%ce"])
@@ -32,11 +32,7 @@ fn ensure_replaceable(p: &Path) -> Result<()> {
         .ok()
         .filter(|o| o.status.success())
         .is_some_and(|o| String::from_utf8_lossy(&o.stdout).trim().ends_with("@example.invalid"));
-    if only_git || ours {
-        Ok(())
-    } else {
-        Err(format!("refusing to replace {}: it doesn't look like a generated bench fixture; move or delete it first", p.display()))
-    }
+    if ours { Ok(()) } else { Err(format!("refusing to replace {}: it doesn't look like a generated bench fixture; move or delete it first", p.display())) }
 }
 
 fn generate(root: &Path, name: &str) -> Result<PathBuf> {
@@ -44,14 +40,20 @@ fn generate(root: &Path, name: &str) -> Result<PathBuf> {
     ensure_replaceable(&p)?;
     let stamp = stamp_path(root, name);
     let _ = std::fs::remove_file(&stamp);
+    let tmp = root.join(format!("{name}.tmp"));
+    let _ = std::fs::remove_dir_all(&tmp);
     match name {
-        "small" => small(&p)?,
-        "dirty" => dirty(&p)?,
-        "conflict" => conflict(&p)?,
-        "busy" => busy(&p)?,
-        "medium_synth" => medium_synth(&p)?,
+        "small" => small(&tmp)?,
+        "dirty" => dirty(&tmp)?,
+        "conflict" => conflict(&tmp)?,
+        "busy" => busy(&tmp)?,
+        "medium_synth" => medium_synth(&tmp)?,
         other => return Err(format!("unknown synthetic fixture '{other}'")),
     }
+    if p.exists() {
+        std::fs::remove_dir_all(&p).map_err(|e| format!("removing old {}: {e}", p.display()))?;
+    }
+    std::fs::rename(&tmp, &p).map_err(|e| e.to_string())?;
     std::fs::write(&stamp, FIXTURE_VERSION).map_err(|e| e.to_string())?;
     Ok(p)
 }
@@ -244,7 +246,7 @@ pub const NAMES: [&str; 5] = ["small", "dirty", "conflict", "busy", "medium_synt
 
 pub fn ensure_synthetic(root: &Path, name: &str) -> Result<PathBuf> {
     let p = root.join(name);
-    if std::fs::read_to_string(stamp_path(root, name)).is_ok_and(|v| v == FIXTURE_VERSION) {
+    if p.join(".git").exists() && std::fs::read_to_string(stamp_path(root, name)).is_ok_and(|v| v == FIXTURE_VERSION) {
         return Ok(p);
     }
     eprintln!("generating synthetic fixture '{name}' in {}...", p.display());
@@ -277,5 +279,9 @@ mod tests {
         std::fs::create_dir_all(&foreign).unwrap();
         std::fs::write(foreign.join("notes.txt"), "keep me").unwrap();
         assert!(ensure_replaceable(&foreign).is_err());
+        // A repo emptied down to `.git` is still not ours.
+        let bare = tmp.path().join("only_git");
+        std::fs::create_dir_all(bare.join(".git")).unwrap();
+        assert!(ensure_replaceable(&bare).is_err());
     }
 }

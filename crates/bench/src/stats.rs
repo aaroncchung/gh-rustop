@@ -288,15 +288,23 @@ pub enum ChangeVerdict {
 }
 
 /// Classifies a metric delta (lower is better) using both effect size and distribution separation.
-pub fn classify_delta(base: &MetricSummary, cand: &MetricSummary, min_pct: f64) -> (f64, f64, f64, ChangeVerdict) {
-    // With 3+ `ab` rounds per side, p95 metrics are judged on the median
-    // per-round p95, the same statistic `p95_change_p_value` tests.
-    let rounds = base.gate_stat == GateStat::P95 && base.round_values.len() >= 3 && cand.round_values.len() >= 3;
-    let (bv, cv) = if rounds {
+/// True when p95 metrics are judged per `ab` round (3+ rounds per side).
+pub fn uses_rounds(base: &MetricSummary, cand: &MetricSummary) -> bool {
+    base.gate_stat == GateStat::P95 && base.round_values.len() >= 3 && cand.round_values.len() >= 3
+}
+
+/// The values a comparison judges: the gated value, or for round-based p95
+/// the median per-round p95, the same statistic `p95_change_p_value` tests.
+pub fn compared_values(base: &MetricSummary, cand: &MetricSummary) -> (f64, f64) {
+    if uses_rounds(base, cand) {
         (median(base.round_values.clone()).unwrap_or(0.0), median(cand.round_values.clone()).unwrap_or(0.0))
     } else {
         (base.value(), cand.value())
-    };
+    }
+}
+
+pub fn classify_delta(base: &MetricSummary, cand: &MetricSummary, min_pct: f64) -> (f64, f64, f64, ChangeVerdict) {
+    let (bv, cv) = compared_values(base, cand);
     let delta_abs = cv - bv;
     let delta_pct = if bv.abs() > 1e-6 {
         (delta_abs / bv.abs()) * 100.0

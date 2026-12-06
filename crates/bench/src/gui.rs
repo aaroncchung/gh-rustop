@@ -191,10 +191,7 @@ fn settled_mem_mb(tracker: &ProcessTracker, max: Duration) -> Option<f64> {
 pub fn run_all(report: &mut EvalReport, repos: &BTreeMap<String, PathBuf>, opts: &GuiEvalOptions, sel: &Selection) {
     // P13 binary/package size works without a display.
     if sel.wants("size") {
-        report.run_scenario("size", &no_git, |r| {
-            measure_binary_sizes(r, &opts.app);
-            Ok(())
-        });
+        report.run_scenario("size", &no_git, |r| measure_binary_sizes(r, &opts.app));
     }
     if !sel.wants("startup") && !sel.wants_any(SESSION) {
         return;
@@ -655,11 +652,10 @@ fn record_frame_metric(report: &mut EvalReport, key: &str, data: &serde_json::Va
     Ok(())
 }
 
-fn measure_binary_sizes(report: &mut EvalReport, app: &Path) {
-    if let Ok(meta) = std::fs::metadata(app) {
-        let mb = meta.len() as f64 / (1024.0 * 1024.0);
-        report.record_metric("P13.binary_mb", MetricSummary::single(mb, MetricUnit::Mb, MetricCategory::Size, spec_budget("P13.binary_mb")));
-    }
+fn measure_binary_sizes(report: &mut EvalReport, app: &Path) -> Result<(), String> {
+    let meta = std::fs::metadata(app).map_err(|e| format!("{}: {e}", app.display()))?;
+    let mb = meta.len() as f64 / (1024.0 * 1024.0);
+    report.record_metric("P13.binary_mb", MetricSummary::single(mb, MetricUnit::Mb, MetricCategory::Size, spec_budget("P13.binary_mb")));
     if let Ok(rd) = std::fs::read_dir("target/debian") {
         if let Some(deb) = rd.flatten().find(|e| e.path().extension().is_some_and(|x| x == "deb")) {
             if let Ok(meta) = deb.metadata() {
@@ -668,6 +664,7 @@ fn measure_binary_sizes(report: &mut EvalReport, app: &Path) {
             }
         }
     }
+    Ok(())
 }
 
 fn check_session_hygiene(report: &mut EvalReport, home: &Path) {

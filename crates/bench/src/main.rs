@@ -266,6 +266,9 @@ fn cmd_run(args: &[String], dir: &Path) -> i32 {
         }
     }
 
+    if report.metrics.is_empty() {
+        report.record_invariant("invariant.run.has_metrics", false, "the run produced no measurements");
+    }
     report.finalize_score();
 
     // Write JSON output if `--out` or `--save-baseline` was requested.
@@ -462,15 +465,15 @@ fn cmd_ab(args: &[String]) -> i32 {
         }
     }
     eprintln!("pooled reports in {}", out_dir.display());
-    let cmp = compare::compare(&base, &cand, min_pct, max_reg, false);
-    compare::print_compare(&cmp, json_out);
+    let mut cmp = compare::compare(&base, &cand, min_pct, max_reg, false);
     if !base.score.valid {
-        eprintln!(
+        cmp.accepted = false;
+        cmp.reason = format!(
             "REJECT: a base round failed correctness invariants ({}/{}); see the base-*.json reports",
             base.score.invariants_passed, base.score.invariants_total
         );
-        return 1;
     }
+    compare::print_compare(&cmp, json_out);
     if cmp.accepted { 0 } else { 1 }
 }
 

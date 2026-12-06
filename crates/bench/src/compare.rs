@@ -7,7 +7,7 @@ use std::path::Path;
 use serde::Serialize;
 
 use crate::report::{EvalReport, load_report};
-use crate::stats::{ChangeVerdict, GateStat, MetricCategory, MetricSummary, classify_delta};
+use crate::stats::{ChangeVerdict, GateStat, MetricCategory, MetricSummary, classify_delta, compared_values, uses_rounds};
 
 fn stat_name(m: &MetricSummary) -> &'static str {
     match m.gate_stat {
@@ -116,6 +116,7 @@ pub fn compare(base: &EvalReport, cand: &EvalReport, min_pct: f64, max_regressio
         let b = &base.metrics[&k];
         let c = &cand.metrics[&k];
         let (delta_abs, delta_pct, p_value, verdict) = classify_delta(b, c, min_pct);
+        let (bv, cv) = compared_values(b, c);
         let budget_regressed = b.budget_pass == Some(true) && c.budget_pass == Some(false);
         let gate_metric = !memory_only || b.category == MetricCategory::Memory;
         if gate_metric {
@@ -126,7 +127,7 @@ pub fn compare(base: &EvalReport, cand: &EvalReport, min_pct: f64, max_regressio
             ChangeVerdict::Regressed => {
                 regressed += 1;
                 if gate_metric && delta_pct > max_regression_pct {
-                    hard_veto.push(format!("{k} regressed by +{delta_pct:.1}% ({:.1} -> {:.1} {})", b.value(), c.value(), b.unit.label()));
+                    hard_veto.push(format!("{k} regressed by +{delta_pct:.1}% ({bv:.1} -> {cv:.1} {})", b.unit.label()));
                 }
             }
             ChangeVerdict::Unchanged => unchanged += 1,
@@ -140,9 +141,9 @@ pub fn compare(base: &EvalReport, cand: &EvalReport, min_pct: f64, max_regressio
             unit: b.unit.label().into(),
             base_median: b.median,
             cand_median: c.median,
-            base_value: b.value(),
-            cand_value: c.value(),
-            stat: stat_name(b),
+            base_value: bv,
+            cand_value: cv,
+            stat: if uses_rounds(b, c) { "p95 (median of rounds)" } else { stat_name(b) },
             delta_abs,
             delta_pct,
             p_value,

@@ -152,6 +152,11 @@ fn run_eval(rest: &[String], legacy_bench: bool) -> i32 {
     });
     let profile = arg_value(rest, "--profile").unwrap_or_else(|| if tier == "full" { "release".into() } else { "bench-fast".into() });
 
+    if tier == "micro" && profile != "bench-fast" {
+        eprintln!("error: the micro tier measures the bench-fast harness itself; --profile {profile} only applies to the app (gui/full tiers)");
+        return 2;
+    }
+
     let forwarded: Vec<String> = rest.iter().filter(|a| a.as_str() != "--no-build").cloned().collect();
 
     if tier != "micro" && !no_build {
