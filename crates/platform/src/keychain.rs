@@ -24,7 +24,16 @@ pub fn save_token(account: &str, token: &str) -> Result<(), String> {
 }
 
 pub fn load_token(account: &str) -> Option<String> {
-    keyring::Entry::new(SERVICE, account).ok()?.get_password().ok()
+    try_load_token(account).ok().flatten()
+}
+
+pub fn try_load_token(account: &str) -> Result<Option<String>, String> {
+    let e = keyring::Entry::new(SERVICE, account).map_err(|e| e.to_string())?;
+    match e.get_password() {
+        Ok(pw) => Ok(Some(pw)),
+        Err(keyring::Error::NoEntry) => Ok(None),
+        Err(e) => Err(e.to_string()),
+    }
 }
 
 pub fn delete_token(account: &str) -> Result<(), String> {
