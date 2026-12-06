@@ -325,6 +325,16 @@ impl AppView {
         if self.selected_branch.is_some() && compared(&old) == self.selected_branch && compared(&self.state).is_none() {
             self.selected_branch = None;
         }
+        // Compare needs a commit on HEAD; the request made on an unborn
+        // branch was dropped, so ask again once the first commit lands.
+        let head_oid = |s: &AppState| s.repo.as_ref().map(|r| (r.id, r.head.as_ref().and_then(|h| h.oid()).is_some()));
+        if let (Some((a, false)), Some((b, true))) = (head_oid(&old), head_oid(&self.state)) {
+            if a == b {
+                if let Some(name) = self.selected_branch.clone() {
+                    self.send(Action::Compare(Some(name)));
+                }
+            }
+        }
         // R-159: a dialog for one repo never stays open over another.
         if self.modal_repo.is_some() && self.modal_repo != self.state.selected {
             self.modal = Modal::None;
