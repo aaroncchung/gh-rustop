@@ -192,4 +192,4 @@ Each phase builds, passes `fmt`, `clippy` and `test`, and gets a patch version b
    - Release bench P1, P3, P10 and P12 compared with the baseline.
    - An Opus 5.5 + GPT 6.2 Sol review loop on phases 1 and 5, because they touch the focus and overlay handling and the repo-scoped modals (R-159).
 
-Out of scope: real avatar images, a full commit graph, animations, a custom font, a notification centre, and applying arbitrary stashes.
+Out of scope: real avatar images, a full commit graph (since built separately as the Graph panel, `docs/graph-tab.md`), animations, a custom font, a notification centre, and applying arbitrary stashes.

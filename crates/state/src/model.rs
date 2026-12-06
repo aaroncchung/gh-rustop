@@ -9,6 +9,7 @@ use std::time::Instant;
 use gh_rustop_git::backup::Backup;
 use gh_rustop_git::conflict::{OperationKind, Resolution, SideNames};
 use gh_rustop_git::diff::{DiffText, FileDiff, RawEntry};
+use gh_rustop_git::graph::{GRAPH_CHUNK, GraphChunk, GraphRow, GraphWalk};
 use gh_rustop_git::history::{HistoryPage, HistoryWalk};
 use gh_rustop_git::ops::{MergePreview, StashEntry};
 use gh_rustop_git::progress::Progress;
@@ -159,6 +160,53 @@ pub struct HistoryState {
     pub detail: Option<CommitDetail>,
     /// Multi-selection (for squash).
     pub multi: Vec<ObjectId>,
+}
+
+/// Which refs the Graph panel walks from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GraphOptions {
+    /// Only HEAD's branch, its upstream and the default branch.
+    pub current_only: bool,
+    pub remotes: bool,
+    pub tags: bool,
+}
+
+impl Default for GraphOptions {
+    fn default() -> Self {
+        Self { current_only: false, remotes: true, tags: true }
+    }
+}
+
+/// The Graph panel's rows, laid out a chunk at a time.
+#[derive(Clone)]
+pub struct GraphState {
+    pub walk: Arc<GraphWalk>,
+    pub generation: u64,
+    pub options: GraphOptions,
+    /// Every chunk but the last holds [`GRAPH_CHUNK`] rows.
+    pub chunks: Arc<Vec<Arc<GraphChunk>>>,
+    pub rows: usize,
+    /// The most lanes any row laid out so far uses.
+    pub lanes: u16,
+    pub loading: bool,
+    pub done: bool,
+    /// Refs or HEAD changed since this was built: the next `LoadGraph`
+    /// rebuilds it, and this one stays on screen meanwhile.
+    pub stale: bool,
+    /// The refs the graph was built from, for the row labels.
+    pub labels: Arc<RefLabels>,
+}
+
+impl GraphState {
+    pub fn row(&self, i: usize) -> Option<(&Arc<GraphChunk>, &GraphRow)> {
+        let c = self.chunks.get(i / GRAPH_CHUNK)?;
+        Some((c, c.rows.get(i - c.start)?))
+    }
+
+    /// The row of a commit, if it's laid out yet.
+    pub fn find(&self, id: &ObjectId) -> Option<usize> {
+        self.chunks.iter().find_map(|c| c.rows.iter().position(|r| r.id == *id).map(|i| c.start + i))
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -327,6 +375,12 @@ pub struct RepoState {
     pub selected_file: Option<String>,
     pub diff: Option<LoadedDiff>,
     pub history: Option<HistoryState>,
+    pub graph: Option<GraphState>,
+    pub graph_options: GraphOptions,
+    /// Why the graph couldn't be built; cleared when the refs change.
+    pub graph_error: Option<String>,
+    /// The generation of the graph build in flight.
+    pub graph_build: Option<u64>,
     pub conflicts: Option<ConflictState>,
     pub compare: Option<CompareState>,
     pub prs: PrState,
@@ -860,5 +914,18 @@ mod fingerprint_tests {
         assert_eq!(diff_lines_fingerprint(&small), diff_lines_fingerprint(&same));
         assert_ne!(diff_lines_fingerprint(&small), diff_lines_fingerprint(&big));
         assert_ne!(diff_lines_fingerprint(&small), diff_lines_fingerprint(&edited));
+    }
+}
+
+impl RepoState {
+    /// Whether the Graph panel should ask for a (re)build: there's no graph
+    /// or it's out of date, no build is running, and the last one didn't fail.
+    pub fn graph_wanted(&self) -> bool {
+        self.graph_build.is_none()
+            && self.format_problem.is_none()
+            && match &self.graph {
+                None => self.graph_error.is_none(),
+                Some(g) => g.stale || g.options != self.graph_options,
+            }
     }
 }

@@ -11,6 +11,7 @@ mod changes;
 mod dialogs;
 mod diff;
 mod fuzzy;
+mod graph;
 mod history;
 mod keymap;
 mod kit;

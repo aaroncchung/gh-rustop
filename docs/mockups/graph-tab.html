@@ -289,7 +289,7 @@ svg.i.s12 { width:12px; height:12px; }
         <li><b>New rail item</b> “Graph” (Ctrl+6) after History, so Ctrl+1–5 keep their meaning.</li>
         <li><b>Side panel</b>: local branches, remotes, PRs, tags and stashes, each with a show/hide eye. Click a ref to jump to its tip; hover to highlight its lane.</li>
         <li><b>PRs</b> come from the existing GraphQL PR list (F7), so there are no new API calls. A PR’s range is <code>merge-base(base, head)..head</code>, computed locally.</li>
-        <li><b>Actions</b> reuse what exists (switch, compare, merge, rebase, stash restore, open on GitHub). Create branch here, cherry-pick and revert are new and marked <span style="color:var(--accent);font-size:10px;font-weight:700">NEW</span>.</li>
+        <li><b>Actions</b> reuse what exists: the commit menu from History (create branch, tag, check out, cherry-pick, revert, reset, edit message), switch, compare, stash restore and open on GitHub.</li>
       </ul>
     </section>
     <section>
@@ -668,7 +668,7 @@ function renderDetail() {
     </div>
     <div class="actions">
       ${stash ? `<button class="btn primary">${ico("undo", 14)}Restore</button><button class="btn">Discard…</button>`
-        : `<button class="btn">${ico("git-compare", 14)}Compare with feature/parser</button><button class="btn">${ico("plus", 14)}Create branch here <span class="newtag">NEW</span></button><button class="btn">${ico("external", 14)}Open on GitHub</button>`}
+        : `<button class="btn">${ico("git-compare", 14)}Compare with feature/parser</button><button class="btn">${ico("plus", 14)}Create branch here</button><button class="btn">${ico("external", 14)}Open on GitHub</button>`}
     </div></div>
     <div class="dr">${filesPane(fl, `${fl.length} FILE${fl.length > 1 ? "S" : ""} · <span style="color:var(--ok);margin:0 4px">+${add}</span><span style="color:var(--bad)">−${del}</span>`)}</div>`;
 }
@@ -775,15 +775,14 @@ list.addEventListener("contextmenu", e => {
   const c = BY[row.dataset.id];
   if (c.kind === "wt") { menu.style.display = "none"; return; }
   const tip = REFS.find(r => r.kind === "local" && r.target === c.id && !r.head);
-  const N = '<span class="newtag">NEW</span>';
   menu.innerHTML = [
     tip ? `<div class="mi">${ico("git-branch", 14)}Switch to ${tip.name}</div>` : "",
-    `<div class="mi">${ico("plus", 14)}Create branch here… ${N}</div>`,
+    `<div class="mi">${ico("plus", 14)}Create branch here…</div>`,
     `<div class="mi">${ico("git-compare", 14)}Compare with feature/parser</div>`,
     tip ? `<div class="mi">${ico("git-merge", 14)}Merge ${tip.name} into feature/parser</div>` : "",
     `<div class="msep"></div>`,
-    `<div class="mi">${ico("cherry", 14)}Cherry-pick onto feature/parser ${N}</div>`,
-    `<div class="mi">${ico("undo", 14)}Revert this commit ${N}</div>`,
+    `<div class="mi">${ico("cherry", 14)}Cherry-pick onto feature/parser</div>`,
+    `<div class="mi">${ico("undo", 14)}Revert this commit</div>`,
     `<div class="msep"></div>`,
     `<div class="mi">${ico("copy", 14)}Copy SHA<span class="sc">Ctrl+C</span></div>`,
     `<div class="mi">${ico("external", 14)}Open on GitHub</div>`,
