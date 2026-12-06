@@ -516,15 +516,18 @@ impl AppView {
                 // The fields hold the draft of `key`: never save them into a
                 // repo or branch selected since (its draft isn't loaded yet).
                 let Some(r) = v.state.repo.as_ref() else { return };
-                if key.is_none() || v.draft_key != key || key != Some((r.id, r.current_branch().unwrap_or("").to_string())) {
+                if v.draft_key != key || key != Some((r.id, r.current_branch().unwrap_or("").to_string())) {
                     return;
                 }
+                let Some((repo_id, branch)) = key else { return };
                 let s = v.summary.read(cx).value().to_string();
                 let d = v.description.read(cx).value().to_string();
                 if r.draft == (s.clone(), d.clone()) {
                     return;
                 }
-                v.send(Action::SaveDraft { summary: s, description: d });
+                // Scoped to the repo and branch too: the controller may have
+                // switched before this snapshot caught up.
+                v.send_for_repo(repo_id, Action::SaveDraft { summary: s, description: d, branch });
             });
         }));
     }

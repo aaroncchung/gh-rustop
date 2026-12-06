@@ -135,6 +135,8 @@ pub enum Action {
     SaveDraft {
         summary: String,
         description: String,
+        /// The branch whose draft this is; dropped if HEAD has moved since.
+        branch: String,
     },
     RetryPendingSync,
     StashAll,

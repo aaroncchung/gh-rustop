@@ -787,7 +787,7 @@ fn commit_completion_does_not_touch_other_repo() {
     e.ctrl.send(Action::Commit { summary: "In A".into(), description: "".into(), amend: false, co_authors: vec![] });
     std::thread::sleep(Duration::from_millis(500));
     e.add_and_select(&other);
-    e.ctrl.send(Action::SaveDraft { summary: "Draft in B".into(), description: "Keep this".into() });
+    e.ctrl.send(Action::SaveDraft { summary: "Draft in B".into(), description: "Keep this".into(), branch: "main".into() });
     e.wait_for_commit("In A");
     std::thread::sleep(Duration::from_millis(300));
     e._rt.block_on(e.ctrl.flush());
@@ -800,6 +800,20 @@ fn commit_completion_does_not_touch_other_repo() {
     e.select_path(&e.repo);
     e.select_path(&other);
     assert_eq!(e.ctrl.snapshot().repo.as_ref().unwrap().draft, ("Draft in B".into(), "Keep this".into()));
+}
+
+// A draft save queued for a branch that is no longer checked out is dropped,
+// not written over the new branch's draft.
+#[test]
+fn draft_save_for_another_branch_is_dropped() {
+    let e = setup(Settings::default());
+    e.open();
+    e.ctrl.send(Action::SaveDraft { summary: "For topic".into(), description: "".into(), branch: "topic".into() });
+    e._rt.block_on(e.ctrl.flush());
+    assert_eq!(e.ctrl.snapshot().repo.as_ref().unwrap().draft, (String::new(), String::new()));
+    e.ctrl.send(Action::SaveDraft { summary: "For main".into(), description: "".into(), branch: "main".into() });
+    e._rt.block_on(e.ctrl.flush());
+    assert_eq!(e.ctrl.snapshot().repo.as_ref().unwrap().draft, ("For main".into(), String::new()));
 }
 
 #[test]

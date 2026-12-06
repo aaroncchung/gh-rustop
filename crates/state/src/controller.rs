@@ -1002,7 +1002,7 @@ impl Engine {
                     r.undo = None;
                 }
             }
-            SaveDraft { summary, description } => self.save_draft(summary, description),
+            SaveDraft { summary, description, branch } => self.save_draft(summary, description, branch),
             RetryPendingSync => self.retry_pending_sync(true),
             StashAll => self.stash_all(),
             RestoreBranchStash => self.restore_branch_stash(),

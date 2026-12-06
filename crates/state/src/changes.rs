@@ -933,11 +933,14 @@ impl Engine {
         );
     }
 
-    pub fn save_draft(&mut self, summary: String, description: String) {
+    pub fn save_draft(&mut self, summary: String, description: String, branch: String) {
         let Some(r) = self.repo_mut() else { return };
+        if r.current_branch().unwrap_or("") != branch {
+            tracing::info!("dropped a draft save for a branch that is no longer checked out");
+            return;
+        }
         r.draft = (summary.clone(), description.clone());
         let id = r.id;
-        let branch = r.current_branch().unwrap_or("").to_string();
         // Synchronous, so a later clear (after a commit) can't be overtaken (R-100).
         if let Err(err) = self.store.save_draft(id, &branch, &gh_rustop_store::Draft { summary, description }) {
             tracing::warn!(error = %err, "couldn't save the draft");
