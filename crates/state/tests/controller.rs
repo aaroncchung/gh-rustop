@@ -1090,6 +1090,10 @@ esac
 exec git "$@"
 "#,
     );
+    // The refresh only lists stashes when `refs/stash` exists, so make one
+    // for the wrapper to pause on.
+    e.write("stashed.txt", "stash me\n");
+    e.git(&["stash", "push", "-u", "-m", "pause point"]);
     let other = e.other_repo(&[]);
     e.add_and_select(&other);
     e.select_path(&e.repo);
