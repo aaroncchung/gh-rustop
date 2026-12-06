@@ -170,10 +170,8 @@ pub fn run_all(report: &mut EvalReport, repos: &BTreeMap<String, PathBuf>, runs:
                 let paths = repo::open(path).map_err(|e| format!("refs {name}: {e}"))?;
                 let (samples, (), alloc) = sample(runs, || {
                     let t = Instant::now();
-                    let _ = std::hint::black_box(gh_rustop_git::refs::head(&paths));
-                    let _ = std::hint::black_box(gh_rustop_git::refs::branches(&paths));
-                    let _ = std::hint::black_box(gh_rustop_git::refs::remotes(&paths));
-                    let _ = std::hint::black_box(gh_rustop_git::refs::ref_labels(&paths));
+                    // The app's refresh path: one repo open, one pass over all refs.
+                    let _ = std::hint::black_box(gh_rustop_git::refs::read_all(&paths));
                     Ok((ms(t.elapsed()), ()))
                 })?;
                 report.record_metric(format!("micro.refs_read_ms.{name}"), latency(samples, None, Some(alloc)));

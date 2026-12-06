@@ -5,6 +5,7 @@
 
 use std::collections::HashSet;
 use std::path::Path;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime};
 
 use reqwest::{StatusCode, Url, header, redirect};
@@ -66,10 +67,10 @@ pub type Result<T> = std::result::Result<T, ApiError>;
 
 #[derive(Clone)]
 pub struct GitHub {
-    http: reqwest::Client,
+    http: Arc<OnceLock<reqwest::Client>>,
     /// Unauthenticated client for public release-asset downloads, allowing
     /// HTTPS redirects strictly to GitHub's release asset CDN hosts.
-    download_http: reqwest::Client,
+    download_http: Arc<OnceLock<reqwest::Client>>,
     token: Option<String>,
     api: String,
     web: String,
@@ -417,19 +418,30 @@ fn net(e: reqwest::Error) -> ApiError {
     ApiError::Network(e.without_url().to_string())
 }
 
+fn build_http_client() -> reqwest::Client {
+    reqwest::Client::builder()
+        .user_agent(concat!("gh-rustop/", env!("CARGO_PKG_VERSION")))
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(60))
+        .redirect(redirect::Policy::custom(|attempt| match check_redirect(attempt.url(), attempt.previous()) {
+            Ok(()) => attempt.follow(),
+            Err(error) => attempt.error(error),
+        }))
+        .build()
+        .expect("http client")
+}
+
 impl GitHub {
     pub fn new(token: Option<String>) -> Self {
-        let http = reqwest::Client::builder()
-            .user_agent(concat!("gh-rustop/", env!("CARGO_PKG_VERSION")))
-            .connect_timeout(Duration::from_secs(10))
-            .timeout(Duration::from_secs(60))
-            .redirect(redirect::Policy::custom(|attempt| match check_redirect(attempt.url(), attempt.previous()) {
-                Ok(()) => attempt.follow(),
-                Err(error) => attempt.error(error),
-            }))
-            .build()
-            .expect("http client");
-        Self { http, download_http: build_download_client(None), token, api: API.into(), web: WEB.into(), test_origin: None }
+        Self { http: Arc::new(OnceLock::new()), download_http: Arc::new(OnceLock::new()), token, api: API.into(), web: WEB.into(), test_origin: None }
+    }
+
+    fn http(&self) -> &reqwest::Client {
+        self.http.get_or_init(build_http_client)
+    }
+
+    fn download_http(&self) -> &reqwest::Client {
+        self.download_http.get_or_init(|| build_download_client(self.test_origin.clone()))
     }
 
     /// For tests against a local server.
@@ -438,7 +450,7 @@ impl GitHub {
         self.api = base.clone();
         self.web = base;
         self.test_origin = loopback_origin(&self.api);
-        self.download_http = build_download_client(self.test_origin.clone());
+        self.download_http = Arc::new(OnceLock::new());
         self
     }
 
@@ -448,7 +460,7 @@ impl GitHub {
 
     fn req(&self, method: reqwest::Method, path: &str) -> reqwest::RequestBuilder {
         let url = if path.starts_with("https://") { path.to_string() } else { format!("{}{}", self.api, path) };
-        let mut r = self.http.request(method, url).header(header::ACCEPT, "application/vnd.github+json").header("X-GitHub-Api-Version", "2022-11-28");
+        let mut r = self.http().request(method, url).header(header::ACCEPT, "application/vnd.github+json").header("X-GitHub-Api-Version", "2022-11-28");
         if let Some(t) = &self.token {
             r = r.bearer_auth(t);
         }
@@ -474,7 +486,7 @@ impl GitHub {
 
     pub async fn device_flow_start(&self, client_id: &str) -> Result<DeviceCode> {
         let resp = self
-            .http
+            .http()
             .post(format!("{}/login/device/code", self.web))
             .header(header::ACCEPT, "application/json")
             .json(&json!({ "client_id": client_id, "scope": SCOPES }))
@@ -488,7 +500,7 @@ impl GitHub {
 
     pub async fn device_flow_poll(&self, client_id: &str, device_code: &str) -> Result<DevicePoll> {
         let resp = self
-            .http
+            .http()
             .post(format!("{}/login/oauth/access_token", self.web))
             .header(header::ACCEPT, "application/json")
             .json(&json!({
@@ -508,7 +520,7 @@ impl GitHub {
     /// tokens originally issued via the OAuth Device Flow.
     pub async fn refresh_access_token(&self, client_id: &str, refresh_token: &str) -> Result<OAuthToken> {
         let resp = self
-            .http
+            .http()
             .post(format!("{}/login/oauth/access_token", self.web))
             .header(header::ACCEPT, "application/json")
             .json(&json!({
@@ -638,7 +650,7 @@ impl GitHub {
     /// HTTPS without sending credentials, enforcing a strict size cap.
     pub async fn download_release_text(&self, url: &str, owner: &str, repo: &str, max_bytes: u64) -> Result<String> {
         let url = validate_release_asset_url_with_test(url, owner, repo, self.test_origin.as_deref())?;
-        let mut resp = Self::check(self.download_http.get(url).send().await.map_err(net)?).await?;
+        let mut resp = Self::check(self.download_http().get(url).send().await.map_err(net)?).await?;
         if resp.content_length().is_some_and(|n| n > max_bytes) {
             return Err(ApiError::Network(format!("release checksum file exceeds {} byte limit", max_bytes)));
         }
@@ -665,7 +677,7 @@ impl GitHub {
         mut on_progress: impl FnMut(u64, Option<u64>),
     ) -> Result<DownloadedFile> {
         let url = validate_release_asset_url_with_test(url, owner, repo, self.test_origin.as_deref())?;
-        let mut resp = Self::check(self.download_http.get(url).send().await.map_err(net)?).await?;
+        let mut resp = Self::check(self.download_http().get(url).send().await.map_err(net)?).await?;
         let total = resp.content_length();
         if total.is_some_and(|n| n > max_bytes) {
             return Err(ApiError::Network(format!("release package exceeds {} byte limit", max_bytes)));
@@ -710,7 +722,7 @@ impl GitHub {
         if !url.starts_with("https://avatars.githubusercontent.com/") {
             return Err(ApiError::Forbidden("unexpected avatar host".into()));
         }
-        let resp = self.http.get(url).send().await.map_err(net)?;
+        let resp = self.http().get(url).send().await.map_err(net)?;
         let resp = Self::check(resp).await?;
         Ok(resp.bytes().await.map_err(net)?.to_vec())
     }

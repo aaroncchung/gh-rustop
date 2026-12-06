@@ -61,6 +61,7 @@ pub(crate) struct WriteQueue {
 pub(crate) enum Msg {
     Action(Action),
     Apply(Apply),
+    Tick,
 }
 
 pub struct ControllerConfig {
@@ -149,7 +150,13 @@ impl Controller {
     /// Starts the controller on its own 2-worker tokio runtime (§5.3).
     /// `notify` is called (from a background thread) after each change.
     pub fn start(cfg: ControllerConfig, notify: Arc<dyn Fn() + Send + Sync>) -> Self {
-        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).thread_name("gh-rustop-io").enable_all().build().expect("tokio runtime");
+        let rt = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_keep_alive(Duration::from_secs(2))
+            .thread_name("gh-rustop-io")
+            .enable_all()
+            .build()
+            .expect("tokio runtime");
         let handle = rt.handle().clone();
         let mut c = Self::start_on(handle, cfg, notify);
         c._rt = Some(Arc::new(OwnedRuntime(Some(rt))));
@@ -556,10 +563,16 @@ impl Engine {
     }
 
     fn dispatch(&mut self, msg: Msg) {
-        self.dirty = true;
         match msg {
-            Msg::Action(a) => self.handle(a),
-            Msg::Apply(f) => f(self),
+            Msg::Action(a) => {
+                self.dirty = true;
+                self.handle(a);
+            }
+            Msg::Apply(f) => {
+                self.dirty = true;
+                f(self);
+            }
+            Msg::Tick => self.tick(),
         }
     }
 
@@ -1385,7 +1398,7 @@ impl Engine {
             tokio::spawn(async move {
                 loop {
                     tokio::time::sleep(Duration::from_secs(60)).await;
-                    if tx.send(Msg::Apply(Box::new(|e: &mut Engine| e.tick()))).is_err() {
+                    if tx.send(Msg::Tick).is_err() {
                         break;
                     }
                 }
@@ -1398,6 +1411,9 @@ impl Engine {
         if !self.state.focused || self.is_installing_update() {
             return;
         }
+        let prev_fetch = self.repo().and_then(|r| r.busy.as_ref()).map(|b| b.started);
+        let prev_pr = self.repo().map(|r| r.prs.loading);
+        let prev_upd = self.state.update.status.clone();
         self.maybe_refresh_token();
         let interval = Duration::from_secs(u64::from(self.state.settings.behaviour.fetch_interval_minutes) * 60);
         self.background_fetch_if_due(interval);
@@ -1410,7 +1426,13 @@ impl Engine {
         {
             self.check_updates(false);
         }
-        self.dirty = true;
+        let changed = self.repo().and_then(|r| r.busy.as_ref()).map(|b| b.started) != prev_fetch
+            || self.repo().map(|r| r.prs.loading) != prev_pr
+            || self.state.update.status != prev_upd
+            || self.repo().is_some_and(|r| r.last_fetch.is_some());
+        if changed {
+            self.dirty = true;
+        }
     }
 
     /// Starts a background fetch of the selected repo if one is due (§5.6):

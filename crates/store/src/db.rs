@@ -132,6 +132,11 @@ impl Store {
         conn.pragma_update(None, "journal_mode", "WAL")?;
         conn.pragma_update(None, "foreign_keys", "ON")?;
         conn.pragma_update(None, "synchronous", "NORMAL")?;
+        // Cap the SQLite page cache (512 KB instead of the 2 MB default) and
+        // avoid mmaping the DB file into private/shared working set.
+        conn.pragma_update(None, "cache_size", -512)?;
+        conn.pragma_update(None, "mmap_size", 0)?;
+        conn.pragma_update(None, "temp_store", "MEMORY")?;
         let version: i64 = conn.pragma_query_value(None, "user_version", |r| r.get(0))?;
         for (i, m) in MIGRATIONS.iter().enumerate() {
             let n = i as i64 + 1;

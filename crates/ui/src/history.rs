@@ -214,11 +214,8 @@ impl AppView {
         let selected = h.selected == Some(row.oid);
         let multi = h.multi.contains(&row.oid);
         let unpushed = h.unpushed.contains(&row.oid);
-        let labels = h.labels.by_commit.get(&row.oid).cloned().unwrap_or_default();
+        let labels = h.labels.by_commit.get(&row.oid);
         let oid = row.oid;
-        let oid_s = oid.to_string();
-        let prev = if i > 0 { self.row_data(i - 1).map(|r| r.oid.to_string()) } else { None };
-        let next = self.row_data(i + 1).map(|r| r.oid.to_string());
         let m = self.metrics();
         let el = h_flex()
             .id(("commit", i))
@@ -240,21 +237,35 @@ impl AppView {
             }))
             .child(kit::initials_avatar(&row.author, 18., t))
             .child(div().flex_1().min_w_0().truncate().when(row.merge, |el| el.text_color(t.muted)).child(row.summary))
-            .children(labels.iter().take(2).map(|l| {
-                let c = match l.kind {
-                    RefLabelKind::Local | RefLabelKind::Remote => t.accent,
-                    RefLabelKind::Tag => t.warn,
-                };
-                kit::ref_tag(l.name.clone(), c, m)
-            }))
-            .when(labels.len() > 2, |el| el.child(div().flex_none().text_size(m.caption).text_color(t.faint).child(format!("+{}", labels.len() - 2))))
+            .when_some(labels, |el, labels| {
+                el.children(labels.iter().take(2).map(|l| {
+                    let c = match l.kind {
+                        RefLabelKind::Local | RefLabelKind::Remote => t.accent,
+                        RefLabelKind::Tag => t.warn,
+                    };
+                    kit::ref_tag(l.name.clone(), c, m)
+                }))
+                .when(labels.len() > 2, |el| el.child(div().flex_none().text_size(m.caption).text_color(t.faint).child(format!("+{}", labels.len() - 2))))
+            })
             .when(unpushed, |el| el.child(icon(Ico::ArrowUp).size(px(12.)).text_color(t.accent)))
             .child(div().flex_none().text_size(m.caption).text_color(t.faint).child(util::relative_time(row.time)));
         let view = cx.entity().downgrade();
-        let multi_list: Vec<String> = h.multi.iter().map(|o| o.to_string()).collect();
-        let is_github = self.repo().is_some_and(|r| r.is_github);
-        el.context_menu(move |menu, _, _| {
-            let o = oid_s.clone();
+        el.context_menu(move |menu, _, cx| {
+            // Compute menu data lazily on right-click instead of every frame for every visible row.
+            let o = oid.to_string();
+            let (prev, next, multi_list, is_github) = view
+                .read_with(cx, |v, _| {
+                    // The list may have changed since this row was drawn: only
+                    // offer neighbours while row `i` is still this commit.
+                    let same = v.row_data(i).is_some_and(|r| r.oid == oid);
+                    let prev = if same && i > 0 { v.row_data(i - 1).map(|r| r.oid.to_string()) } else { None };
+                    let next = if same { v.row_data(i + 1).map(|r| r.oid.to_string()) } else { None };
+                    let multi_list: Vec<String> =
+                        v.repo().and_then(|r| r.history.as_ref()).map(|h| h.multi.iter().map(|x| x.to_string()).collect()).unwrap_or_default();
+                    let is_github = v.repo().is_some_and(|r| r.is_github);
+                    (prev, next, multi_list, is_github)
+                })
+                .unwrap_or_default();
             let mut menu = commit_menu_actions(menu, &view, &o);
             if multi_list.len() >= 2 {
                 let mut sources = multi_list.clone();
@@ -269,13 +280,13 @@ impl AppView {
                         .on_click(on_menu(&view, move |v, w, cx| v.open_modal(Modal::CherryPickTo { oids: picks.clone() }, w, cx))),
                 );
             }
-            if let Some(p) = prev.clone() {
+            if let Some(p) = prev {
                 let x = o.clone();
                 menu = menu.item(
                     PopupMenuItem::new("Move up (later)").on_click(on_menu(&view, move |v, _, _| v.send(Action::MoveCommit { oid: x.clone(), to: p.clone() }))),
                 );
             }
-            if let Some(nx) = next.clone() {
+            if let Some(nx) = next {
                 let x = o.clone();
                 menu = menu.item(
                     PopupMenuItem::new("Move down (earlier)")

@@ -190,7 +190,7 @@ async fn branch_lifecycle_and_refs() {
     f.commit_all("on feature").await;
     ops::checkout_branch(&f.runner, f.wd(), "main").await.unwrap();
     ops::rename_branch(&f.runner, f.wd(), "feature/x", "feature/y").await.unwrap();
-    let branches = refs::branches(&f.paths).unwrap();
+    let branches = refs::read_all(&f.paths).unwrap().branches;
     assert!(branches.iter().any(|b| b.name == "feature/y" && !b.is_remote));
     // Not merged: -d fails, -D works; back up the tip first.
     assert!(ops::delete_branch(&f.runner, f.wd(), "feature/y", false).await.is_err());

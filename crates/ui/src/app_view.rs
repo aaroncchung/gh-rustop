@@ -87,7 +87,10 @@ pub struct AppView {
     /// Decoded-once image previews for the Changes diff (R-115).
     pub image_previews: crate::diff::ImagePreviews,
     draft_key: Option<(i64, String)>,
+    draft_save_task: Option<Task<()>>,
     restore_nonce: u64,
+    last_window_title: String,
+    last_window_active: bool,
     pub syntax: SyntaxCache,
     pub diff_cache: crate::diff::DiffCache,
     /// Multi-line message editor for reword/squash/editor prompts.
@@ -175,7 +178,11 @@ impl AppView {
             }));
         }
         subs.push(cx.observe_window_activation(window, |this: &mut Self, window, _| {
-            this.ctrl.send(Action::WindowFocus(window.is_window_active()));
+            let active = window.is_window_active();
+            if active != this.last_window_active {
+                this.last_window_active = active;
+                this.ctrl.send(Action::WindowFocus(active));
+            }
         }));
         subs.push(cx.observe_window_appearance(window, |this: &mut Self, window, cx| {
             if this.state.settings.appearance.theme == store::settings::Theme::System {
@@ -215,11 +222,15 @@ impl AppView {
             crate::bench::run_loop(this, bench_rx, cx).await;
         }));
 
-        let diff_split = ctrl.snapshot().settings.diffs.layout == DiffLayout::Split;
+        let initial_snap = ctrl.snapshot();
+        let diff_split = initial_snap.settings.diffs.layout == DiffLayout::Split;
         let focus = cx.focus_handle();
         focus.focus(window);
         Self {
-            state: ctrl.snapshot(),
+            // Start from empty AppState with current settings so the first
+            // queued notification from Controller triggers full `on_state`
+            // hooks even when Startup finished during `Application::new()`.
+            state: Arc::new(AppState::new((*initial_snap.settings).clone())),
             ctrl,
             focus,
             list_focus: cx.focus_handle(),
@@ -269,7 +280,10 @@ impl AppView {
             diff_focus: cx.focus_handle(),
             image_previews: Default::default(),
             draft_key: None,
+            draft_save_task: None,
             restore_nonce: 0,
+            last_window_title: String::new(),
+            last_window_active: true,
             syntax: SyntaxCache::default(),
             diff_cache: Default::default(),
             body,
@@ -306,6 +320,15 @@ impl AppView {
         self.ctrl.send(Action::ForRepo { repo_id, action: Box::new(a) });
     }
 
+    /// Sets an input's text only when it actually differs, avoiding unnecessary
+    /// rope/history work and preventing `gpui-component`'s `set_value` from
+    /// starting a blinking cursor timer on an unfocused input.
+    pub(crate) fn set_input_if_changed(input: &Entity<InputState>, val: String, window: &mut Window, cx: &mut Context<Self>) {
+        if input.read(cx).value().as_ref() != val.as_str() {
+            input.update(cx, |st, cx| st.set_value(val, window, cx));
+        }
+    }
+
     fn on_state(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let new = self.ctrl.snapshot();
         let old = std::mem::replace(&mut self.state, new);
@@ -317,13 +340,23 @@ impl AppView {
         if old.tab != self.state.tab {
             self.panel_override = None;
         }
-        if old.selected != self.state.selected {
+        if old.selected != self.state.selected || self.state.repo.is_none() {
             self.selected_pr = None;
             self.selected_branch = None;
             self.selected_stash = None;
             self.graph_jump = None;
             self.collapsed.clear();
             self.collapse_gen += 1;
+            self.tree_cache = None;
+            self.branch_rows_cache = None;
+            self.lines_picked_cache = None;
+            self.auto_selected = None;
+            self.tabs_status = None;
+            self.diff_cache.clear();
+            self.syntax.clear();
+        }
+        if matches!(self.modal, Modal::None) {
+            self.picker_cache = None;
         }
         // A PR number means nothing once the list comes from another
         // GitHub repo (the base remote changed).
@@ -370,8 +403,8 @@ impl AppView {
         if old.identity != self.state.identity && matches!(self.modal, Modal::Settings) {
             if let Some(id) = self.state.identity.as_ref() {
                 let (n, e) = crate::dialogs::identity_fields(id);
-                self.field_a.update(cx, |s, cx| s.set_value(n, window, cx));
-                self.field_c.update(cx, |s, cx| s.set_value(e, window, cx));
+                Self::set_input_if_changed(&self.field_a, n, window, cx);
+                Self::set_input_if_changed(&self.field_c, e, window, cx);
             }
         }
         // R-118: `End` is waiting for the full walk and then for the last
@@ -410,26 +443,40 @@ impl AppView {
             if self.draft_key.as_ref() != Some(&key) && r.status_loaded {
                 self.draft_key = Some(key);
                 let (s, d) = r.draft.clone();
-                self.summary.update(cx, |st, cx| st.set_value(s, window, cx));
-                self.description.update(cx, |st, cx| st.set_value(d, window, cx));
+                Self::set_input_if_changed(&self.summary, s, window, cx);
+                Self::set_input_if_changed(&self.description, d, window, cx);
                 self.amend = false;
                 self.co_authors.clear();
             }
             if let Some((s, d, nonce)) = r.message_restore.clone() {
                 if nonce != self.restore_nonce {
                     self.restore_nonce = nonce;
-                    self.summary.update(cx, |st, cx| st.set_value(s, window, cx));
-                    self.description.update(cx, |st, cx| st.set_value(d, window, cx));
+                    Self::set_input_if_changed(&self.summary, s, window, cx);
+                    Self::set_input_if_changed(&self.description, d, window, cx);
                     self.amend = false;
                     self.co_authors.clear();
                 }
             }
-            // Keep the diff's syntax colours current.
-            if let Some(d) = r.diff.as_ref() {
+            // Keep the diff's syntax colours current, freeing slots when diffs close.
+            let changes_diff = r.diff.clone();
+            let history_diff = r.history.as_ref().and_then(|h| h.detail.as_ref()).and_then(|d| d.diff.clone());
+            if let Some(d) = changes_diff.as_ref() {
                 self.syntax.request(crate::diff::DiffSource::Changes, &d.path, &d.diff, cx);
+            } else {
+                self.syntax.clear_slot(crate::diff::DiffSource::Changes);
             }
-            if let Some(d) = r.history.as_ref().and_then(|h| h.detail.as_ref()).and_then(|d| d.diff.as_ref()) {
+            if let Some(d) = history_diff.as_ref() {
                 self.syntax.request(crate::diff::DiffSource::History, &d.path, &d.diff, cx);
+            } else {
+                self.syntax.clear_slot(crate::diff::DiffSource::History);
+            }
+            let diff_still_live = changes_diff.as_ref().is_some_and(|d| self.diff_cache.is_for(&d.diff))
+                || history_diff.as_ref().is_some_and(|d| self.diff_cache.is_for(&d.diff));
+            if !diff_still_live {
+                self.diff_cache.clear();
+            }
+            if changes_diff.is_none() {
+                self.lines_picked_cache = None;
             }
         } else {
             self.draft_key = None;
@@ -459,25 +506,27 @@ impl AppView {
     }
 
     fn schedule_draft_save(&mut self, cx: &mut Context<Self>) {
-        let s = self.summary.read(cx).value().to_string();
-        let d = self.description.read(cx).value().to_string();
-        if let Some(r) = self.state.repo.as_ref() {
-            if r.draft == (s.clone(), d.clone()) {
-                return;
-            }
-        }
-        // Debounced: only the last edit within 500 ms is saved.
-        let task = cx.spawn(async move |this, cx| {
+        // Debounced with a single replaceable timer: typing N chars schedules
+        // at most one pending timer instead of N detached timers.
+        let key = self.draft_key.clone();
+        self.draft_save_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(Duration::from_millis(500)).await;
             let _ = this.update(cx, |v, cx| {
-                let s2 = v.summary.read(cx).value().to_string();
-                let d2 = v.description.read(cx).value().to_string();
-                if s2 == s && d2 == d {
-                    v.send(Action::SaveDraft { summary: s, description: d });
+                v.draft_save_task = None;
+                // The fields hold the draft of `key`: never save them into a
+                // repo or branch selected since (its draft isn't loaded yet).
+                let Some(r) = v.state.repo.as_ref() else { return };
+                if key.is_none() || v.draft_key != key || key != Some((r.id, r.current_branch().unwrap_or("").to_string())) {
+                    return;
                 }
+                let s = v.summary.read(cx).value().to_string();
+                let d = v.description.read(cx).value().to_string();
+                if r.draft == (s.clone(), d.clone()) {
+                    return;
+                }
+                v.send(Action::SaveDraft { summary: s, description: d });
             });
-        });
-        task.detach();
+        }));
     }
 
     pub fn repo(&self) -> Option<&RepoState> {
@@ -693,8 +742,18 @@ impl Render for AppView {
             }
         }
         let has_repo = self.repo().is_some();
-        let title = self.repo().map(|r| format!("{} — gh-rustop", r.name)).unwrap_or_else(|| "gh-rustop".into());
-        window.set_window_title(&title);
+        let title_changed = match self.repo() {
+            Some(r) => {
+                self.last_window_title.len() != r.name.len() + " — gh-rustop".len()
+                    || !self.last_window_title.starts_with(&r.name)
+                    || !self.last_window_title.ends_with(" — gh-rustop")
+            }
+            None => self.last_window_title != "gh-rustop",
+        };
+        if title_changed {
+            self.last_window_title = self.repo().map(|r| format!("{} — gh-rustop", r.name)).unwrap_or_else(|| "gh-rustop".into());
+            window.set_window_title(&self.last_window_title);
+        }
         // Focus held by something no longer shown (a panel's input, the file
         // list, the diff) moves to the workspace: key events would go nowhere
         // and the app's shortcuts stop working.

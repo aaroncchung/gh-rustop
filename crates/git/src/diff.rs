@@ -673,15 +673,32 @@ fn push_line(text: &mut DiffText, content: &[u8], kind: LineKind, old_no: &mut u
 pub fn word_diff(old: &str, new: &str) -> (Vec<Range<usize>>, Vec<Range<usize>>) {
     use imara_diff::{Algorithm, Diff, InternedInput, TokenSource};
 
-    struct Words<'a>(&'a str);
+    struct WordIter<'a> {
+        src: &'a str,
+        ranges: std::slice::Iter<'a, Range<usize>>,
+    }
+    impl<'a> Iterator for WordIter<'a> {
+        type Item = &'a str;
+        #[inline]
+        fn next(&mut self) -> Option<Self::Item> {
+            self.ranges.next().map(|r| &self.src[r.start..r.end])
+        }
+        fn size_hint(&self) -> (usize, Option<usize>) {
+            self.ranges.size_hint()
+        }
+    }
+    struct Words<'a> {
+        src: &'a str,
+        ranges: &'a [Range<usize>],
+    }
     impl<'a> TokenSource for Words<'a> {
         type Token = &'a str;
-        type Tokenizer = std::vec::IntoIter<&'a str>;
+        type Tokenizer = WordIter<'a>;
         fn tokenize(&self) -> Self::Tokenizer {
-            tokenize_words(self.0).into_iter().map(|r| &self.0[r]).collect::<Vec<_>>().into_iter()
+            WordIter { src: self.src, ranges: self.ranges.iter() }
         }
         fn estimate_tokens(&self) -> u32 {
-            (self.0.len() / 4) as u32
+            self.ranges.len() as u32
         }
     }
     // Long lines would make highlights noisy and slow; skip them.
@@ -690,7 +707,7 @@ pub fn word_diff(old: &str, new: &str) -> (Vec<Range<usize>>, Vec<Range<usize>>)
     }
     let old_tokens = tokenize_words(old);
     let new_tokens = tokenize_words(new);
-    let input = InternedInput::new(Words(old), Words(new));
+    let input = InternedInput::new(Words { src: old, ranges: &old_tokens }, Words { src: new, ranges: &new_tokens });
     let mut diff = Diff::compute(Algorithm::Histogram, &input);
     diff.postprocess_no_heuristic(&input);
     let mut a = Vec::new();

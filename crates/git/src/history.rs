@@ -184,17 +184,52 @@ impl HistoryWalk {
         let mut local_idx: HashMap<(String, String), u32> = HashMap::new();
         for id in ids {
             let Ok(c) = repo.find_commit(id) else { continue };
-            let (name, email, time) = match c.author() {
-                Ok(a) => (a.name.to_str_lossy().trim().to_string(), a.email.to_str_lossy().trim().to_string(), a.time().map(|t| t.seconds).unwrap_or(0)),
-                Err(_) => (String::new(), String::new(), 0),
+            let (author, time) = match c.author() {
+                Ok(a) => {
+                    let name_cow = a.name.to_str_lossy();
+                    let name = name_cow.trim();
+                    let email_cow = a.email.to_str_lossy();
+                    let email = email_cow.trim();
+                    let time = a.time().map(|t| t.seconds).unwrap_or(0);
+                    let idx = if local.len() <= 16 {
+                        if let Some(pos) = local.iter().position(|(n, e)| n == name && e == email) {
+                            pos as u32
+                        } else {
+                            let idx = local.len() as u32;
+                            local.push((name.to_string(), email.to_string()));
+                            if local.len() > 16 {
+                                for (i, k) in local.iter().enumerate() {
+                                    local_idx.insert(k.clone(), i as u32);
+                                }
+                            }
+                            idx
+                        }
+                    } else {
+                        *local_idx.entry((name.to_string(), email.to_string())).or_insert_with_key(|k| {
+                            local.push(k.clone());
+                            local.len() as u32 - 1
+                        })
+                    };
+                    (idx, time)
+                }
+                Err(_) => {
+                    let idx = if let Some(pos) = local.iter().position(|(n, e)| n.is_empty() && e.is_empty()) {
+                        pos as u32
+                    } else {
+                        let idx = local.len() as u32;
+                        local.push((String::new(), String::new()));
+                        if local.len() > 16 {
+                            local_idx.insert((String::new(), String::new()), idx);
+                        }
+                        idx
+                    };
+                    (idx, 0)
+                }
             };
-            let author = *local_idx.entry((name, email)).or_insert_with_key(|k| {
-                local.push(k.clone());
-                local.len() as u32 - 1
-            });
-            let summary = c.message().map(|m| m.summary().to_str_lossy().into_owned()).unwrap_or_default();
             let s = arena.len() as u32;
-            arena.push_str(&summary);
+            if let Ok(m) = c.message() {
+                arena.push_str(&m.summary().to_str_lossy());
+            }
             rows.push(CommitRow { id, author, time, summary_start: s, summary_end: arena.len() as u32, parent_count: c.parent_ids().count().min(255) as u8 });
         }
         let interned: Vec<u32> = {
@@ -327,10 +362,8 @@ fn walker_thread(
                     ids.write().append(&mut batch);
                     finish(None);
                     let _ = reply.send(());
-                    // Keep answering requests until the walk is dropped.
-                    while let Ok(WalkRequest::Ensure(_, r)) = rx.recv() {
-                        let _ = r.send(());
-                    }
+                    // Walk is complete (`done == true`), so exit immediately to
+                    // free the walker thread and its gix::Repository / pack cache.
                     return;
                 }
             }

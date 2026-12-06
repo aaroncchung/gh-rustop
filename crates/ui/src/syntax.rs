@@ -4,6 +4,7 @@
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use gh_rustop_state::git::diff::{FileDiff, LineKind};
 use gpui::{Context, HighlightStyle, Task};
@@ -33,7 +34,28 @@ struct Slot {
     /// Diff line index → highlight runs within that line's text.
     lines: Arc<HashMap<usize, LineStyles>>,
     done: bool,
+    cancel: Option<Arc<AtomicBool>>,
     task: Option<Task<()>>,
+}
+
+impl Slot {
+    fn reset(&mut self) {
+        if let Some(c) = self.cancel.take() {
+            c.store(true, Ordering::Relaxed);
+        }
+        self.key = None;
+        self.lines = Arc::new(HashMap::new());
+        self.done = false;
+        self.task = None;
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        if let Some(c) = self.cancel.take() {
+            c.store(true, Ordering::Relaxed);
+        }
+    }
 }
 
 /// What a slot was highlighted for. The diff is held, not just its address,
@@ -96,9 +118,14 @@ impl SyntaxCache {
         self.slot(path, diff).is_some_and(|s| s.done)
     }
 
-    #[cfg(feature = "bench")]
+    pub fn clear_slot(&mut self, src: DiffSource) {
+        self.slots[slot_index(src)].reset();
+    }
+
     pub fn clear(&mut self) {
-        self.slots = Default::default();
+        for slot in &mut self.slots {
+            slot.reset();
+        }
     }
 
     pub fn request(&mut self, src: DiffSource, path: &str, diff: &Arc<FileDiff>, cx: &mut Context<AppView>) {
@@ -108,32 +135,37 @@ impl SyntaxCache {
         if slot.key.as_ref().is_some_and(|k| k.is(path, diff) && k.dark == dark) {
             return;
         }
+        slot.reset();
         let key = SlotKey { path: path.to_string(), diff: diff.clone(), dark };
         slot.key = Some(key.clone());
-        slot.lines = Arc::new(HashMap::new());
-        slot.done = false;
         let Some(lang) = language_for(path) else {
             slot.done = true;
-            slot.task = None;
             return;
         };
         let Some(text) = diff.text().cloned() else {
             slot.done = true;
-            slot.task = None;
             return;
         };
         if text.lines.len() > MAX_LINES {
             slot.done = true;
-            slot.task = None;
             return;
         }
+        let cancel = Arc::new(AtomicBool::new(false));
+        slot.cancel = Some(cancel.clone());
         let theme: Arc<HighlightTheme> = cx.theme().highlight_theme.clone();
         let bg = cx.background_executor().clone();
         slot.task = Some(cx.spawn(async move |this, cx| {
             let result = bg
                 .spawn(async move {
                     let mut out: HashMap<usize, LineStyles> = HashMap::new();
+                    if cancel.load(Ordering::Relaxed) {
+                        return out;
+                    }
+                    let mut h = SyntaxHighlighter::new(lang);
                     for side_new in [false, true] {
+                        if cancel.load(Ordering::Relaxed) {
+                            return HashMap::new();
+                        }
                         // Build the side's text and remember where each diff line starts.
                         let mut buf = String::new();
                         let mut spans: Vec<(usize, Range<usize>)> = Vec::new();
@@ -155,27 +187,12 @@ impl SyntaxCache {
                             }
                             buf.push('\n');
                         }
-                        if buf.is_empty() {
+                        if buf.is_empty() || spans.is_empty() {
                             continue;
                         }
-                        let mut h = SyntaxHighlighter::new(lang);
                         let rope = Rope::from(buf.as_str());
                         h.update(None, &rope);
-                        for (i, r) in spans {
-                            if r.is_empty() {
-                                continue;
-                            }
-                            let styles = h.styles(&r, &theme);
-                            let runs: LineStyles = styles
-                                .into_iter()
-                                .filter(|(_, s)| *s != HighlightStyle::default())
-                                .map(|(sr, s)| (sr.start - r.start..sr.end - r.start, s))
-                                .filter(|(sr, _)| !sr.is_empty())
-                                .collect();
-                            if !runs.is_empty() {
-                                out.insert(i, runs);
-                            }
-                        }
+                        h.styles_for_lines(&spans, &theme, &cancel, &mut out);
                     }
                     out
                 })
@@ -185,6 +202,7 @@ impl SyntaxCache {
                 if slot.key.as_ref().is_some_and(|k| k.is(&key.path, &key.diff) && k.dark == key.dark) {
                     slot.lines = Arc::new(result);
                     slot.done = true;
+                    slot.cancel = None;
                     cx.notify();
                 }
             });

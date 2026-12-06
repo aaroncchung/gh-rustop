@@ -4,7 +4,7 @@ members = ["crates/*", "xtask"]
 default-members = ["crates/app"]
 
 [workspace.package]
-version = "0.2.4"
+version = "0.2.5"
 edition = "2024"
 license = "MIT"
 
@@ -86,3 +86,8 @@ opt-level = 2
 # xattr 0.2.3 (pulled in by gpui 0.2.2) uses libc::ENOATTR, which current libc no
 # longer defines on Linux. vendor/xattr is 0.2.3 with that one constant fixed.
 xattr = { path = "vendor/xattr" }
+# gpui 0.2.2 and gpui-component 0.5.1 with idle CPU/memory patches (demand-driven
+# Windows VSync, DXGI trim, cursor blink stops on blur, ...). The repo's first
+# commit is the unmodified crates.io source; the rest are the patches.
+gpui = { git = "https://github.com/aaroncchung/gpui-patched", rev = "3ca694a" }
+gpui-component = { git = "https://github.com/aaroncchung/gpui-patched", rev = "3ca694a" }
