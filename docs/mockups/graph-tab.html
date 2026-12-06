@@ -1,0 +1,816 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Graph Tab Mockup</title>
+<style>
+:root {
+  /* Palette tokens from docs/ui-redesign.md (option A colours) */
+  --s0:#16181c; --s1:#1b1e23; --s2:#23272d; --s3:#2b3038; --sel:#243248;
+  --border:#2a2e35; --border-strong:#363b44;
+  --fg:#e6e8eb; --muted:#9aa1ab; --faint:#6b727d;
+  --accent:#4c8dff; --ok:#3fb67b; --bad:#f0645a; --warn:#d9a23b; --merged:#b48cff;
+  --page:#0e1013;
+  --ui:"Segoe UI Variable Text","Segoe UI",system-ui,-apple-system,Ubuntu,Cantarell,sans-serif;
+  --mono:"Cascadia Mono",Consolas,"JetBrains Mono","DejaVu Sans Mono",ui-monospace,monospace;
+  --gw:96px; --detail-h:224px;
+  color-scheme: dark;
+}
+* { box-sizing:border-box; }
+html, body { margin:0; background:var(--page); color:var(--fg); font:13px/1.4 var(--ui); }
+button { font:inherit; color:inherit; }
+svg.i { width:16px; height:16px; flex:none; fill:none; stroke:currentColor; stroke-width:1.75; stroke-linecap:round; stroke-linejoin:round; }
+svg.i.s14 { width:14px; height:14px; }
+svg.i.s12 { width:12px; height:12px; }
+
+.page { max-width:1232px; margin:0 auto; padding:24px 16px 48px; }
+.page > header h1 { font-size:15px; font-weight:600; margin:0 0 4px; }
+.page > header p { margin:0 0 16px; color:var(--muted); font-size:12px; }
+.scroller { overflow-x:auto; border-radius:8px; }
+
+/* ---------- App frame ---------- */
+.app { min-width:720px; height:780px; display:grid; grid-template-rows:34px minmax(0,1fr) 24px;
+  background:var(--s0); border:1px solid var(--border); border-radius:8px; overflow:hidden;
+  container-type:inline-size; container-name:app; user-select:none; }
+
+.titlebar { display:grid; grid-template-columns:auto auto 1fr auto; align-items:center; gap:8px;
+  background:var(--s1); border-bottom:1px solid var(--border); padding-left:10px; }
+.mark { width:22px; height:22px; border-radius:5px; background:var(--accent); color:#fff; font-weight:700; font-size:11px; display:grid; place-items:center; }
+.crumb { display:flex; align-items:center; gap:4px; color:var(--muted); font-size:12px; white-space:nowrap; }
+.crumb b { color:var(--fg); font-weight:500; }
+.crumb .seg { display:inline-flex; align-items:center; gap:5px; padding:3px 6px; border-radius:4px; }
+.crumb .seg:hover { background:var(--s2); }
+.cmd { justify-self:center; width:380px; max-width:100%; height:24px; display:flex; align-items:center; gap:8px;
+  background:var(--s0); border:1px solid var(--border-strong); border-radius:4px; padding:0 8px; color:var(--faint); font-size:12px; }
+.cmd .lbl { flex:1; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+.kbd { font:11px var(--ui); color:var(--muted); border:1px solid var(--border-strong); border-bottom-width:2px; border-radius:3px; padding:0 4px; line-height:15px; background:var(--s1); }
+.winctl { display:flex; height:100%; }
+.winctl div { width:46px; display:grid; place-items:center; color:var(--muted); }
+.winctl div:hover { background:var(--s2); }
+
+.body { display:flex; min-height:0; }
+
+/* Activity rail */
+.rail { width:44px; flex:none; background:var(--s1); border-right:1px solid var(--border); display:flex; flex-direction:column; align-items:center; padding:4px 0; }
+.rail .item { position:relative; width:44px; height:40px; display:grid; place-items:center; color:var(--faint); }
+.rail .item:hover { color:var(--fg); }
+.rail .item.on { color:var(--fg); }
+.rail .item.on::before { content:""; position:absolute; left:0; top:8px; bottom:8px; width:2px; background:var(--accent); border-radius:0 2px 2px 0; }
+.rail .badge { position:absolute; right:6px; top:6px; min-width:15px; height:15px; border-radius:8px; background:var(--accent); color:#fff; font-size:10px; font-weight:600; display:grid; place-items:center; padding:0 3px; }
+.rail .new { position:absolute; right:3px; top:4px; font-size:8px; font-weight:700; color:var(--accent); letter-spacing:.3px; }
+.rail .grow { flex:1; }
+.avatar { width:22px; height:22px; border-radius:50%; display:inline-grid; place-items:center; font-size:10px; font-weight:600; color:#fff; flex:none; }
+
+/* Side panel */
+.side { width:290px; flex:none; background:var(--s1); border-right:1px solid var(--border); display:flex; flex-direction:column; min-height:0; }
+.phead { height:34px; flex:none; display:flex; align-items:center; gap:2px; padding:0 6px 0 12px; font-size:11px; font-weight:600; letter-spacing:.6px; color:var(--muted); }
+.phead .t { flex:1; }
+.ib { width:24px; height:24px; border:0; background:none; border-radius:4px; display:grid; place-items:center; color:var(--muted); cursor:default; padding:0; }
+.ib:hover { background:var(--s2); color:var(--fg); }
+.filter { margin:0 8px 6px; height:24px; display:flex; align-items:center; gap:6px; padding:0 7px; background:var(--s0); border:1px solid var(--border-strong); border-radius:4px; color:var(--faint); }
+.filter input { flex:1; min-width:0; background:none; border:0; outline:0; color:var(--fg); font:12px var(--ui); }
+.filter:focus-within { border-color:var(--accent); }
+.refs { flex:1; overflow-y:auto; min-height:0; padding-bottom:8px; }
+.sec { height:24px; display:flex; align-items:center; gap:4px; padding:0 8px 0 6px; font-size:11px; font-weight:600; color:var(--muted); letter-spacing:.4px; }
+.sec .n { margin-left:auto; font-weight:400; color:var(--faint); letter-spacing:0; }
+.sec.closed svg.chev { transform:rotate(-90deg); }
+.rrow { height:24px; display:flex; align-items:center; gap:6px; padding:0 6px 0 22px; font-size:13px; }
+.rrow:hover { background:var(--s2); }
+.rrow.sel { background:var(--sel); }
+.rrow .sw { width:8px; height:8px; border-radius:50%; flex:none; }
+.rrow .nm { flex:1; min-width:0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+.rrow .meta { color:var(--faint); font-size:11px; white-space:nowrap; display:flex; align-items:center; gap:4px; }
+.rrow .eye { opacity:0; color:var(--faint); }
+.rrow:hover .eye, .rrow.hidden .eye { opacity:1; }
+.rrow.hidden .nm, .rrow.hidden .sw, .rrow.hidden .meta { opacity:.4; }
+.rrow .cur { color:var(--accent); font-size:11px; }
+.rrow.pr { padding-left:22px; }
+.rrow.pr .num { color:var(--muted); font-size:12px; }
+
+/* Main area */
+.main { flex:1; min-width:0; display:flex; flex-direction:column; min-height:0; }
+.toolbar { height:34px; flex:none; display:flex; align-items:center; gap:8px; padding:0 8px; border-bottom:1px solid var(--border); background:var(--s0); }
+.segm { display:flex; border:1px solid var(--border-strong); border-radius:4px; overflow:hidden; height:24px; }
+.segm button { border:0; background:none; padding:0 10px; font-size:12px; color:var(--muted); }
+.segm button + button { border-left:1px solid var(--border-strong); }
+.segm button.on { background:var(--s3); color:var(--fg); }
+.search { flex:1; max-width:300px; height:24px; display:flex; align-items:center; gap:6px; padding:0 7px; background:var(--s0); border:1px solid var(--border-strong); border-radius:4px; color:var(--faint); }
+.search input { flex:1; min-width:0; background:none; border:0; outline:0; color:var(--fg); font:12px var(--ui); }
+.search:focus-within { border-color:var(--accent); }
+.search .count { font-size:11px; white-space:nowrap; }
+.tg { height:24px; display:inline-flex; align-items:center; gap:5px; padding:0 8px; border:1px solid var(--border-strong); border-radius:4px; background:none; font-size:12px; color:var(--faint); }
+.tg.on { background:var(--s3); color:var(--fg); }
+.tbsp { flex:1; }
+.toggles { display:flex; gap:4px; }
+
+.colhead { height:24px; flex:none; display:grid; grid-template-columns:var(--gw) minmax(0,1fr) 148px 92px 72px; align-items:center;
+  font-size:11px; color:var(--faint); border-bottom:1px solid var(--border); padding-right:8px; }
+.colhead > div { padding-left:8px; white-space:nowrap; overflow:hidden; }
+.list { flex:1; overflow-y:auto; min-height:0; outline:none; position:relative; }
+.row { height:24px; display:grid; grid-template-columns:var(--gw) minmax(0,1fr) 148px 92px 72px; align-items:center; padding-right:8px; position:relative; }
+.row:hover { background:var(--s1); }
+.row.sel { background:var(--sel); }
+.row.inpr { background:color-mix(in srgb, var(--prc) 9%, transparent); }
+.row.inpr.sel { background:var(--sel); }
+.row.inpr::after { content:""; position:absolute; right:0; top:0; bottom:0; width:2px; background:var(--prc); }
+.row .g { height:24px; overflow:hidden; }
+.row .g svg { display:block; }
+.row .d { display:flex; align-items:center; gap:6px; min-width:0; padding-left:4px; }
+.row .msg { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; min-width:0; }
+.row .msg.wt { color:var(--muted); font-style:italic; }
+.row .au { display:flex; align-items:center; gap:6px; padding-left:8px; min-width:0; color:var(--muted); font-size:12px; }
+.row .au span:last-child { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+.row .au .avatar { width:16px; height:16px; font-size:8px; }
+.row .dt { padding-left:8px; color:var(--faint); font-size:12px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis; }
+.row .sha { padding-left:8px; color:var(--faint); font:11.5px var(--mono); }
+.row.dim .d, .row.dim .au, .row.dim .dt, .row.dim .sha { opacity:.35; }
+.row.miss .d, .row.miss .au, .row.miss .dt, .row.miss .sha { opacity:.35; }
+.row.hit .msg mark { background:color-mix(in srgb, var(--warn) 35%, transparent); color:inherit; border-radius:2px; }
+
+.chips { display:flex; gap:4px; flex:none; max-width:62%; overflow:hidden; }
+.chip { --c:var(--muted); display:inline-flex; align-items:center; gap:4px; height:18px; padding:0 6px; border-radius:4px; font-size:11px; white-space:nowrap; flex:none;
+  border:1px solid color-mix(in srgb, var(--c) 55%, transparent); background:color-mix(in srgb, var(--c) 14%, transparent); color:color-mix(in srgb, var(--c) 65%, #fff); }
+.chip.head { background:var(--c); border-color:var(--c); color:#0d0f12; font-weight:600; }
+.chip.tag { --c:#9aa1ab; background:transparent; }
+.chip.more { --c:#6b727d; }
+.chip svg.i { width:11px; height:11px; stroke-width:2; }
+
+/* Detail pane */
+.split { height:5px; flex:none; cursor:row-resize; border-top:1px solid var(--border); background:var(--s0); }
+.split:hover { background:color-mix(in srgb, var(--accent) 30%, transparent); }
+.detail { height:var(--detail-h); flex:none; display:grid; grid-template-columns:minmax(0,1fr) 260px; min-height:0; background:var(--s0); }
+.dl { padding:10px 14px; overflow-y:auto; min-width:0; }
+.dr { border-left:1px solid var(--border); overflow-y:auto; min-width:0; }
+.dl h2 { font-size:14px; font-weight:600; margin:0 0 4px; display:flex; align-items:center; gap:8px; }
+.dl h2 span.t { overflow:hidden; white-space:nowrap; text-overflow:ellipsis; }
+.dl .bodytxt { color:var(--muted); font-size:12px; margin:0 0 8px; }
+.kv { display:grid; grid-template-columns:96px minmax(0,1fr); gap:4px 8px; font-size:12px; align-items:center; }
+.kv .k { color:var(--faint); }
+.kv .v { display:flex; flex-wrap:wrap; align-items:center; gap:4px; min-width:0; }
+.shachip { font:11.5px var(--mono); background:var(--s3); border-radius:4px; padding:1px 6px; color:var(--fg); display:inline-flex; align-items:center; gap:4px; }
+.shachip.link:hover { background:var(--sel); }
+.actions { display:flex; gap:6px; flex-wrap:wrap; margin-top:10px; }
+.btn { height:24px; display:inline-flex; align-items:center; gap:6px; padding:0 10px; border-radius:4px; font-size:12px; border:1px solid var(--border-strong); background:none; color:var(--fg); white-space:nowrap; }
+.btn:hover { background:var(--s2); }
+.btn.primary { background:var(--accent); border-color:var(--accent); color:#fff; }
+.btn.primary:hover { background:#5d98ff; }
+.btn[disabled] { opacity:.45; }
+.btn .newtag, .mi .newtag { font-size:9px; font-weight:700; color:var(--accent); letter-spacing:.3px; }
+.state { display:inline-flex; align-items:center; gap:4px; height:20px; padding:0 8px; border-radius:10px; font-size:11px; font-weight:600; color:#0d0f12; }
+.subhead { font-size:11px; font-weight:600; color:var(--muted); letter-spacing:.5px; height:30px; display:flex; align-items:center; padding:0 12px; border-bottom:1px solid var(--border); }
+.frow { height:24px; display:flex; align-items:center; gap:8px; padding:0 12px; font-size:12px; }
+.frow:hover { background:var(--s1); }
+.frow .p { flex:1; min-width:0; overflow:hidden; white-space:nowrap; text-overflow:ellipsis; direction:rtl; text-align:left; }
+.frow .add { color:var(--ok); font:11px var(--mono); }
+.frow .del { color:var(--bad); font:11px var(--mono); }
+.sb { width:16px; height:16px; border-radius:3px; display:grid; place-items:center; font:600 10px var(--mono); flex:none; }
+.note { font-size:12px; color:var(--muted); display:flex; gap:6px; align-items:flex-start; margin-top:8px; padding:6px 8px; border-radius:4px; background:var(--s1); border-left:3px solid var(--warn); }
+
+/* Status bar */
+.status { display:flex; align-items:center; gap:2px; background:var(--s1); border-top:1px solid var(--border); font-size:12px; color:var(--muted); padding:0 4px; white-space:nowrap; overflow:hidden; }
+.status .si { display:inline-flex; align-items:center; gap:5px; height:24px; padding:0 7px; border-radius:3px; }
+.status .si:hover { background:var(--s2); color:var(--fg); }
+.status .sp { flex:1; }
+
+/* Context menu */
+.menu { position:fixed; z-index:20; min-width:240px; background:var(--s1); border:1px solid var(--border-strong); border-radius:8px; padding:4px; box-shadow:0 8px 24px rgba(0,0,0,.45); display:none; }
+.mi { height:26px; display:flex; align-items:center; gap:8px; padding:0 8px; border-radius:4px; font-size:12px; }
+.mi:hover { background:var(--sel); }
+.mi .sc { margin-left:auto; color:var(--faint); font-size:11px; }
+.mi.danger { color:var(--bad); }
+.msep { height:1px; background:var(--border); margin:4px 2px; }
+
+/* Notes under the frame */
+.notes { display:grid; grid-template-columns:repeat(auto-fit,minmax(280px,1fr)); gap:16px; margin-top:20px; }
+.notes section { background:var(--s1); border:1px solid var(--border); border-radius:8px; padding:12px 14px; font-size:12px; color:var(--muted); }
+.notes h3 { margin:0 0 8px; font-size:12px; color:var(--fg); font-weight:600; }
+.notes ul { margin:0; padding-left:16px; }
+.notes li { margin:3px 0; }
+.notes b { color:var(--fg); font-weight:500; }
+.legend { display:grid; grid-template-columns:22px 1fr; gap:4px 8px; align-items:center; }
+
+/* Narrow windows (720 px minimum app width rule) */
+@container app (max-width: 1040px) { .side { width:240px; } .colhead, .row { grid-template-columns:var(--gw) minmax(0,1fr) 92px 72px; } .colhead .c-au, .row .au { display:none; } .detail { grid-template-columns:minmax(0,1fr) 220px; } }
+@container app (max-width: 900px) { .colhead, .row { grid-template-columns:var(--gw) minmax(0,1fr) 72px; } .colhead .c-dt, .row .dt { display:none; } .tg .lbl { display:none; } .cmd .lbl { display:none; } .cmd { width:32px; justify-content:center; } .cmd .kbd { display:none; } }
+@media (max-width: 600px) { .page { padding:16px 16px 32px; } }
+</style>
+</head>
+<body>
+<div class="page">
+  <header>
+    <h1>Graph tab — mockup</h1>
+    <p>Branches, commits, pull requests, tags and stashes for one repo in one view. Built on the editor-rail layout and palette from <code>docs/ui-redesign.md</code>. Everything is clickable: rows, refs on the left, the PR list, the toolbar toggles, right-click on a row, and drag the divider above the detail pane.</p>
+  </header>
+
+  <div class="scroller">
+  <div class="app" id="app">
+    <!-- Title bar -->
+    <div class="titlebar">
+      <div class="mark">gr</div>
+      <div class="crumb">
+        <span class="seg"><span data-ico="folder" data-s="14"></span><b>small</b></span>›
+        <span class="seg"><span data-ico="git-branch" data-s="14"></span><b>feature/parser</b><span data-ico="chev-down" data-s="12"></span></span>
+      </div>
+      <div class="cmd"><span data-ico="search" data-s="14"></span><span class="lbl">Search or run a command</span><span class="kbd">Ctrl Shift P</span></div>
+      <div class="winctl"><div><span data-ico="minus" data-s="14"></span></div><div><span data-ico="square" data-s="12"></span></div><div><span data-ico="x" data-s="14"></span></div></div>
+    </div>
+
+    <div class="body">
+      <!-- Activity rail -->
+      <nav class="rail">
+        <div class="item" title="Changes (Ctrl+1)"><span data-ico="file-diff"></span><span class="badge">5</span></div>
+        <div class="item" title="History (Ctrl+2)"><span data-ico="history"></span></div>
+        <div class="item on" title="Graph (Ctrl+6)"><span data-ico="git-fork"></span><span class="new">NEW</span></div>
+        <div class="item" title="Pull requests (Ctrl+3)"><span data-ico="git-pr"></span></div>
+        <div class="item" title="Branches (Ctrl+4)"><span data-ico="git-branch"></span></div>
+        <div class="item" title="Stashes (Ctrl+5)"><span data-ico="archive"></span></div>
+        <div class="grow"></div>
+        <div class="item" title="Settings"><span data-ico="settings"></span></div>
+        <div class="item" title="Account"><span class="avatar" style="background:#5b6b86">SR</span></div>
+      </nav>
+
+      <!-- Side panel: refs -->
+      <aside class="side">
+        <div class="phead"><span class="t">GRAPH</span>
+          <button class="ib" title="Show all refs" id="showAll"><span data-ico="eye" data-s="14"></span></button>
+          <button class="ib" title="More"><span data-ico="more" data-s="14"></span></button>
+        </div>
+        <label class="filter"><span data-ico="filter" data-s="12"></span><input id="refFilter" placeholder="Filter branches, PRs, tags"></label>
+        <div class="refs" id="refs"></div>
+      </aside>
+
+      <!-- Main: graph + detail -->
+      <section class="main">
+        <div class="toolbar">
+          <div class="segm" id="scope">
+            <button data-v="all" class="on" title="Every branch, remote and PR">All</button>
+            <button data-v="current" title="HEAD, its upstream and the base branch">Current</button>
+            <button data-v="custom" title="Only the refs ticked on the left">Custom</button>
+          </div>
+          <label class="search"><span data-ico="search" data-s="14"></span><input id="search" placeholder="Message, author or SHA"><span class="count" id="count"></span></label>
+          <div class="tbsp"></div>
+          <div class="toggles">
+            <button class="tg on" data-t="remotes" title="Remote branches"><span data-ico="cloud" data-s="14"></span><span class="lbl">Remotes</span></button>
+            <button class="tg on" data-t="prs" title="Pull requests"><span data-ico="git-pr" data-s="14"></span><span class="lbl">PRs</span></button>
+            <button class="tg on" data-t="tags" title="Tags"><span data-ico="tag" data-s="14"></span><span class="lbl">Tags</span></button>
+            <button class="tg on" data-t="stashes" title="Stashes and uncommitted changes"><span data-ico="archive" data-s="14"></span><span class="lbl">Stashes</span></button>
+          </div>
+          <button class="ib" title="Jump to HEAD (Ctrl+H)" id="jumpHead"><span data-ico="crosshair"></span></button>
+        </div>
+        <div class="colhead"><div>Graph</div><div>Description</div><div class="c-au">Author</div><div class="c-dt">Date</div><div>Commit</div></div>
+        <div class="list" id="list" tabindex="0"></div>
+        <div class="split" id="split" title="Drag to resize"></div>
+        <div class="detail" id="detail"></div>
+      </section>
+    </div>
+
+    <!-- Status bar -->
+    <footer class="status">
+      <span class="si"><span data-ico="git-branch" data-s="14"></span>feature/parser</span>
+      <span class="si"><span data-ico="arrow-up" data-s="12"></span>2 <span data-ico="arrow-down" data-s="12"></span>0 Push</span>
+      <span class="si">fetched 3 min ago</span>
+      <span class="si"><span data-ico="git-pr" data-s="14"></span>#42 <span style="color:var(--ok)" data-ico="check" data-s="12"></span></span>
+      <span class="sp"></span>
+      <span class="si" id="sbCount"></span>
+      <span class="si">v0.2.3</span>
+    </footer>
+  </div>
+  </div>
+
+  <div class="notes">
+    <section>
+      <h3>Legend</h3>
+      <div class="legend" id="legend"></div>
+    </section>
+    <section>
+      <h3>What it uses</h3>
+      <ul>
+        <li><b>New rail item</b> “Graph” (Ctrl+6) after History, so Ctrl+1–5 keep their meaning.</li>
+        <li><b>Side panel</b>: local branches, remotes, PRs, tags and stashes, each with a show/hide eye. Click a ref to jump to its tip; hover to highlight its lane.</li>
+        <li><b>PRs</b> come from the existing GraphQL PR list (F7), so there are no new API calls. A PR’s range is <code>merge-base(base, head)..head</code>, computed locally.</li>
+        <li><b>Actions</b> reuse what exists (switch, compare, merge, rebase, stash restore, open on GitHub). Create branch here, cherry-pick and revert are new and marked <span style="color:var(--accent);font-size:10px;font-weight:700">NEW</span>.</li>
+      </ul>
+    </section>
+    <section>
+      <h3>How it stays light</h3>
+      <ul>
+        <li>The lane layout is computed off the UI thread once per refs/history change: one column plus a few lane segments per row, kept as <code>Arc&lt;[GraphRow]&gt;</code>.</li>
+        <li>The UI paints only visible rows in a <code>uniform_list</code>, drawing each row’s segments with a <code>canvas</code>. Nothing is allocated per frame.</li>
+        <li>It reuses History’s paged gix walk (§5.7), so the first page meets P8. Older pages are laid out as you scroll.</li>
+      </ul>
+    </section>
+  </div>
+</div>
+
+<div class="menu" id="menu"></div>
+
+<script>
+/* ---------- Icons (Lucide, ISC) ---------- */
+const ICONS = {
+  "git-branch":'<line x1="6" x2="6" y1="3" y2="15"/><circle cx="18" cy="6" r="3"/><circle cx="6" cy="18" r="3"/><path d="M18 9a9 9 0 0 1-9 9"/>',
+  "git-pr":'<circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M13 6h3a2 2 0 0 1 2 2v7"/><line x1="6" x2="6" y1="9" y2="21"/>',
+  "git-pr-draft":'<circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M18 6V5"/><path d="M18 11v-1"/><line x1="6" x2="6" y1="9" y2="21"/>',
+  "git-merge":'<circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M6 21V9a9 9 0 0 0 9 9"/>',
+  "git-commit":'<circle cx="12" cy="12" r="3"/><line x1="3" x2="9" y1="12" y2="12"/><line x1="15" x2="21" y1="12" y2="12"/>',
+  "git-fork":'<circle cx="12" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><circle cx="18" cy="6" r="3"/><path d="M18 9v2c0 .6-.4 1-1 1H7c-.6 0-1-.4-1-1V9"/><path d="M12 12v3"/>',
+  "history":'<path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/><path d="M3 3v5h5"/><path d="M12 7v5l4 2"/>',
+  "file-diff":'<path d="M15 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V7Z"/><path d="M9 10h6"/><path d="M12 13V7"/><path d="M9 17h6"/>',
+  "archive":'<rect width="20" height="5" x="2" y="3" rx="1"/><path d="M4 8v11a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8"/><path d="M10 12h4"/>',
+  "settings":'<path d="M20 7h-9"/><path d="M14 17H5"/><circle cx="17" cy="17" r="3"/><circle cx="7" cy="7" r="3"/>',
+  "search":'<circle cx="11" cy="11" r="8"/><path d="m21 21-4.3-4.3"/>',
+  "filter":'<polygon points="22 3 2 3 10 12.46 10 19 14 21 14 12.46 22 3"/>',
+  "tag":'<path d="M12.586 2.586A2 2 0 0 0 11.172 2H4a2 2 0 0 0-2 2v7.172a2 2 0 0 0 .586 1.414l8.704 8.704a2.426 2.426 0 0 0 3.42 0l6.58-6.58a2.426 2.426 0 0 0 0-3.42z"/><circle cx="7.5" cy="7.5" r=".5"/>',
+  "cloud":'<path d="M17.5 19H9a7 7 0 1 1 6.71-9h1.79a4.5 4.5 0 1 1 0 9Z"/>',
+  "crosshair":'<circle cx="12" cy="12" r="10"/><line x1="22" x2="18" y1="12" y2="12"/><line x1="6" x2="2" y1="12" y2="12"/><line x1="12" x2="12" y1="6" y2="2"/><line x1="12" x2="12" y1="22" y2="18"/>',
+  "chev-down":'<path d="m6 9 6 6 6-6"/>',
+  "eye":'<path d="M2.062 12.348a1 1 0 0 1 0-.696 10.75 10.75 0 0 1 19.876 0 1 1 0 0 1 0 .696 10.75 10.75 0 0 1-19.876 0"/><circle cx="12" cy="12" r="3"/>',
+  "eye-off":'<path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49"/><path d="M14.084 14.158a3 3 0 0 1-4.242-4.242"/><path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143"/><path d="m2 2 20 20"/>',
+  "more":'<circle cx="12" cy="12" r="1"/><circle cx="19" cy="12" r="1"/><circle cx="5" cy="12" r="1"/>',
+  "folder":'<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 7.93 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/>',
+  "minus":'<path d="M5 12h14"/>', "square":'<rect width="18" height="18" x="3" y="3" rx="1"/>', "x":'<path d="M18 6 6 18"/><path d="m6 6 12 12"/>',
+  "check":'<path d="M20 6 9 17l-5-5"/>', "dot":'<circle cx="12" cy="12" r="4"/>',
+  "arrow-up":'<path d="m5 12 7-7 7 7"/><path d="M12 19V5"/>', "arrow-down":'<path d="M12 5v14"/><path d="m19 12-7 7-7-7"/>',
+  "copy":'<rect width="14" height="14" x="8" y="8" rx="2"/><path d="M4 16c-1.1 0-2-.9-2-2V4c0-1.1.9-2 2-2h10c1.1 0 2 .9 2 2"/>',
+  "external":'<path d="M15 3h6v6"/><path d="M10 14 21 3"/><path d="M18 13v6a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V8a2 2 0 0 1 2-2h3"/>',
+  "git-compare":'<circle cx="18" cy="18" r="3"/><circle cx="6" cy="6" r="3"/><path d="M13 6h3a2 2 0 0 1 2 2v7"/><path d="M11 18H8a2 2 0 0 1-2-2V9"/>',
+  "plus":'<path d="M5 12h14"/><path d="M12 5v14"/>', "undo":'<path d="M3 7v6h6"/><path d="M21 17a9 9 0 0 0-9-9 9 9 0 0 0-6 2.3L3 13"/>',
+  "cherry":'<path d="M2 17a5 5 0 0 0 10 0c0-2.76-2.5-5-5-3-2.5-2-5 .24-5 3Z"/><path d="M12 17a5 5 0 0 0 10 0c0-2.76-2.5-5-5-3-2.5-2-5 .24-5 3Z"/><path d="M7 14c3.22-2.91 4.29-8.75 5-12 1.66 2.38 4.94 9 5 12"/><path d="M22 9c-4.29 0-7.14-2.33-10-7 5.71 0 10 4.67 10 7Z"/>',
+  "alert":'<path d="m21.73 18-8-14a2 2 0 0 0-3.48 0l-8 14A2 2 0 0 0 4 21h16a2 2 0 0 0 1.73-3"/><path d="M12 9v4"/><path d="M12 17h.01"/>',
+};
+const ico = (n, s = 16, extra = "") => `<svg class="i ${s === 14 ? "s14" : s === 12 ? "s12" : ""}" viewBox="0 0 24 24" ${extra}>${ICONS[n] || ""}</svg>`;
+document.querySelectorAll("[data-ico]").forEach(el => { el.outerHTML = ico(el.dataset.ico, +(el.dataset.s || 16), el.getAttribute("style") ? `style="${el.getAttribute("style")}"` : ""); });
+
+/* ---------- Mock repository ---------- */
+const BRANCHES = [ // first-parent walks, in priority order; each owns a lane colour
+  { key:"main",    tip:"M7", color:"#4c8dff" },
+  { key:"parser",  tip:"P4", color:"#36c2b4" },
+  { key:"unicode", tip:"U2", color:"#e6c35c" },
+  { key:"deps",    tip:"D1", color:"#f78c6c" },
+  { key:"lexer",   tip:"L3", color:"#ff7eb6" },
+  { key:"release", tip:"R2", color:"#a5d66f" },
+];
+const COLOR = Object.fromEntries(BRANCHES.map(b => [b.key, b.color]));
+const AUTHORS = { "Sam Rivera":"#5b6b86", "Jo Park":"#7a5c86", "Mia Chen":"#3f7a6b", "dependabot[bot]":"#6b5a3a" };
+
+const COMMITS = [
+  { id:"WT", kind:"wt", parents:["P4"], msg:"Uncommitted changes", when:"now", files:5 },
+  { id:"S0", kind:"stash", parents:["P4"], msg:"WIP on feature/parser: error recovery scratch", author:"Sam Rivera", when:"40 min ago", sha:"5d1e0a9" },
+  { id:"P4", parents:["P3"], msg:"Parse match arms with guards", author:"Sam Rivera", when:"1 h ago", sha:"e41b7c2", unpushed:true },
+  { id:"D1", parents:["M7"], msg:"Bump serde from 1.0.214 to 1.0.215", author:"dependabot[bot]", when:"3 h ago", sha:"9a0c3f1" },
+  { id:"P3", parents:["P2"], msg:"Add precedence climbing for binary operators", author:"Sam Rivera", when:"5 h ago", sha:"c07d912", unpushed:true },
+  { id:"U2", parents:["U1"], msg:"Handle \\u{…} escapes in string literals", author:"Jo Park", when:"yesterday", sha:"71fa0be" },
+  { id:"M7", parents:["M6"], msg:"Fix clippy lints on nightly", author:"Mia Chen", when:"yesterday", sha:"2b8e4d0" },
+  { id:"P2", parents:["P1"], msg:"Parse let statements and blocks", author:"Sam Rivera", when:"2 days ago", sha:"f3a91c5" },
+  { id:"R2", parents:["R1"], msg:"Backport: report unterminated strings (#39)", author:"Mia Chen", when:"2 days ago", sha:"84c2e17" },
+  { id:"U1", parents:["M6"], msg:"Add escape table to the string lexer", author:"Jo Park", when:"3 days ago", sha:"0de6b53" },
+  { id:"M6", parents:["M5","L3"], msg:"Merge pull request #39 from feature/lexer-errors", author:"Mia Chen", when:"3 days ago", sha:"b95f2a8" },
+  { id:"P1", parents:["M5"], msg:"Add Parser skeleton and AST types", author:"Sam Rivera", when:"4 days ago", sha:"6c3d8e4" },
+  { id:"L3", parents:["L2"], msg:"Report unterminated string literals with spans", author:"Jo Park", when:"4 days ago", sha:"a2e7f90" },
+  { id:"R1", parents:["M5"], msg:"Bump version to 0.3.0-rc1", author:"Mia Chen", when:"5 days ago", sha:"1f4b6d2" },
+  { id:"L2", parents:["L1"], msg:"Add LexError with source spans", author:"Jo Park", when:"5 days ago", sha:"d8a03c7" },
+  { id:"M5", parents:["M4"], msg:"Fix off-by-one in span end", author:"Mia Chen", when:"6 days ago", sha:"47e9b1a" },
+  { id:"L1", parents:["M4"], msg:"Track line and column in Cursor", author:"Jo Park", when:"1 week ago", sha:"e0c5a28" },
+  { id:"M4", parents:["M3"], msg:"Add benchmarks for the tokenizer", author:"Sam Rivera", when:"1 week ago", sha:"3a7d0f6" },
+  { id:"M3", parents:["M2"], msg:"Support nested block comments", author:"Mia Chen", when:"2 weeks ago", sha:"c19e8b5" },
+  { id:"M2", parents:["M1"], msg:"Release 0.2.0", author:"Mia Chen", when:"3 weeks ago", sha:"8f2a4c3" },
+  { id:"M1", parents:["Mc"], msg:"Tokenize numeric literals with suffixes", author:"Sam Rivera", when:"3 weeks ago", sha:"b7d14e0" },
+  { id:"Mc", parents:["Mb"], msg:"Set up CI for Ubuntu and Windows", author:"Mia Chen", when:"1 month ago", sha:"4e0a9f3" },
+  { id:"Mb", parents:["Ma"], msg:"Add Cursor and Token types", author:"Sam Rivera", when:"1 month ago", sha:"92c6b18" },
+  { id:"Ma", parents:[], msg:"Initial commit", author:"Sam Rivera", when:"1 month ago", sha:"0a1b2c3" },
+];
+const BY = Object.fromEntries(COMMITS.map(c => [c.id, c]));
+
+const REFS = [
+  { name:"feature/parser", kind:"local", target:"P4", head:true, upstream:"origin/feature/parser", ahead:2, behind:0, b:"parser" },
+  { name:"main", kind:"local", target:"M7", upstream:"origin/main", b:"main" },
+  { name:"fix/unicode-escapes", kind:"local", target:"U2", upstream:"origin/fix/unicode-escapes", b:"unicode" },
+  { name:"feature/lexer-errors", kind:"local", target:"L3", gone:true, b:"lexer" },
+  { name:"origin/main", kind:"remote", target:"M7", b:"main" },
+  { name:"origin/feature/parser", kind:"remote", target:"P2", b:"parser" },
+  { name:"origin/fix/unicode-escapes", kind:"remote", target:"U2", b:"unicode" },
+  { name:"origin/dependabot/cargo/serde-1.0.215", kind:"remote", target:"D1", b:"deps" },
+  { name:"origin/release/0.3", kind:"remote", target:"R2", b:"release" },
+  { name:"v0.3.0-rc1", kind:"tag", target:"R1" },
+  { name:"v0.2.0", kind:"tag", target:"M2" },
+  { name:"stash@{0}", kind:"stash", target:"S0", b:"parser" },
+];
+const PR_STATE = { open:{ c:"var(--ok)", label:"Open", ico:"git-pr" }, draft:{ c:"var(--muted)", label:"Draft", ico:"git-pr-draft" }, merged:{ c:"var(--merged)", label:"Merged", ico:"git-merge" } };
+const PRS = [
+  { num:42, title:"Add recursive-descent parser", state:"open", checks:"pass", head:"feature/parser", base:"main", author:"Sam Rivera", commits:["P1","P2","P3","P4"], at:"P2", b:"parser", review:"1 approval (Mia Chen)", updated:"2 days ago",
+    checkList:[["build (ubuntu-24.04)","pass","3m 12s"],["build (windows-2025)","pass","5m 40s"],["clippy","pass","1m 05s"]], note:"2 local commits aren't in the PR yet. main is 2 commits ahead of the PR's base." },
+  { num:45, title:"Support \\u{…} escapes in strings", state:"draft", checks:"pending", head:"fix/unicode-escapes", base:"main", author:"Jo Park", commits:["U1","U2"], at:"U2", b:"unicode", review:"No reviews", updated:"yesterday",
+    checkList:[["build (ubuntu-24.04)","pass","3m 02s"],["build (windows-2025)","pending","running"],["clippy","pending","queued"]] },
+  { num:47, title:"Bump serde from 1.0.214 to 1.0.215", state:"open", checks:"fail", head:"dependabot/cargo/serde-1.0.215", base:"main", author:"dependabot[bot]", commits:["D1"], at:"D1", b:"deps", review:"Review required", updated:"3 h ago",
+    checkList:[["build (ubuntu-24.04)","pass","3m 20s"],["build (windows-2025)","fail","4m 51s"],["clippy","pass","1m 09s"]] },
+  { num:39, title:"Report lexer errors with source spans", state:"merged", checks:"pass", head:"feature/lexer-errors", base:"main", author:"Jo Park", commits:["L1","L2","L3","M6"], at:"M6", b:"lexer", review:"Approved", updated:"3 days ago",
+    checkList:[["build (ubuntu-24.04)","pass","3m 15s"],["build (windows-2025)","pass","5m 22s"],["clippy","pass","1m 01s"]] },
+];
+const CHECK = { pass:["check","var(--ok)"], fail:["x","var(--bad)"], pending:["dot","var(--warn)"] };
+
+// Assign every commit to a branch by first-parent walks (gives stable lane colours).
+BRANCHES.forEach(b => { for (let id = b.tip; id && !BY[id].b; id = BY[id].parents[0]) BY[id].b = b.key; });
+BY.WT.b = BY.S0.b = "parser";
+
+const ancMemo = {};
+function ancestors(id) {
+  if (ancMemo[id]) return ancMemo[id];
+  const s = new Set(), st = [id];
+  while (st.length) { const x = st.pop(); if (s.has(x)) continue; s.add(x); BY[x].parents.forEach(p => st.push(p)); }
+  return (ancMemo[id] = s);
+}
+
+/* ---------- View state ---------- */
+const st = { scope:"all", remotes:true, prs:true, tags:true, stashes:true, hidden:new Set(), sel:"P4", focus:null, pinPr:null, query:"", refFilter:"", closed:new Set() };
+const CURRENT = new Set(["feature/parser", "origin/feature/parser", "main", "origin/main", "stash@{0}"]);
+
+function refShown(r) {
+  if (st.hidden.has(r.name)) return false;
+  if (r.kind === "remote" && !st.remotes) return false;
+  if (r.kind === "tag" && !st.tags) return false;
+  if (r.kind === "stash" && !st.stashes) return false;
+  if (st.scope === "current" && !CURRENT.has(r.name)) return false;
+  return true;
+}
+
+/* ---------- Lane layout (what the state crate would precompute) ---------- */
+function layout(commits) {
+  const idx = new Map(commits.map((c, i) => [c.id, i]));
+  const lanes = [], rows = commits.map(() => ({ col:0, segs:[] })), open = new Map();
+  const free = () => { let i = lanes.indexOf(null); if (i < 0) { i = lanes.length; lanes.push(null); } return i; };
+  commits.forEach((c, r) => {
+    let col = lanes.indexOf(c.id);
+    if (col < 0) col = free();
+    for (let i = 0; i < lanes.length; i++) if (lanes[i] === c.id) lanes[i] = null;
+    rows[r].col = col;
+    (open.get(c.id) || []).forEach(e => {
+      rows[e.r].segs.push({ a:e.col, ya:12, b:e.lane, yb:24, k:e.k, dash:e.dash });
+      for (let rr = e.r + 1; rr < r; rr++) rows[rr].segs.push({ a:e.lane, ya:0, b:e.lane, yb:24, k:e.k, dash:e.dash });
+      rows[r].segs.push({ a:e.lane, ya:0, b:col, yb:12, k:e.k, dash:e.dash });
+    });
+    open.delete(c.id);
+    c.parents.filter(p => idx.has(p)).forEach((p, n) => {
+      let lane = lanes.indexOf(p);
+      if (lane < 0) { lane = (n === 0 && lanes[col] === null) ? col : free(); lanes[lane] = p; }
+      const e = { r, col, lane, k: n === 0 ? c.b : BY[p].b, dash: c.kind === "wt" || c.kind === "stash" };
+      if (!open.has(p)) open.set(p, []);
+      open.get(p).push(e);
+    });
+  });
+  return { rows, width: lanes.length };
+}
+
+/* ---------- Rendering ---------- */
+const LANE = 14, X0 = 10;
+const lx = c => X0 + c * LANE;
+let view = [], layoutRows = [];
+
+function segPath(s) {
+  const x1 = lx(s.a), x2 = lx(s.b);
+  if (x1 === x2) return `M${x1} ${s.ya}V${s.yb}`;
+  const m = (s.ya + s.yb) / 2;
+  return `M${x1} ${s.ya}C${x1} ${m} ${x2} ${m} ${x2} ${s.yb}`;
+}
+function nodeSvg(c, col) {
+  const x = lx(col), color = COLOR[c.b], y = 12;
+  if (c.kind === "wt") return `<circle cx="${x}" cy="${y}" r="4.5" fill="var(--s0)" stroke="var(--muted)" stroke-width="1.5" stroke-dasharray="2 2"/>`;
+  if (c.kind === "stash") return `<rect x="${x - 4}" y="${y - 4}" width="8" height="8" rx="1.5" fill="var(--s0)" stroke="${color}" stroke-width="1.5"/>`;
+  const head = REFS.some(r => r.head && r.target === c.id);
+  let s = "";
+  if (head) s += `<circle cx="${x}" cy="${y}" r="7" fill="none" stroke="var(--fg)" stroke-width="1.5"/>`;
+  if (c.unpushed) s += `<circle cx="${x}" cy="${y}" r="4" fill="var(--s0)" stroke="${color}" stroke-width="2"/>`;
+  else if (c.parents.length > 1) s += `<circle cx="${x}" cy="${y}" r="4.5" fill="var(--s0)" stroke="${color}" stroke-width="2"/><circle cx="${x}" cy="${y}" r="1.8" fill="${color}"/>`;
+  else s += `<circle cx="${x}" cy="${y}" r="4" fill="${color}"/>`;
+  return s;
+}
+
+function chipsFor(c) {
+  const out = [];
+  const refs = REFS.filter(r => r.target === c.id && refShown(r));
+  const shownNames = new Set(refs.map(r => r.name));
+  refs.forEach(r => {
+    if (r.kind === "local") {
+      const synced = r.upstream && shownNames.has(r.upstream);
+      out.push(`<span class="chip ${r.head ? "head" : ""}" style="--c:${COLOR[r.b]}" data-ref="${r.name}" title="${r.head ? "HEAD → " : ""}${r.name}${synced ? " (in sync with " + r.upstream + ")" : ""}">${ico("git-branch", 12)}${r.name}${synced ? ico("cloud", 12) : ""}</span>`);
+    }
+  });
+  refs.forEach(r => {
+    if (r.kind === "remote" && !refs.some(l => l.kind === "local" && l.upstream === r.name))
+      out.push(`<span class="chip" style="--c:${COLOR[r.b]}" data-ref="${r.name}" title="${r.name}">${ico("cloud", 12)}${r.name}</span>`);
+  });
+  if (st.prs) PRS.filter(p => p.at === c.id).forEach(p => {
+    const s = PR_STATE[p.state], ck = CHECK[p.checks];
+    out.push(`<span class="chip" style="--c:${s.c}" data-pr="${p.num}" title="#${p.num} ${p.title} — ${s.label}">${ico(s.ico, 12)}#${p.num}${p.state === "merged" ? "" : `<svg class="i s12" viewBox="0 0 24 24" style="color:${ck[1]}">${ICONS[ck[0]]}</svg>`}</span>`);
+  });
+  refs.forEach(r => { if (r.kind === "tag") out.push(`<span class="chip tag" data-ref="${r.name}" title="Tag ${r.name}">${ico("tag", 12)}${r.name}</span>`); });
+  refs.forEach(r => { if (r.kind === "stash") out.push(`<span class="chip" style="--c:${COLOR[r.b]}" data-ref="${r.name}">${ico("archive", 12)}${r.name}</span>`); });
+  if (out.length > 3) return out.slice(0, 3).join("") + `<span class="chip more" title="${out.length - 3} more">+${out.length - 3}</span>`;
+  return out.join("");
+}
+
+const esc = s => s.replace(/[&<>"]/g, ch => ({ "&":"&amp;", "<":"&lt;", ">":"&gt;", '"':"&quot;" })[ch]);
+const initials = n => n.replace(/\[bot\]/, "").split(/[\s-]+/).map(w => w[0]).join("").slice(0, 2).toUpperCase();
+
+function render() {
+  // visible commits = ancestors of shown refs (+ working tree when stashes are on)
+  const vis = new Set();
+  REFS.forEach(r => { if (refShown(r)) ancestors(r.target).forEach(x => vis.add(x)); });
+  if (st.stashes && !st.hidden.has("WT")) ancestors("WT").forEach(x => vis.add(x));
+  view = COMMITS.filter(c => vis.has(c.id));
+  const L = layout(view);
+  layoutRows = L.rows;
+  const gw = X0 * 2 + Math.max(0, L.width - 1) * LANE + 4;
+  document.getElementById("app").style.setProperty("--gw", Math.max(64, gw) + "px");
+
+  const q = st.query.trim().toLowerCase();
+  let hits = 0;
+  const html = view.map((c, i) => {
+    const row = L.rows[i];
+    const segs = row.segs.map(s => `<path d="${segPath(s)}" data-k="${s.k}" stroke="${s.dash ? "var(--muted)" : COLOR[s.k]}" ${s.dash ? 'stroke-dasharray="3 3"' : ""} stroke-width="2" fill="none"/>`).join("");
+    const hay = `${c.msg} ${c.author || ""} ${c.sha || ""}`.toLowerCase();
+    const hit = q && hay.includes(q);
+    if (hit) hits++;
+    let msg = esc(c.msg);
+    if (hit && c.msg.toLowerCase().includes(q)) { const at = c.msg.toLowerCase().indexOf(q); msg = esc(c.msg.slice(0, at)) + "<mark>" + esc(c.msg.slice(at, at + q.length)) + "</mark>" + esc(c.msg.slice(at + q.length)); }
+    if (c.kind === "wt") msg = `Uncommitted changes · ${c.files} files`;
+    const cls = ["row", c.id === st.sel ? "sel" : "", q ? (hit ? "hit" : "miss") : ""].join(" ");
+    return `<div class="${cls}" data-id="${c.id}">
+      <div class="g"><svg width="${gw}" height="24">${segs}<g data-k="${c.b}">${nodeSvg(c, row.col)}</g></svg></div>
+      <div class="d"><span class="chips">${chipsFor(c)}</span><span class="msg ${c.kind === "wt" ? "wt" : ""}">${msg}</span></div>
+      <div class="au">${c.author ? `<span class="avatar" style="background:${AUTHORS[c.author]}">${initials(c.author)}</span><span>${esc(c.author)}</span>` : ""}</div>
+      <div class="dt">${c.when}</div>
+      <div class="sha">${c.sha || ""}</div></div>`;
+  }).join("");
+  document.getElementById("list").innerHTML = html;
+  document.getElementById("count").textContent = q ? `${hits} of ${view.length}` : "";
+  document.getElementById("sbCount").textContent = `${view.filter(c => c.sha && c.kind !== "stash").length} commits · ${L.width} lanes`;
+  applyFocus();
+  renderRefs();
+  renderDetail();
+}
+
+/* Focus: hover a ref/PR to highlight its lane; a selected PR stays highlighted */
+function focusSet(f) {
+  if (!f) return null;
+  if (f.pr) { const p = PRS.find(x => x.num === f.pr); return { ids:new Set(p.commits), k:p.b, prc:PR_STATE[p.state].c }; }
+  const ids = new Set(COMMITS.filter(c => c.b === f.b).map(c => c.id));
+  return { ids, k:f.b };
+}
+function applyFocus() {
+  const f = focusSet(st.focus || (st.pinPr ? { pr:st.pinPr } : null));
+  const pin = st.pinPr ? focusSet({ pr:st.pinPr }) : null;
+  document.querySelectorAll("#list .row").forEach(row => {
+    const id = row.dataset.id;
+    row.classList.toggle("dim", !!f && !f.ids.has(id));
+    row.classList.toggle("inpr", !!pin && pin.ids.has(id));
+    if (pin) row.style.setProperty("--prc", pin.prc);
+    row.querySelectorAll("[data-k]").forEach(p => { p.style.opacity = f && p.dataset.k !== f.k ? .22 : 1; });
+  });
+}
+
+/* Side panel */
+function renderRefs() {
+  const f = st.refFilter.toLowerCase();
+  const match = s => !f || s.toLowerCase().includes(f);
+  const eye = (name, hidden) => `<button class="ib eye" data-eye="${name}" title="${hidden ? "Show" : "Hide"} in graph">${ico(hidden ? "eye-off" : "eye", 14)}</button>`;
+  const sec = (id, label, n, body) => `<div class="sec ${st.closed.has(id) ? "closed" : ""}" data-sec="${id}">${ico("chev-down", 12).replace('class="i s12"', 'class="i s12 chev"')}${label}<span class="n">${n}</span></div>${st.closed.has(id) ? "" : body}`;
+  const refRow = r => {
+    const hidden = !refShown(r);
+    const sel = BY[st.sel] && r.target === st.sel && !st.pinPr;
+    let meta = "";
+    if (r.head) meta = `<span class="cur">HEAD</span> ${ico("arrow-up", 12)}${r.ahead}`;
+    else if (r.gone) meta = `merged`;
+    else if (r.kind === "stash") meta = BY[r.target].when;
+    return `<div class="rrow ${hidden ? "hidden" : ""} ${sel ? "sel" : ""}" data-goto="${r.target}" data-b="${r.b || ""}">
+      <span class="sw" style="background:${r.b ? COLOR[r.b] : "var(--faint)"}"></span><span class="nm">${esc(r.kind === "remote" ? r.name.replace(/^origin\//, "") : r.name)}</span><span class="meta">${meta}</span>${eye(r.name, st.hidden.has(r.name))}</div>`;
+  };
+  const group = kind => REFS.filter(r => r.kind === kind && match(r.name));
+  const prRows = PRS.filter(p => match(`#${p.num} ${p.title} ${p.head}`)).map(p => {
+    const s = PR_STATE[p.state], ck = CHECK[p.checks];
+    return `<div class="rrow pr ${st.pinPr === p.num ? "sel" : ""}" data-pr="${p.num}" data-b="${p.b}">
+      <span style="color:${s.c};display:flex">${ico(s.ico, 14)}</span><span class="num">#${p.num}</span><span class="nm">${esc(p.title)}</span>
+      <span class="meta">${p.state === "merged" ? "merged" : `<svg class="i s12" viewBox="0 0 24 24" style="color:${ck[1]}">${ICONS[ck[0]]}</svg>`}</span></div>`;
+  }).join("");
+  const loc = group("local"), rem = group("remote"), tags = group("tag"), stashes = group("stash");
+  document.getElementById("refs").innerHTML =
+    sec("local", "LOCAL", loc.length, loc.map(refRow).join("")) +
+    sec("remote", "ORIGIN", rem.length, rem.map(refRow).join("")) +
+    sec("prs", "PULL REQUESTS", PRS.length, prRows) +
+    sec("tags", "TAGS", tags.length, tags.map(refRow).join("")) +
+    sec("stashes", "STASHES", stashes.length, stashes.map(refRow).join(""));
+}
+
+/* Detail pane */
+const FILES = ["src/lexer.rs", "src/parser.rs", "src/ast.rs", "src/span.rs", "src/lib.rs", "tests/parse.rs", "benches/tokenizer.rs", "Cargo.toml", "Cargo.lock", ".github/workflows/ci.yml", "README.md"];
+function filesFor(c) {
+  if (c.kind === "wt") return [["M","src/parser.rs",24,6],["M","src/ast.rs",8,2],["A","tests/match_arms.rs",41,0],["M","README.md",3,1],["D","src/old_parser.rs",0,58]];
+  if (c.id === "D1") return [["M","Cargo.toml",1,1],["M","Cargo.lock",6,6]];
+  let h = 0; for (const ch of c.sha) h = (h * 31 + ch.charCodeAt(0)) >>> 0;
+  const n = 1 + (h % 4), out = [];
+  for (let i = 0; i < n; i++) { const f = FILES[(h >> (i * 3)) % FILES.length]; if (!out.some(x => x[1] === f)) out.push([i === 3 ? "A" : "M", f, 2 + ((h >> i) % 60), (h >> (i + 2)) % 25]); }
+  return out;
+}
+const BADGE = { M:["var(--warn)","M"], A:["var(--ok)","A"], D:["var(--bad)","D"] };
+function filesPane(list, title) {
+  return `<div class="subhead">${title}</div>` + list.map(([s, p, a, d]) =>
+    `<div class="frow"><span class="sb" style="color:${BADGE[s][0]};background:color-mix(in srgb, ${BADGE[s][0]} 16%, transparent)">${s}</span><span class="p" title="${p}">${p}</span><span class="add">+${a}</span><span class="del">−${d}</span></div>`).join("");
+}
+
+function renderDetail() {
+  const el = document.getElementById("detail");
+  if (st.pinPr) {
+    const p = PRS.find(x => x.num === st.pinPr), s = PR_STATE[p.state];
+    const checks = p.checkList.map(([n, r, t]) => { const ck = CHECK[r]; return `<div class="frow"><svg class="i s14" viewBox="0 0 24 24" style="color:${ck[1]}">${ICONS[ck[0]]}</svg><span class="p" style="direction:ltr">${n}</span><span style="color:var(--faint)">${t}</span></div>`; }).join("");
+    const isHead = p.head === "feature/parser";
+    el.innerHTML = `<div class="dl">
+      <h2><span class="state" style="background:${s.c}">${ico(s.ico, 12)}${s.label}</span><span class="t">${esc(p.title)}</span><span style="color:var(--faint);font-weight:400">#${p.num}</span></h2>
+      <div class="kv" style="margin-top:8px">
+        <span class="k">Branches</span><span class="v"><span class="chip" style="--c:${COLOR[p.b]}">${ico("git-branch", 12)}${p.head}</span>→<span class="chip" style="--c:${COLOR.main}">${ico("git-branch", 12)}${p.base}</span></span>
+        <span class="k">Commits</span><span class="v">${p.commits.filter(id => BY[id].parents.length < 2).length} commits · highlighted in the graph</span>
+        <span class="k">Author</span><span class="v"><span class="avatar" style="width:16px;height:16px;font-size:8px;background:${AUTHORS[p.author]}">${initials(p.author)}</span>${esc(p.author)} · updated ${p.updated}</span>
+        <span class="k">Review</span><span class="v">${p.review}</span>
+      </div>
+      ${p.note ? `<div class="note">${ico("alert", 14)}<span>${p.note}</span></div>` : ""}
+      <div class="actions">
+        ${isHead ? `<button class="btn primary">${ico("arrow-up", 14)}Push 2 commits</button>` : p.state !== "merged" ? `<button class="btn primary">${ico("git-branch", 14)}Check out</button>` : ""}
+        <button class="btn">${ico("git-compare", 14)}Compare with ${p.base}</button>
+        <button class="btn">${ico("external", 14)}Open on GitHub</button>
+        <button class="btn" data-unpin>${ico("x", 14)}Clear highlight</button>
+      </div></div>
+      <div class="dr"><div class="subhead">CHECKS · ${p.checkList.filter(c => c[1] === "pass").length} OF ${p.checkList.length} PASSED</div>${checks}</div>`;
+    return;
+  }
+  const c = BY[st.sel];
+  if (!c) { el.innerHTML = ""; return; }
+  if (c.kind === "wt") {
+    el.innerHTML = `<div class="dl"><h2><span class="t">Uncommitted changes</span></h2>
+      <p class="bodytxt">5 changed files on <b style="color:var(--fg);font-weight:500">feature/parser</b>, on top of ${BY.P4.sha}.</p>
+      <div class="actions"><button class="btn primary">${ico("file-diff", 14)}Open in Changes</button><button class="btn">${ico("archive", 14)}Stash all changes</button></div></div>
+      <div class="dr">${filesPane(filesFor(c), "5 FILES")}</div>`;
+    return;
+  }
+  const containing = REFS.filter(r => (r.kind === "local" || r.kind === "remote") && ancestors(r.target).has(c.id)).map(r => r.name);
+  const prs = PRS.filter(p => p.commits.includes(c.id));
+  const refsHere = REFS.filter(r => r.target === c.id);
+  const fl = filesFor(c);
+  const add = fl.reduce((a, f) => a + f[2], 0), del = fl.reduce((a, f) => a + f[3], 0);
+  const stash = c.kind === "stash";
+  el.innerHTML = `<div class="dl">
+    <h2><span class="t">${esc(c.msg)}</span></h2>
+    ${c.parents.length > 1 ? `<p class="bodytxt">Merge commit. Brings ${BY[c.parents[1]].b === "lexer" ? "feature/lexer-errors" : "a branch"} into main.</p>` : ""}
+    <div class="kv">
+      <span class="k">Author</span><span class="v"><span class="avatar" style="width:16px;height:16px;font-size:8px;background:${AUTHORS[c.author]}">${initials(c.author)}</span>${esc(c.author)} · ${c.when}</span>
+      <span class="k">Commit</span><span class="v"><span class="shachip">${c.sha}${ico("copy", 12)}</span>${c.unpushed ? `<span style="color:var(--warn);font-size:11px">not pushed</span>` : ""}</span>
+      <span class="k">Parents</span><span class="v">${c.parents.map(p => `<span class="shachip link" data-goto="${p}">${BY[p].sha}</span>`).join("") || "none"}</span>
+      ${refsHere.length ? `<span class="k">Refs</span><span class="v">${refsHere.map(r => r.name).join(", ")}</span>` : ""}
+      <span class="k">In branches</span><span class="v" style="color:var(--muted)">${containing.length > 4 ? containing.slice(0, 4).join(", ") + ` +${containing.length - 4} more` : containing.join(", ")}</span>
+      ${prs.length ? `<span class="k">Pull requests</span><span class="v">${prs.map(p => `<span class="chip" data-pr="${p.num}" style="--c:${PR_STATE[p.state].c}">${ico(PR_STATE[p.state].ico, 12)}#${p.num} ${PR_STATE[p.state].label.toLowerCase()}</span>`).join("")}</span>` : ""}
+    </div>
+    <div class="actions">
+      ${stash ? `<button class="btn primary">${ico("undo", 14)}Restore</button><button class="btn">Discard…</button>`
+        : `<button class="btn">${ico("git-compare", 14)}Compare with feature/parser</button><button class="btn">${ico("plus", 14)}Create branch here <span class="newtag">NEW</span></button><button class="btn">${ico("external", 14)}Open on GitHub</button>`}
+    </div></div>
+    <div class="dr">${filesPane(fl, `${fl.length} FILE${fl.length > 1 ? "S" : ""} · <span style="color:var(--ok);margin:0 4px">+${add}</span><span style="color:var(--bad)">−${del}</span>`)}</div>`;
+}
+
+/* ---------- Interaction ---------- */
+const list = document.getElementById("list");
+function scrollToRow(id, center) {
+  const row = list.querySelector(`[data-id="${id}"]`); if (!row) return;
+  const top = row.offsetTop, h = list.clientHeight;
+  if (center) list.scrollTop = top - h / 2 + 12;
+  else if (top < list.scrollTop) list.scrollTop = top;
+  else if (top + 24 > list.scrollTop + h) list.scrollTop = top + 24 - h;
+}
+function select(id, scroll) {
+  if (!BY[id]) return;
+  st.sel = id; st.pinPr = null;
+  list.querySelectorAll(".row").forEach(r => r.classList.toggle("sel", r.dataset.id === id));
+  applyFocus(); renderDetail(); renderRefs();
+  if (scroll) scrollToRow(id, false);
+}
+function pinPr(num) {
+  st.pinPr = st.pinPr === num ? null : num;
+  applyFocus(); renderDetail(); renderRefs();
+  const p = PRS.find(x => x.num === num);
+  if (st.pinPr && p) scrollToRow(p.at, true);
+}
+list.addEventListener("click", e => {
+  const pr = e.target.closest("[data-pr]"); if (pr) { pinPr(+pr.dataset.pr); return; }
+  const row = e.target.closest(".row"); if (row) select(row.dataset.id);
+});
+list.addEventListener("mouseover", e => {
+  const ch = e.target.closest(".chip[data-ref], .chip[data-pr]");
+  const next = ch ? (ch.dataset.pr ? { pr:+ch.dataset.pr } : (() => { const r = REFS.find(x => x.name === ch.dataset.ref); return r && r.b ? { b:r.b } : null; })()) : null;
+  if (JSON.stringify(next) !== JSON.stringify(st.focus)) { st.focus = next; applyFocus(); }
+});
+list.addEventListener("mouseleave", () => { st.focus = null; applyFocus(); });
+list.addEventListener("keydown", e => {
+  if (e.key !== "ArrowDown" && e.key !== "ArrowUp") return;
+  e.preventDefault();
+  const i = view.findIndex(c => c.id === st.sel);
+  const n = Math.min(view.length - 1, Math.max(0, i + (e.key === "ArrowDown" ? 1 : -1)));
+  select(view[n].id, true);
+});
+
+const refsEl = document.getElementById("refs");
+refsEl.addEventListener("click", e => {
+  const eye = e.target.closest("[data-eye]");
+  if (eye) {
+    const n = eye.dataset.eye;
+    st.hidden.has(n) ? st.hidden.delete(n) : st.hidden.add(n);
+    setScope("custom", true); render(); return;
+  }
+  const sec = e.target.closest("[data-sec]");
+  if (sec) { const id = sec.dataset.sec; st.closed.has(id) ? st.closed.delete(id) : st.closed.add(id); renderRefs(); return; }
+  const pr = e.target.closest("[data-pr]"); if (pr) { pinPr(+pr.dataset.pr); return; }
+  const g = e.target.closest("[data-goto]"); if (g && view.some(c => c.id === g.dataset.goto)) select(g.dataset.goto, true);
+});
+refsEl.addEventListener("mouseover", e => {
+  const r = e.target.closest(".rrow");
+  const next = r ? (r.dataset.pr ? { pr:+r.dataset.pr } : r.dataset.b ? { b:r.dataset.b } : null) : null;
+  if (JSON.stringify(next) !== JSON.stringify(st.focus)) { st.focus = next; applyFocus(); }
+});
+refsEl.addEventListener("mouseleave", () => { st.focus = null; applyFocus(); });
+document.getElementById("refFilter").addEventListener("input", e => { st.refFilter = e.target.value; renderRefs(); });
+document.getElementById("showAll").addEventListener("click", () => { st.hidden.clear(); setScope("all", true); render(); });
+
+document.getElementById("detail").addEventListener("click", e => {
+  const g = e.target.closest("[data-goto]"); if (g) { select(g.dataset.goto, true); return; }
+  const pr = e.target.closest("[data-pr]"); if (pr) { pinPr(+pr.dataset.pr); return; }
+  if (e.target.closest("[data-unpin]")) { st.pinPr = null; applyFocus(); renderDetail(); renderRefs(); }
+});
+
+function setScope(v, silent) {
+  st.scope = v;
+  document.querySelectorAll("#scope button").forEach(b => b.classList.toggle("on", b.dataset.v === v));
+  if (!silent) render();
+}
+document.getElementById("scope").addEventListener("click", e => {
+  const b = e.target.closest("button"); if (!b) return;
+  if (b.dataset.v === "all") st.hidden.clear();
+  setScope(b.dataset.v);
+});
+document.querySelectorAll(".tg").forEach(b => b.addEventListener("click", () => {
+  st[b.dataset.t] = !st[b.dataset.t]; b.classList.toggle("on", st[b.dataset.t]);
+  if (!view.some(c => c.id === st.sel)) st.sel = "P4";
+  render();
+}));
+document.getElementById("search").addEventListener("input", e => { st.query = e.target.value; render(); });
+document.getElementById("jumpHead").addEventListener("click", () => select("P4", true));
+
+// Drag the divider to resize the detail pane
+document.getElementById("split").addEventListener("pointerdown", e => {
+  const app = document.getElementById("app"), y0 = e.clientY, h0 = document.getElementById("detail").offsetHeight;
+  const move = ev => app.style.setProperty("--detail-h", Math.min(420, Math.max(120, h0 - (ev.clientY - y0))) + "px");
+  const up = () => { window.removeEventListener("pointermove", move); window.removeEventListener("pointerup", up); };
+  window.addEventListener("pointermove", move); window.addEventListener("pointerup", up);
+});
+
+// Right-click menu on a commit row
+const menu = document.getElementById("menu");
+list.addEventListener("contextmenu", e => {
+  const row = e.target.closest(".row"); if (!row) return;
+  e.preventDefault(); select(row.dataset.id);
+  const c = BY[row.dataset.id];
+  if (c.kind === "wt") { menu.style.display = "none"; return; }
+  const tip = REFS.find(r => r.kind === "local" && r.target === c.id && !r.head);
+  const N = '<span class="newtag">NEW</span>';
+  menu.innerHTML = [
+    tip ? `<div class="mi">${ico("git-branch", 14)}Switch to ${tip.name}</div>` : "",
+    `<div class="mi">${ico("plus", 14)}Create branch here… ${N}</div>`,
+    `<div class="mi">${ico("git-compare", 14)}Compare with feature/parser</div>`,
+    tip ? `<div class="mi">${ico("git-merge", 14)}Merge ${tip.name} into feature/parser</div>` : "",
+    `<div class="msep"></div>`,
+    `<div class="mi">${ico("cherry", 14)}Cherry-pick onto feature/parser ${N}</div>`,
+    `<div class="mi">${ico("undo", 14)}Revert this commit ${N}</div>`,
+    `<div class="msep"></div>`,
+    `<div class="mi">${ico("copy", 14)}Copy SHA<span class="sc">Ctrl+C</span></div>`,
+    `<div class="mi">${ico("external", 14)}Open on GitHub</div>`,
+  ].join("");
+  menu.style.display = "block";
+  const w = menu.offsetWidth, h = menu.offsetHeight;
+  menu.style.left = Math.min(e.clientX, innerWidth - w - 8) + "px";
+  menu.style.top = Math.min(e.clientY, innerHeight - h - 8) + "px";
+});
+addEventListener("click", () => { menu.style.display = "none"; });
+addEventListener("scroll", () => { menu.style.display = "none"; }, true);
+
+// Legend under the frame
+const lg = (svg, t) => `<svg width="22" height="18">${svg}</svg><span>${t}</span>`;
+document.getElementById("legend").innerHTML = [
+  lg(`<circle cx="11" cy="9" r="4" fill="${COLOR.main}"/>`, "Commit (lane colour = branch)"),
+  lg(`<circle cx="11" cy="9" r="4" fill="var(--s1)" stroke="${COLOR.parser}" stroke-width="2"/>`, "Not pushed yet"),
+  lg(`<circle cx="11" cy="9" r="4.5" fill="var(--s1)" stroke="${COLOR.main}" stroke-width="2"/><circle cx="11" cy="9" r="1.8" fill="${COLOR.main}"/>`, "Merge commit"),
+  lg(`<circle cx="11" cy="9" r="7" fill="none" stroke="var(--fg)" stroke-width="1.5"/><circle cx="11" cy="9" r="4" fill="var(--s1)" stroke="${COLOR.parser}" stroke-width="2"/>`, "HEAD"),
+  lg(`<rect x="7" y="5" width="8" height="8" rx="1.5" fill="var(--s1)" stroke="${COLOR.parser}" stroke-width="1.5"/>`, "Stash"),
+  lg(`<circle cx="11" cy="9" r="4.5" fill="var(--s1)" stroke="var(--muted)" stroke-width="1.5" stroke-dasharray="2 2"/>`, "Uncommitted changes (dashed edge)"),
+  lg(`<rect x="1" y="2" width="20" height="14" rx="3" fill="color-mix(in srgb, var(--ok) 14%, transparent)" stroke="color-mix(in srgb, var(--ok) 55%, transparent)"/>`, "PR chip: colour = state (open, draft, merged), icon = checks"),
+  lg(`<rect x="1" y="2" width="20" height="14" rx="3" fill="${COLOR.main}"/>`, "Checked-out branch; cloud = in sync with origin"),
+].join("");
+
+render();
+select("P4", true);
+</script>
+</body>
+</html>
