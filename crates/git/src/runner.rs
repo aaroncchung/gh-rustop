@@ -37,6 +37,30 @@ const DRAIN_MAX: Duration = Duration::from_secs(2);
 /// their config reads use the same Git (R-130).
 pub const GIT_EXE_ENV: &str = "GH_RUSTOP_GIT_EXE";
 
+/// Process-wide `git` spawn count and `run()` wall time, read by the perf
+/// eval to attribute a scenario's cost to Git (bench builds only).
+#[cfg(feature = "bench")]
+pub mod bench_counters {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Duration;
+
+    static SPAWNS: AtomicU64 = AtomicU64::new(0);
+    static WALL_US: AtomicU64 = AtomicU64::new(0);
+
+    pub(super) fn spawned() {
+        SPAWNS.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(super) fn finished(d: Duration) {
+        WALL_US.fetch_add(d.as_micros() as u64, Ordering::Relaxed);
+    }
+
+    /// `(spawns, wall_ms)` since process start; `wall_ms` sums `GitCommand::run` calls.
+    pub fn snapshot() -> (u64, f64) {
+        (SPAWNS.load(Ordering::Relaxed), WALL_US.load(Ordering::Relaxed) as f64 / 1000.0)
+    }
+}
+
 /// Minimum supported Git version (§4).
 pub const MIN_GIT_VERSION: GitVersion = GitVersion { major: 2, minor: 43, patch: 0 };
 
@@ -407,6 +431,8 @@ impl GitCommand {
 
     /// Starts `git`, telling apart a missing Git from a missing folder (R-80).
     fn spawn(&self) -> Result<tokio::process::Child, GitError> {
+        #[cfg(feature = "bench")]
+        bench_counters::spawned();
         self.build().spawn().map_err(|e| spawn_error(&self.runner.git, &self.cwd, e))
     }
 
@@ -458,6 +484,8 @@ impl GitCommand {
         let mut stderr = String::from_utf8_lossy(&err).into_owned();
         let exit_code = exit_code(status, &mut stderr);
         let output = GitOutput { exit_code, stdout: out, stderr, duration: started.elapsed() };
+        #[cfg(feature = "bench")]
+        bench_counters::finished(output.duration);
         if output.duration > Duration::from_millis(500) {
             tracing::debug!(cmd = %cmdline, ms = output.duration.as_millis() as u64, "slow git call");
         } else {

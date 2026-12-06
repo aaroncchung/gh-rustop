@@ -6,6 +6,7 @@
 //!   cross-OS performance & resource eval.
 //! - `eval-compare <base.json> <cand.json> [--min-pct 3.0] [--max-regression-pct 5.0] [--memory-only] [--json]`:
 //!   statistical baseline-vs-candidate comparison with regression veto.
+//! - `eval-ab --base-app <exe> --cand-app <exe> [--rounds 3] [--only ...]`: interleaved A/B comparison.
 //! - `eval-merge <a.json> <b.json>... [--json]`: side-by-side cross-OS scorecard.
 //! - `eval-gate <report.json>`: checks SPEC §3 budgets & invariants.
 //! - `bench [--quick] [--repo name=path]...`: legacy alias for `eval --save-baseline`.
@@ -104,6 +105,15 @@ fn main() -> ExitCode {
             c.args(["run", "--profile", "bench-fast", "-p", "gh-rustop-bench", "--", "compare"]).args(&rest);
             run_code(c)
         }
+        Some("eval-ab") => {
+            if arg_value(&rest, "--tier").as_deref() == Some("micro") && arg_value(&rest, "--profile").is_some_and(|p| p != "bench-fast") {
+                eprintln!("error: the micro tier measures the bench-fast harness itself; --profile only applies to the app (gui/full tiers)");
+                std::process::exit(2);
+            }
+            let mut c = cargo();
+            c.args(["run", "--profile", "bench-fast", "-p", "gh-rustop-bench", "--", "ab"]).args(&rest);
+            run_code(c)
+        }
         Some("eval-merge") => {
             let mut c = cargo();
             c.args(["run", "--profile", "bench-fast", "-p", "gh-rustop-bench", "--", "merge"]).args(&rest);
@@ -125,7 +135,7 @@ fn main() -> ExitCode {
             run_code(c)
         }
         _ => {
-            eprintln!("usage: cargo xtask <eval|eval-compare|eval-merge|eval-gate|bench|fixtures|bench-table> [options]");
+            eprintln!("usage: cargo xtask <eval|eval-ab|eval-compare|eval-merge|eval-gate|bench|fixtures|bench-table> [options]");
             2
         }
     };
@@ -146,6 +156,11 @@ fn run_eval(rest: &[String], legacy_bench: bool) -> i32 {
     });
     let profile = arg_value(rest, "--profile").unwrap_or_else(|| if tier == "full" { "release".into() } else { "bench-fast".into() });
 
+    if tier == "micro" && profile != "bench-fast" {
+        eprintln!("error: the micro tier measures the bench-fast harness itself; --profile {profile} only applies to the app (gui/full tiers)");
+        return 2;
+    }
+
     let forwarded: Vec<String> = rest.iter().filter(|a| a.as_str() != "--no-build").cloned().collect();
 
     if tier != "micro" && !no_build {
@@ -162,8 +177,11 @@ fn run_eval(rest: &[String], legacy_bench: bool) -> i32 {
         app_dir = app_dir.join(triple);
     }
     let app = app_dir.join(&profile).join(format!("gh-rustop{}", std::env::consts::EXE_SUFFIX));
+    // The harness is always `bench-fast`: only the app needs the requested
+    // profile, and a fat-LTO harness build would add minutes to every
+    // `full` run. Micro-tier timings therefore always come from `bench-fast`.
     let mut bench = cargo();
-    bench.args(["run", "--profile", &profile, "-p", "gh-rustop-bench", "--", "run"]);
+    bench.args(["run", "--profile", "bench-fast", "-p", "gh-rustop-bench", "--", "run"]);
     if !rest.iter().any(|a| a == "--tier") {
         bench.args(["--tier", &tier]);
     }

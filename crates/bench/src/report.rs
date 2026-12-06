@@ -4,7 +4,7 @@ use std::collections::BTreeMap;
 
 use serde::{Deserialize, Serialize};
 
-use crate::stats::{MetricCategory, MetricSummary, MetricUnit, spec_budget};
+use crate::stats::{GateStat, MetricCategory, MetricSummary, MetricUnit, spec_budget};
 use crate::sys::{HostInfo, MemoryBreakdown, WindowResourceSummary};
 
 pub const SCHEMA_VERSION: u32 = 2;
@@ -16,6 +16,19 @@ pub struct InvariantResult {
     pub detail: String,
 }
 
+/// What one scenario cost: wall time and the `git` work it triggered.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ScenarioInfo {
+    pub ok: bool,
+    pub secs: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_spawns: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub git_wall_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ResourceReport {
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -25,7 +38,7 @@ pub struct ResourceReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub busy_session: Option<WindowResourceSummary>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub recovery_after_close_mb: Option<Vec<(u64, f64)>>,
+    pub recovery_after_close_mb: Option<Vec<(f64, f64)>>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub leak_cycle_mem_mb: Option<Vec<f64>>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -75,11 +88,78 @@ pub struct EvalReport {
     pub score: CompositeScore,
     #[serde(default)]
     pub notes: Vec<String>,
+    /// Scenarios that ran, in order, with their cost.
+    #[serde(default)]
+    pub scenarios: BTreeMap<String, ScenarioInfo>,
+    /// Repo names (fixtures and `--repo`) the run used.
+    #[serde(default)]
+    pub repos: Vec<String>,
+    /// The `--only` filter, if any. Runs with different filters aren't comparable
+    /// for metrics whose state depends on earlier scenarios.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub only: Option<Vec<String>>,
+    #[serde(skip)]
+    current_scenario: Option<String>,
 }
 
 impl EvalReport {
-    pub fn record_metric(&mut self, key: impl Into<String>, summary: MetricSummary) {
+    pub fn new(os: String, profile: String, tier: String, git: String, host: HostInfo) -> Self {
+        let now = chrono::Utc::now();
+        Self {
+            schema_version: SCHEMA_VERSION,
+            date: now.format("%Y-%m-%d").to_string(),
+            timestamp_utc: now.to_rfc3339(),
+            os,
+            commit: String::new(),
+            dirty_tree: false,
+            quick: tier != "full",
+            profile,
+            tier,
+            git,
+            host,
+            metrics: BTreeMap::new(),
+            startup_phases_ms: BTreeMap::new(),
+            resources: ResourceReport::default(),
+            invariants: Vec::new(),
+            score: CompositeScore::default(),
+            notes: Vec::new(),
+            scenarios: BTreeMap::new(),
+            repos: Vec::new(),
+            only: None,
+            current_scenario: None,
+        }
+    }
+
+    pub fn record_metric(&mut self, key: impl Into<String>, mut summary: MetricSummary) {
+        if summary.scenario.is_none() {
+            summary.scenario = self.current_scenario.clone();
+        }
         self.metrics.insert(key.into(), summary);
+    }
+
+    /// Runs one scenario: tags its metrics, records its wall time and the
+    /// `git` spawns/time it caused (`git` returns a `(spawns, wall_ms)`
+    /// counter snapshot), and turns an error into a failed
+    /// `invariant.scenario.<name>` so the run can't pass with a scenario
+    /// silently missing.
+    pub fn run_scenario(&mut self, name: &str, git: &dyn Fn() -> Option<(u64, f64)>, f: impl FnOnce(&mut Self) -> Result<(), String>) -> bool {
+        self.current_scenario = Some(name.to_string());
+        let g0 = git();
+        let t0 = std::time::Instant::now();
+        let res = f(self);
+        let secs = t0.elapsed().as_secs_f64();
+        let g1 = git();
+        self.current_scenario = None;
+        let (git_spawns, git_wall_ms) = match (g0, g1) {
+            (Some((s0, w0)), Some((s1, w1))) => (Some(s1.saturating_sub(s0)), Some(((w1 - w0) * 10.0).round() / 10.0)),
+            _ => (None, None),
+        };
+        let ok = res.is_ok();
+        if let Err(e) = &res {
+            self.record_invariant(format!("invariant.scenario.{name}"), false, e.clone());
+        }
+        self.scenarios.insert(name.to_string(), ScenarioInfo { ok, secs: (secs * 100.0).round() / 100.0, git_spawns, git_wall_ms, error: res.err() });
+        ok
     }
 
     pub fn record_invariant(&mut self, name: impl Into<String>, passed: bool, detail: impl Into<String>) {
@@ -112,10 +192,11 @@ impl EvalReport {
             }
             if let Some(budget) = m.budget {
                 budget_total += 1;
-                if m.median <= budget {
+                let v = m.value();
+                if v <= budget {
                     budget_passed += 1;
                 }
-                let ratio = if m.median <= 1e-6 { 2.0 } else { (budget / m.median).clamp(0.1, 3.0) };
+                let ratio = if v <= 1e-6 { 2.0 } else { (budget / v).clamp(0.1, 3.0) };
                 let pts = 100.0 * ratio;
                 match m.category {
                     MetricCategory::Latency => {
@@ -156,9 +237,53 @@ impl EvalReport {
         };
     }
 
-    /// Flat metric median map (used for generating `bench/README.md` tables).
+    /// Pools another run of the same build into this one (`ab` rounds):
+    /// metric samples are concatenated and re-summarised, so even
+    /// single-reading metrics get one sample per round, and p95 metrics keep
+    /// each round's p95. Scenario time and git counters are summed.
+    /// Allocation stats, resources and startup phases keep the first round's values.
+    pub fn absorb(&mut self, other: EvalReport) {
+        for (k, m) in other.metrics {
+            let Some(acc) = self.metrics.get_mut(&k) else {
+                self.metrics.insert(k, m);
+                continue;
+            };
+            let mut rounds = std::mem::take(&mut acc.round_values);
+            if acc.gate_stat == GateStat::P95 {
+                if rounds.is_empty() {
+                    rounds.push(acc.value());
+                }
+                rounds.push(m.value());
+            }
+            let mut samples = std::mem::take(&mut acc.samples);
+            samples.extend(m.samples);
+            let mut pooled = MetricSummary::from_samples(samples, acc.unit, acc.category, acc.budget, acc.alloc.take().or(m.alloc));
+            if acc.gate_stat == GateStat::P95 {
+                pooled = pooled.gated_p95();
+            }
+            pooled.scenario = acc.scenario.take().or(m.scenario);
+            pooled.round_values = rounds;
+            *acc = pooled;
+        }
+        self.invariants.extend(other.invariants);
+        self.notes.extend(other.notes);
+        for (name, info) in other.scenarios {
+            self.scenarios
+                .entry(name)
+                .and_modify(|e| {
+                    e.ok &= info.ok;
+                    e.secs += info.secs;
+                    e.git_spawns = e.git_spawns.zip(info.git_spawns).map(|(a, b)| a + b);
+                    e.git_wall_ms = e.git_wall_ms.zip(info.git_wall_ms).map(|(a, b)| a + b);
+                    e.error = e.error.take().or_else(|| info.error.clone());
+                })
+                .or_insert(info);
+        }
+    }
+
+    /// Flat map of each metric's gated value (used for `bench/README.md` tables).
     pub fn flat_medians(&self) -> BTreeMap<String, f64> {
-        self.metrics.iter().map(|(k, v)| (k.clone(), v.median)).collect()
+        self.metrics.iter().map(|(k, v)| (k.clone(), v.value())).collect()
     }
 }
 
@@ -204,6 +329,10 @@ pub fn load_report(path: &std::path::Path) -> Result<EvalReport, String> {
         invariants: Vec::new(),
         score: CompositeScore::default(),
         notes: v1.notes,
+        scenarios: BTreeMap::new(),
+        repos: Vec::new(),
+        only: None,
+        current_scenario: None,
     };
     rep.finalize_score();
     Ok(rep)
@@ -220,5 +349,24 @@ fn infer_unit_cat(key: &str) -> (MetricUnit, MetricCategory) {
         (MetricUnit::Count, MetricCategory::Resource)
     } else {
         (MetricUnit::Ms, MetricCategory::Latency)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn absorb_pools_samples_and_keeps_p95_gate() {
+        let mut a = EvalReport::new("linux".into(), "bench-fast".into(), "gui".into(), String::new(), HostInfo::default());
+        a.record_metric("P1.first_start_ms", MetricSummary::single(100.0, MetricUnit::Ms, MetricCategory::Latency, Some(600.0)));
+        a.record_metric("P9.x_p95_ms", MetricSummary::from_samples(vec![5.0, 6.0], MetricUnit::Ms, MetricCategory::Latency, Some(16.67), None).gated_p95());
+        let mut b = a.clone();
+        b.metrics.get_mut("P1.first_start_ms").unwrap().samples = vec![110.0];
+        a.absorb(b);
+        assert_eq!(a.metrics["P1.first_start_ms"].samples.len(), 2);
+        assert_eq!(a.metrics["P9.x_p95_ms"].samples.len(), 4);
+        assert_eq!(a.metrics["P9.x_p95_ms"].gate_stat, GateStat::P95);
+        assert_eq!(a.metrics["P9.x_p95_ms"].round_values.len(), 2);
     }
 }

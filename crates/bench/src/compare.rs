@@ -7,7 +7,32 @@ use std::path::Path;
 use serde::Serialize;
 
 use crate::report::{EvalReport, load_report};
-use crate::stats::{ChangeVerdict, MetricCategory, classify_delta};
+use crate::stats::{ChangeVerdict, GateStat, MetricCategory, MetricSummary, classify_delta, compared_values, uses_rounds};
+
+fn stat_name(m: &MetricSummary) -> &'static str {
+    match m.gate_stat {
+        GateStat::Median => "median",
+        GateStat::P95 => "p95",
+    }
+}
+
+fn print_metric(k: &str, m: &MetricSummary, ratio: Option<f64>) {
+    let budget = match (m.budget, m.budget_pass, ratio) {
+        (Some(b), Some(true), Some(r)) => format!("[PASS <= {b:.1}, {:.0}%]", r * 100.0),
+        (Some(b), Some(false), Some(r)) => format!("[FAIL >  {b:.1}, {:.0}%]", r * 100.0),
+        _ => String::new(),
+    };
+    let stat = match m.gate_stat {
+        GateStat::Median => "med",
+        GateStat::P95 => "p95",
+    };
+    let noise = if m.noisy { format!(" NOISY({:.0}%)", m.spread_pct) } else { String::new() };
+    let alloc = match &m.alloc {
+        Some(a) => format!(" | alloc: {}x {:.0}KB peak={:.0}KB", a.alloc_count, a.alloc_kb, a.peak_live_kb),
+        None => String::new(),
+    };
+    println!("  {k:<44} {:>9.2} {:<6} {stat} (med={:.2}, p95={:.2}, n={}) {budget}{noise}{alloc}", m.value(), m.unit.label(), m.median, m.p95, m.samples.len());
+}
 
 #[derive(Debug, Serialize)]
 pub struct MetricDiff {
@@ -15,6 +40,10 @@ pub struct MetricDiff {
     pub unit: String,
     pub base_median: f64,
     pub cand_median: f64,
+    /// The compared statistic (`stat`): the median, or p95 for per-frame metrics.
+    pub base_value: f64,
+    pub cand_value: f64,
+    pub stat: &'static str,
     pub delta_abs: f64,
     pub delta_pct: f64,
     pub p_value: f64,
@@ -54,8 +83,13 @@ pub fn compare(base: &EvalReport, cand: &EvalReport, min_pct: f64, max_regressio
         warnings.push(format!("GPU mode mismatch: baseline={} vs candidate={}", base.host.gpu_mode, cand.host.gpu_mode));
     }
 
+    if base.only != cand.only {
+        warnings.push(format!("--only filter mismatch: baseline={:?} vs candidate={:?}", base.only, cand.only));
+    }
+
     let mut keys: BTreeSet<String> = BTreeSet::new();
     keys.extend(base.metrics.keys().cloned());
+    let missing = missing_metrics(base, cand, &mut warnings);
     keys.retain(|k| cand.metrics.contains_key(k));
 
     let mut diffs = Vec::new();
@@ -69,11 +103,29 @@ pub fn compare(base: &EvalReport, cand: &EvalReport, min_pct: f64, max_regressio
     if !cand.score.valid {
         hard_veto.push(format!("candidate failed correctness invariants ({}/{})", cand.score.invariants_passed, cand.score.invariants_total));
     }
+    let gated_missing: Vec<&str> = missing
+        .iter()
+        .filter(|k| !memory_only || base.metrics[k.as_str()].category == MetricCategory::Memory || base.metrics[k.as_str()].alloc.is_some())
+        .map(String::as_str)
+        .collect();
+    if !gated_missing.is_empty() {
+        hard_veto.push(format!("candidate is missing metrics its scenarios should have produced: {}", gated_missing.join(", ")));
+    }
 
     for k in keys {
         let b = &base.metrics[&k];
         let c = &cand.metrics[&k];
-        let (delta_abs, delta_pct, p_value, verdict) = classify_delta(b, c, min_pct);
+        let (delta_abs, delta_pct, p_value, mut verdict) = classify_delta(b, c, min_pct);
+        let (bv, cv) = compared_values(b, c);
+        if b.gate_stat != c.gate_stat {
+            // e.g. a legacy report with one precomputed p95 per run vs raw frame times.
+            warnings.push(format!(
+                "{k}: baseline gated on {} but candidate on {}; not compared, use a baseline from the same harness version",
+                stat_name(b),
+                stat_name(c)
+            ));
+            verdict = ChangeVerdict::Noisy;
+        }
         let budget_regressed = b.budget_pass == Some(true) && c.budget_pass == Some(false);
         let gate_metric = !memory_only || b.category == MetricCategory::Memory;
         if gate_metric {
@@ -84,20 +136,23 @@ pub fn compare(base: &EvalReport, cand: &EvalReport, min_pct: f64, max_regressio
             ChangeVerdict::Regressed => {
                 regressed += 1;
                 if gate_metric && delta_pct > max_regression_pct {
-                    hard_veto.push(format!("{k} regressed by +{delta_pct:.1}% ({:.1} -> {:.1} {})", b.median, c.median, b.unit.label()));
+                    hard_veto.push(format!("{k} regressed by +{delta_pct:.1}% ({bv:.1} -> {cv:.1} {})", b.unit.label()));
                 }
             }
             ChangeVerdict::Unchanged => unchanged += 1,
             ChangeVerdict::Noisy => noisy += 1,
         }
         if gate_metric && budget_regressed {
-            hard_veto.push(format!("{k} broke SPEC budget ({:.1} > {:.1})", c.median, c.budget.unwrap_or(0.0)));
+            hard_veto.push(format!("{k} broke SPEC budget ({:.1} > {:.1})", c.value(), c.budget.unwrap_or(0.0)));
         }
         diffs.push(MetricDiff {
             key: k.clone(),
             unit: b.unit.label().into(),
             base_median: b.median,
             cand_median: c.median,
+            base_value: bv,
+            cand_value: cv,
+            stat: if uses_rounds(b, c) { "p95 (median of rounds)" } else { stat_name(c) },
             delta_abs,
             delta_pct,
             p_value,
@@ -140,6 +195,9 @@ pub fn compare(base: &EvalReport, cand: &EvalReport, min_pct: f64, max_regressio
                     unit: unit.into(),
                     base_median: bv,
                     cand_median: cv,
+                    base_value: bv,
+                    cand_value: cv,
+                    stat: "exact",
                     delta_abs: abs,
                     delta_pct: pct,
                     p_value: 0.0,
@@ -151,7 +209,9 @@ pub fn compare(base: &EvalReport, cand: &EvalReport, min_pct: f64, max_regressio
         }
     }
 
-    if memory_only && gated_metrics == 0 {
+    if diffs.is_empty() {
+        hard_veto.push("baseline and candidate share no metrics".into());
+    } else if memory_only && gated_metrics == 0 {
         hard_veto.push("no eligible memory or allocation metrics were shared with baseline".into());
     }
 
@@ -176,6 +236,42 @@ pub fn compare(base: &EvalReport, cand: &EvalReport, min_pct: f64, max_regressio
         noisy,
         metrics: diffs,
     }
+}
+
+/// Baseline metrics the candidate should have produced but didn't: their
+/// scenario ran in the candidate and their repo was available to it. Metrics for
+/// a repo the candidate didn't have become warnings instead.
+fn missing_metrics(base: &EvalReport, cand: &EvalReport, warnings: &mut Vec<String>) -> Vec<String> {
+    let mut missing = Vec::new();
+    let mut other_repos = BTreeSet::new();
+    for (k, m) in &base.metrics {
+        // `P13.deb_mb` exists only when a `.deb` was built beforehand.
+        if cand.metrics.contains_key(k) || k == "P13.deb_mb" {
+            continue;
+        }
+        // A scenario counts as expected if the candidate ran it, or its tier and
+        // `--only` say it should have (so a scenario that vanished entirely is
+        // caught). Untagged (pre-scenario) metrics can't be attributed, so they
+        // never veto.
+        let expected = |s: &str| {
+            cand.scenarios.contains_key(s)
+                || (crate::scenarios::tier_scenarios(&cand.tier).contains(&s) && cand.only.as_ref().is_none_or(|o| o.iter().any(|x| x == s)))
+        };
+        let ran = m.scenario.as_deref().is_some_and(expected);
+        if !ran {
+            continue;
+        }
+        let suffix = k.rsplit('.').next().unwrap_or("");
+        if base.repos.iter().any(|r| r == suffix) && !cand.repos.iter().any(|r| r == suffix) {
+            other_repos.insert(suffix.to_string());
+            continue;
+        }
+        missing.push(k.clone());
+    }
+    if !other_repos.is_empty() {
+        warnings.push(format!("candidate ran without repos {other_repos:?}; their metrics weren't compared"));
+    }
+    missing
 }
 
 pub fn print_agent_report(rep: &EvalReport) {
@@ -204,19 +300,29 @@ pub fn print_agent_report(rep: &EvalReport) {
         rep.score.noisy_metrics
     );
 
-    println!("\nMetrics:");
-    for (k, m) in &rep.metrics {
-        let budget = match (m.budget, m.budget_pass) {
-            (Some(b), Some(true)) => format!("[PASS <= {b:.1}]"),
-            (Some(b), Some(false)) => format!("[FAIL >  {b:.1}]"),
-            _ => String::new(),
-        };
-        let noise = if m.noisy { format!(" NOISY({:.0}%)", m.spread_pct) } else { String::new() };
-        let alloc = match &m.alloc {
-            Some(a) => format!(" | alloc: {}x {:.0}KB peak={:.0}KB", a.alloc_count, a.alloc_kb, a.peak_live_kb),
-            None => String::new(),
-        };
-        println!("  {k:<40} {:>8.2} {:<6} (p95={:>7.2}, n={}) {budget}{noise}{alloc}", m.median, m.unit.label(), m.p95, m.samples.len());
+    // Budgeted metrics first, closest to (or furthest past) their budget first.
+    let mut budgeted: Vec<(&String, &MetricSummary, f64)> =
+        rep.metrics.iter().filter_map(|(k, m)| m.budget.filter(|b| *b > 0.0).map(|b| (k, m, m.value() / b))).collect();
+    budgeted.sort_by(|a, b| b.2.total_cmp(&a.2));
+    println!("\nBudgets (worst headroom first):");
+    for (k, m, ratio) in &budgeted {
+        print_metric(k, m, Some(*ratio));
+    }
+    println!("\nOther metrics:");
+    for (k, m) in rep.metrics.iter().filter(|(_, m)| m.budget.is_none()) {
+        print_metric(k, m, None);
+    }
+
+    if !rep.scenarios.is_empty() {
+        println!("\nScenarios (wall time, git spawns / git wall ms):");
+        for (name, s) in &rep.scenarios {
+            let git = match (s.git_spawns, s.git_wall_ms) {
+                (Some(n), Some(ms)) => format!("{n:>5} spawns {ms:>9.1} ms"),
+                _ => "            –".into(),
+            };
+            let status = if s.ok { String::new() } else { format!("  FAILED: {}", s.error.as_deref().unwrap_or("")) };
+            println!("  {name:<12} {:>7.2} s  {git}{status}", s.secs);
+        }
     }
 
     if !rep.startup_phases_ms.is_empty() {
@@ -268,7 +374,7 @@ pub fn print_compare(cmp: &CompareReport, json_out: bool) {
             ChangeVerdict::Noisy => "NOISY    ",
         };
         let bflag = if m.budget_regressed { " [BROKE BUDGET]" } else { "" };
-        println!("  [{tag}] {:<38} {:>8.2} -> {:>8.2} {:<6} ({:+6.1}%, p={:.3}){bflag}", m.key, m.base_median, m.cand_median, m.unit, m.delta_pct, m.p_value);
+        println!("  [{tag}] {:<38} {:>8.2} -> {:>8.2} {:<6} ({:+6.1}%, p={:.3}){bflag}", m.key, m.base_value, m.cand_value, m.unit, m.delta_pct, m.p_value);
     }
 }
 
@@ -292,7 +398,10 @@ pub fn merge_reports(paths: &[String], json_out: bool, strict: bool) -> Result<i
             let mut row = serde_json::Map::new();
             for r in &reports {
                 if let Some(m) = r.metrics.get(k) {
-                    row.insert(format!("{}:{}", r.os, r.tier), serde_json::json!({ "median": m.median, "budget_pass": m.budget_pass }));
+                    row.insert(
+                        format!("{}:{}", r.os, r.tier),
+                        serde_json::json!({ "median": m.median, "value": m.value(), "stat": stat_name(m), "budget_pass": m.budget_pass }),
+                    );
                 }
             }
             table.insert(k.clone(), serde_json::Value::Object(row));
@@ -328,7 +437,7 @@ pub fn merge_reports(paths: &[String], json_out: bool, strict: bool) -> Result<i
                         }
                         None => "  ",
                     };
-                    print!(" {:>11.1} {:<3} {} |", m.median, m.unit.label(), mark);
+                    print!(" {:>11.1} {:<3} {} |", m.value(), m.unit.label(), mark);
                 }
                 None => print!(" {:>18} |", "–"),
             }
@@ -352,25 +461,7 @@ mod tests {
     use crate::stats::{MetricCategory, MetricSummary, MetricUnit};
 
     fn dummy_report(os: &str, warm_samples: Vec<f64>, mem: f64) -> EvalReport {
-        let mut r = EvalReport {
-            schema_version: 2,
-            date: "2026-12-04".into(),
-            timestamp_utc: String::new(),
-            os: os.into(),
-            commit: "abc1234".into(),
-            dirty_tree: false,
-            profile: "bench-fast".into(),
-            tier: "gui".into(),
-            quick: true,
-            git: "git 2.50".into(),
-            host: Default::default(),
-            metrics: Default::default(),
-            startup_phases_ms: Default::default(),
-            resources: Default::default(),
-            invariants: Vec::new(),
-            score: Default::default(),
-            notes: Vec::new(),
-        };
+        let mut r = EvalReport::new(os.into(), "bench-fast".into(), "gui".into(), "git 2.50".into(), Default::default());
         r.record_metric("P2.warm_start_ms", MetricSummary::from_samples(warm_samples, MetricUnit::Ms, MetricCategory::Latency, Some(250.0), None));
         r.record_metric("P3.idle_mem_mb", MetricSummary::single(mem, MetricUnit::Mb, MetricCategory::Memory, Some(90.0)));
         r.record_invariant("ok", true, "passed");
@@ -457,5 +548,35 @@ mod tests {
         let c_empty = compare(&lat_only_base, &lat_only_cand, 3.0, 20.0, true);
         assert!(!c_empty.accepted, "expected zero-gated-metrics veto: {}", c_empty.reason);
         assert!(c_empty.reason.contains("no eligible memory or allocation metrics"), "{}", c_empty.reason);
+    }
+
+    #[test]
+    fn memory_only_vetoes_a_scenario_that_vanished() {
+        use crate::alloc::AllocStats;
+        use crate::report::ScenarioInfo;
+
+        let alloc = || Some(AllocStats { alloc_count: 100, alloc_kb: 10.0, peak_live_kb: 5.0, net_retained_kb: 0.0 });
+        let metric = |scenario: &str| {
+            let mut m = MetricSummary::from_samples(vec![1.0, 1.0, 1.0], MetricUnit::Ms, MetricCategory::Latency, None, alloc());
+            m.scenario = Some(scenario.into());
+            m
+        };
+        let report = |with_status: bool| {
+            let mut r = EvalReport::new("linux".into(), "bench-fast".into(), "micro".into(), String::new(), Default::default());
+            r.record_metric("micro.refs_read_ms.small", metric("refs"));
+            r.scenarios.insert("refs".into(), ScenarioInfo { ok: true, ..Default::default() });
+            if with_status {
+                r.record_metric("P7.status_ms.small", metric("status"));
+                r.scenarios.insert("status".into(), ScenarioInfo { ok: true, ..Default::default() });
+            }
+            r.finalize_score();
+            r
+        };
+        let c = compare(&report(true), &report(false), 3.0, 20.0, true);
+        assert!(!c.accepted, "{}", c.reason);
+        assert!(c.reason.contains("P7.status_ms.small"), "{}", c.reason);
+
+        let empty = EvalReport::new("linux".into(), "bench-fast".into(), "micro".into(), String::new(), Default::default());
+        assert!(!compare(&empty, &empty, 3.0, 5.0, false).accepted);
     }
 }

@@ -7,6 +7,7 @@ use std::time::{Duration, Instant};
 
 use futures::StreamExt;
 use gh_rustop_state::git::diff::DiffContent;
+use gh_rustop_state::platform::bench_alloc;
 use gh_rustop_state::platform::bench_ipc::{self, BenchRequest, BenchResponse, BenchServer};
 use gh_rustop_state::{Action, Tab};
 use gpui::*;
@@ -119,6 +120,8 @@ fn telemetry_json(v: &AppView) -> serde_json::Value {
     let diff_lines = repo.and_then(|r| r.diff.as_ref()).and_then(|d| d.diff.text()).map(|t| t.lines.len()).unwrap_or(0);
     let syntax_styled_lines = repo.and_then(|r| r.diff.as_ref()).and_then(|d| v.syntax.get(&d.path, &d.diff)).map(|m| m.len()).unwrap_or(0);
     let history_known = repo.and_then(|r| r.history.as_ref()).map(|h| h.known.max(h.walk.known())).unwrap_or(0);
+    let (git_spawns, git_wall_ms) = gh_rustop_state::git::runner::bench_counters::snapshot();
+    let (ui_allocs, ui_alloc_bytes) = bench_alloc::thread_counts();
     json!({
         "phases": phases,
         "render_count": v.bench_frames.render_count,
@@ -131,6 +134,10 @@ fn telemetry_json(v: &AppView) -> serde_json::Value {
         "history_known": history_known,
         "diff_lines": diff_lines,
         "syntax_styled_lines": syntax_styled_lines,
+        "git_spawns": git_spawns,
+        "git_wall_ms": git_wall_ms,
+        "ui_allocs": ui_allocs,
+        "ui_alloc_bytes": ui_alloc_bytes,
     })
 }
 
@@ -429,7 +436,9 @@ async fn handle_request(this: &WeakEntity<AppView>, req: BenchRequest, cx: &mut 
         BenchRequest::ScrollList { target, steps, step_items } => {
             let _ = this.update(cx, |v, _| v.bench_frames.reset());
             let mut frame_times_ms = Vec::with_capacity(steps);
+            let mut allocs_per_frame = Vec::with_capacity(steps);
             for i in 0..steps {
+                let (a0, _) = bench_alloc::thread_counts();
                 let t0 = Instant::now();
                 let res = this.update(cx, |v, cx| {
                     let count = match target.as_str() {
@@ -454,6 +463,7 @@ async fn handle_request(this: &WeakEntity<AppView>, req: BenchRequest, cx: &mut 
                 }
                 wait_next_frame(cx).await;
                 frame_times_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+                allocs_per_frame.push(bench_alloc::thread_counts().0 - a0);
             }
             let render_times_ms = this.read_with(cx, |v, _| v.bench_frames.render_ms.clone()).unwrap_or_default();
             BenchResponse::ok(json!({
@@ -461,6 +471,7 @@ async fn handle_request(this: &WeakEntity<AppView>, req: BenchRequest, cx: &mut 
                 "steps": steps,
                 "frame_times_ms": frame_times_ms,
                 "render_times_ms": render_times_ms,
+                "allocs_per_frame": allocs_per_frame,
             }))
         }
         BenchRequest::TypeCommitBox { text } => {
@@ -468,11 +479,14 @@ async fn handle_request(this: &WeakEntity<AppView>, req: BenchRequest, cx: &mut 
                 v.summary.update(cx, |st, cx| st.set_value("", window, cx));
             });
             wait_next_frame(cx).await;
+            let _ = this.update(cx, |v, _| v.bench_frames.reset());
             let mut samples_ms = Vec::with_capacity(text.chars().count());
+            let mut allocs_per_key = Vec::with_capacity(text.chars().count());
             let mut cur = String::with_capacity(text.len());
             for ch in text.chars() {
                 cur.push(ch);
                 let val = cur.clone();
+                let (a0, _) = bench_alloc::thread_counts();
                 let t0 = Instant::now();
                 let res = this.update_in(cx, |v, window, cx| {
                     v.summary.update(cx, |st, cx| st.set_value(val, window, cx));
@@ -482,10 +496,14 @@ async fn handle_request(this: &WeakEntity<AppView>, req: BenchRequest, cx: &mut 
                 }
                 wait_next_frame(cx).await;
                 samples_ms.push(t0.elapsed().as_secs_f64() * 1000.0);
+                allocs_per_key.push(bench_alloc::thread_counts().0 - a0);
             }
+            let render_times_ms = this.read_with(cx, |v, _| v.bench_frames.render_ms.clone()).unwrap_or_default();
             let final_text = this.read_with(cx, |v, cx| v.summary.read(cx).value().to_string()).unwrap_or_default();
             BenchResponse::ok(json!({
                 "samples_ms": samples_ms,
+                "render_times_ms": render_times_ms,
+                "allocs_per_key": allocs_per_key,
                 "final_text": final_text,
             }))
         }
