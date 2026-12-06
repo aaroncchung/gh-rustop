@@ -23,12 +23,13 @@ use crate::kit::{self, Ico, Metrics, Palette, icon};
 use crate::util;
 
 /// The activity rail's panels. Changes, History and Pull requests follow
-/// the controller's tab; Branches and Stashes are view-only panels.
+/// the controller's tab; Graph, Branches and Stashes are view-only panels.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Panel {
     Changes,
     History,
     PullRequests,
+    Graph,
     Branches,
     Stashes,
 }
@@ -39,7 +40,7 @@ impl Panel {
             Panel::Changes => Some(Tab::Changes),
             Panel::History => Some(Tab::History),
             Panel::PullRequests => Some(Tab::PullRequests),
-            Panel::Branches | Panel::Stashes => None,
+            Panel::Graph | Panel::Branches | Panel::Stashes => None,
         }
     }
 }
@@ -328,6 +329,7 @@ impl AppView {
             .border_color(p.border)
             .child(item(self, "rail-changes", Ico::FileDiff, Panel::Changes, "Changes", "ShowChanges", has_repo, Some(changes), cx))
             .child(item(self, "rail-history", Ico::History, Panel::History, "History", "ShowHistory", has_repo, None, cx))
+            .child(item(self, "rail-graph", Ico::GitFork, Panel::Graph, "Graph", "ShowGraph", has_repo, None, cx))
             .child(item(
                 self,
                 "rail-prs",
@@ -362,10 +364,11 @@ impl AppView {
             Panel::Changes => (self.render_changes_side(window, cx), self.render_changes_main(window, cx)),
             Panel::History => (self.render_history_side(window, cx), self.render_history_main(window, cx)),
             Panel::PullRequests => (self.render_prs_side(cx), self.render_prs_main(cx)),
+            Panel::Graph => (self.render_graph_side(cx), self.render_graph_main(window, cx)),
             Panel::Branches => (self.render_branches_side(window, cx), self.render_branches_main(cx)),
             Panel::Stashes => (self.render_stashes_side(cx), self.render_stashes_main(cx)),
         };
-        let main = div().size_full().min_w_0().bg(p.s0).child(main);
+        let main = v_flex().size_full().min_w_0().bg(p.s0).child(main);
         if !self.sidebar_open {
             return main.into_any_element();
         }

@@ -36,6 +36,10 @@ impl RepoState {
             selected_file: None,
             diff: None,
             history: None,
+            graph: None,
+            graph_options: GraphOptions::default(),
+            graph_error: None,
+            graph_build: None,
             conflicts: None,
             compare: None,
             prs: PrState::default(),
@@ -901,6 +905,12 @@ impl Engine {
         r.remotes = Arc::new(snap.remotes);
         r.stashes = Arc::new(stashes);
         let labels = Arc::new(snap.labels);
+        if let Some(g) = r.graph.as_mut() {
+            g.stale |= head_changed || *g.labels != *labels;
+        }
+        if labels_changed || head_changed {
+            r.graph_error = None;
+        }
         if let Some(h) = r.history.as_mut() {
             h.labels = labels;
         }

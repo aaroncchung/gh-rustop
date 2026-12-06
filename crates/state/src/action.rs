@@ -152,6 +152,11 @@ pub enum Action {
     SelectCommit(Option<ObjectId>),
     ToggleCommitMulti(ObjectId),
     SelectCommitFile(usize),
+
+    // ------------------------------------------------------------ graph
+    LoadGraph,
+    LoadGraphMore,
+    SetGraphOptions(crate::model::GraphOptions),
     CreateBranchFrom {
         name: String,
         oid: String,

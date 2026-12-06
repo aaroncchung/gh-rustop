@@ -36,6 +36,8 @@ pub struct Palette {
     pub diff_del_bg: Hsla,
     pub diff_del_word: Hsla,
     pub diff_hunk_bg: Hsla,
+    /// Graph lane colours.
+    pub lanes: [Hsla; 8],
     /// Controls.
     pub radius: Pixels,
     /// Popovers and dialogs.
@@ -78,6 +80,7 @@ impl Palette {
             diff_del_bg: bad.opacity(0.11),
             diff_del_word: bad.opacity(0.34),
             diff_hunk_bg: accent.opacity(0.07),
+            lanes: [0x4c8dff, 0x36c2b4, 0xe6c35c, 0xf78c6c, 0xff7eb6, 0xa5d66f, 0xb48cff, 0x5fb3e8].map(hex),
             radius: px(4.),
             radius_lg: px(8.),
         }
@@ -106,6 +109,7 @@ impl Palette {
             diff_del_bg: hex(0xfdeeec),
             diff_del_word: hex(0xf7c6c1),
             diff_hunk_bg: hex(0xf0f5fd),
+            lanes: [0x2f6fde, 0x13887d, 0x9a7a0c, 0xc8542e, 0xc4327a, 0x4c861c, 0x7c4fd6, 0x1f7fb8].map(hex),
             radius: px(4.),
             radius_lg: px(8.),
         }

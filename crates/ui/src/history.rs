@@ -10,7 +10,7 @@ use gh_rustop_state::git::refs::RefLabelKind;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::input::Input;
-use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
+use gpui_component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_component::resizable::{resizable_panel, v_resizable};
 use gpui_component::{ActiveTheme, Sizable, h_flex, v_flex};
 
@@ -255,28 +255,7 @@ impl AppView {
         let is_github = self.repo().is_some_and(|r| r.is_github);
         el.context_menu(move |menu, _, _| {
             let o = oid_s.clone();
-            let (a, b, c, d, e, f, g, hh, k) = (o.clone(), o.clone(), o.clone(), o.clone(), o.clone(), o.clone(), o.clone(), o.clone(), o.clone());
-            let mut menu = menu
-                .item(
-                    PopupMenuItem::new("Create branch from this commit…")
-                        .on_click(on_menu(&view, move |v, w, cx| v.open_modal(Modal::CreateBranch { start: Some(a.clone()) }, w, cx))),
-                )
-                .item(PopupMenuItem::new("Create tag…").on_click(on_menu(&view, move |v, w, cx| v.open_modal(Modal::CreateTag { oid: b.clone() }, w, cx))))
-                .item(PopupMenuItem::new("Check out this commit").on_click(on_menu(&view, move |v, _, _| v.send(Action::CheckoutCommit(c.clone())))))
-                .item(
-                    PopupMenuItem::new("Cherry-pick onto…")
-                        .on_click(on_menu(&view, move |v, w, cx| v.open_modal(Modal::CherryPickTo { oids: vec![d.clone()] }, w, cx))),
-                )
-                .separator()
-                .item(PopupMenuItem::new("Revert this commit").on_click(on_menu(&view, move |v, _, _| v.send(Action::RevertCommit(e.clone())))))
-                .item(
-                    PopupMenuItem::new("Reset to this commit…")
-                        .on_click(on_menu(&view, move |v, w, cx| v.open_modal(Modal::ConfirmReset { oid: f.clone() }, w, cx))),
-                )
-                .item(PopupMenuItem::new("Edit message…").on_click(on_menu(&view, move |v, w, cx| {
-                    v.send(Action::SelectCommit(ObjectId::from_hex(g.as_bytes()).ok()));
-                    v.open_modal(Modal::Reword { oid: g.clone() }, w, cx)
-                })));
+            let mut menu = commit_menu_actions(menu, &view, &o);
             if multi_list.len() >= 2 {
                 let mut sources = multi_list.clone();
                 let target = sources.pop().unwrap_or_default();
@@ -291,32 +270,24 @@ impl AppView {
                 );
             }
             if let Some(p) = prev.clone() {
-                let x = hh.clone();
+                let x = o.clone();
                 menu = menu.item(
                     PopupMenuItem::new("Move up (later)").on_click(on_menu(&view, move |v, _, _| v.send(Action::MoveCommit { oid: x.clone(), to: p.clone() }))),
                 );
             }
             if let Some(nx) = next.clone() {
-                let x = hh.clone();
+                let x = o.clone();
                 menu = menu.item(
                     PopupMenuItem::new("Move down (earlier)")
                         .on_click(on_menu(&view, move |v, _, _| v.send(Action::MoveCommit { oid: x.clone(), to: nx.clone() }))),
                 );
             }
-            menu = menu.separator().item(PopupMenuItem::new("Copy SHA").on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(k.clone()))));
-            if is_github {
-                menu = menu.item(PopupMenuItem::new("View on GitHub").on_click(on_menu(&view, move |v, _, cx| {
-                    if let Some(u) = v.commit_web_url(&o) {
-                        crate::util::open_safe_url(cx, &u)
-                    }
-                })));
-            }
-            menu
+            commit_menu_links(menu, &view, &o, is_github)
         })
         .into_any_element()
     }
 
-    fn commit_web_url(&self, oid: &str) -> Option<String> {
+    pub(crate) fn commit_web_url(&self, oid: &str) -> Option<String> {
         let r = self.repo()?;
         let remote = r.remotes.iter().find(|x| x.name == "origin").or_else(|| r.remotes.first())?;
         let url = remote.fetch_url.as_deref()?;
@@ -325,6 +296,12 @@ impl AppView {
     }
 
     pub fn render_history_main(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        self.render_commit_detail(true, window, cx)
+    }
+
+    /// The selected commit: header, files and the selected file's diff,
+    /// under the file tabs when `tabs` (History; the Graph panel has none).
+    pub(crate) fn render_commit_detail(&mut self, tabs: bool, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = self.palette(cx);
         let m = self.metrics();
         let Some(h) = self.repo().and_then(|r| r.history.as_ref()) else { return div().into_any_element() };
@@ -440,9 +417,10 @@ impl AppView {
         // The file list takes what it needs, up to about 30 % of the pane.
         let list_h = px(((n_files.max(1) as f32) * f32::from(row_h) + 8.).min(220.));
         let diff = self.render_diff(DiffSource::History, window, cx);
+        let tabs = tabs.then(|| self.render_file_tabs(cx));
         v_flex()
             .size_full()
-            .child(self.render_file_tabs(cx))
+            .children(tabs)
             .child(header)
             .child(
                 div().flex_1().min_h_0().child(
@@ -453,6 +431,40 @@ impl AppView {
             )
             .into_any_element()
     }
+}
+
+/// The commit menu's actions: branch, tag, check out, cherry-pick, revert,
+/// reset and edit message.
+pub(crate) fn commit_menu_actions(menu: PopupMenu, view: &WeakEntity<AppView>, oid: &str) -> PopupMenu {
+    let (a, b, c, d, e, f, g) = (oid.to_string(), oid.to_string(), oid.to_string(), oid.to_string(), oid.to_string(), oid.to_string(), oid.to_string());
+    menu.item(
+        PopupMenuItem::new("Create branch from this commit…")
+            .on_click(on_menu(view, move |v, w, cx| v.open_modal(Modal::CreateBranch { start: Some(a.clone()) }, w, cx))),
+    )
+    .item(PopupMenuItem::new("Create tag…").on_click(on_menu(view, move |v, w, cx| v.open_modal(Modal::CreateTag { oid: b.clone() }, w, cx))))
+    .item(PopupMenuItem::new("Check out this commit").on_click(on_menu(view, move |v, _, _| v.send(Action::CheckoutCommit(c.clone())))))
+    .item(PopupMenuItem::new("Cherry-pick onto…").on_click(on_menu(view, move |v, w, cx| v.open_modal(Modal::CherryPickTo { oids: vec![d.clone()] }, w, cx))))
+    .separator()
+    .item(PopupMenuItem::new("Revert this commit").on_click(on_menu(view, move |v, _, _| v.send(Action::RevertCommit(e.clone())))))
+    .item(PopupMenuItem::new("Reset to this commit…").on_click(on_menu(view, move |v, w, cx| v.open_modal(Modal::ConfirmReset { oid: f.clone() }, w, cx))))
+    .item(PopupMenuItem::new("Edit message…").on_click(on_menu(view, move |v, w, cx| {
+        v.send(Action::SelectCommit(ObjectId::from_hex(g.as_bytes()).ok()));
+        v.open_modal(Modal::Reword { oid: g.clone() }, w, cx)
+    })))
+}
+
+/// Copy SHA and, for GitHub repositories, View on GitHub.
+pub(crate) fn commit_menu_links(menu: PopupMenu, view: &WeakEntity<AppView>, oid: &str, is_github: bool) -> PopupMenu {
+    let (k, o) = (oid.to_string(), oid.to_string());
+    let menu = menu.separator().item(PopupMenuItem::new("Copy SHA").on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(k.clone()))));
+    if !is_github {
+        return menu;
+    }
+    menu.item(PopupMenuItem::new("View on GitHub").on_click(on_menu(view, move |v, _, cx| {
+        if let Some(u) = v.commit_web_url(&o) {
+            crate::util::open_safe_url(cx, &u)
+        }
+    })))
 }
 
 /// What the history looks like to a pending `End` (R-118).
