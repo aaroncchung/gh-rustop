@@ -4,7 +4,7 @@ members = ["crates/*", "xtask"]
 default-members = ["crates/app"]
 
 [workspace.package]
-version = "0.2.6"
+version = "0.2.7"
 edition = "2024"
 license = "MIT"
 
@@ -81,6 +81,10 @@ strip = "debuginfo"
 
 [profile.dev.package."*"]
 opt-level = 2
+# Dependencies are optimized, so their debuginfo is of little use in a debugger
+# but more than doubles target/ (clean test build: 11G -> 4.7G). Workspace
+# crates keep full debuginfo.
+debug = false
 
 [patch.crates-io]
 # xattr 0.2.3 (pulled in by gpui 0.2.2) uses libc::ENOATTR, which current libc no
