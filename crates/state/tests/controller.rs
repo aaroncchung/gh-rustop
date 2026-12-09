@@ -3267,3 +3267,64 @@ fn continue_stages_deleted_conflict_marked_resolved() {
     assert!(!e.repo.join("a.txt").exists());
     assert!(e.git(&["ls-files", "-u"]).trim().is_empty());
 }
+
+// ------------------------------------------------------------------
+// v0.2.8 review Batch 2: UI behavior and Graph.
+
+// V2-7: global/link prompts (`prompt_repo == None`) remain answerable even
+// while a missing repo is selected (`state.repo == None`).
+#[test]
+fn global_prompt_answer_works_while_missing_repo_is_selected() {
+    let clone_dir = tempfile::tempdir().unwrap();
+    let mut settings = Settings::default();
+    settings.git.clone_folder = Some(clone_dir.path().to_path_buf());
+    let e = setup(settings);
+    // Create an unadded local repo inside `default_clone_dir` so opening a
+    // matching link raises `Prompt::AddFoundRepo` (`prompt_repo == None`).
+    let found = clone_dir.path().join("found-repo");
+    std::fs::create_dir_all(&found).unwrap();
+    git(&e.env, &found, &["init", "-q", "-b", "main"]);
+    git(&e.env, &found, &["remote", "add", "origin", "https://github.com/example/found-repo.git"]);
+
+    e.open();
+    let main_id = e.ctrl.snapshot().selected.unwrap();
+    let missing = e.other_repo(&[("m.txt", "m\n")]);
+    e.add_and_select(&missing);
+    let missing_id = e.ctrl.snapshot().selected.unwrap();
+    e.ctrl.send(Action::SelectRepo(main_id));
+    e.wait("main repo reselected", |s| s.repo.as_ref().is_some_and(|r| r.id == main_id && r.status_loaded));
+    e.idle();
+    // Move the other repo out of the way and re-select it so `state.selected`
+    // is `Some(missing_id)` while `state.repo` is `None`.
+    let gone = missing.with_extension("gone");
+    std::fs::rename(&missing, &gone).unwrap();
+    e.ctrl.send(Action::SelectRepo(missing_id));
+    e.wait("missing repo selected", |s| s.selected == Some(missing_id) && s.repo.is_none());
+
+    e.ctrl.send(Action::OpenLink("x-github-client://openRepo/https://github.com/example/found-repo".into()));
+    e.wait("add-found-repo prompt shown", |s| matches!(s.prompt, Some(Prompt::AddFoundRepo { .. })));
+    let snap = e.ctrl.snapshot();
+    assert_eq!(snap.prompt_repo, None);
+    e.ctrl.send(Action::ForPrompt { prompt_id: snap.prompt_id, repo_id: snap.prompt_repo, action: Box::new(Action::ConfirmAddFoundRepo) });
+    e.wait("found repo added and selected", |s| s.prompt.is_none() && s.repo.as_ref().is_some_and(|r| r.paths.workdir.ends_with("found-repo")));
+}
+
+// M-32: with Graph filters enabled (e.g. tags off), a refs refresh with
+// unchanged wanted refs does not mark the graph stale and rebuild from chunk 0.
+#[test]
+fn filtered_graph_does_not_rebuild_on_unchanged_refs_refresh() {
+    let e = setup(Settings::default());
+    e.git(&["tag", "v1"]);
+    e.open();
+    e.ctrl.send(Action::SetGraphOptions(GraphOptions { remotes: true, tags: false, current_only: false }));
+    e.ctrl.send(Action::LoadGraph);
+    e.wait("filtered graph loaded", |s| s.repo.as_ref().and_then(|r| r.graph.as_ref()).is_some_and(|g| !g.options.tags && !g.stale && g.rows > 0));
+    let gen_before = e.ctrl.snapshot().repo.as_ref().unwrap().graph.as_ref().unwrap().generation;
+    // Force a full refresh without changing any wanted ref.
+    e.refresh();
+    e.ctrl.send(Action::LoadGraph);
+    e.idle();
+    let g = e.ctrl.snapshot().repo.as_ref().unwrap().graph.as_ref().unwrap().clone();
+    assert!(!g.stale, "filtered graph must not be marked stale by filtered-out tags");
+    assert_eq!(g.generation, gen_before, "filtered graph should not have rebuilt");
+}

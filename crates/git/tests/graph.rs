@@ -91,3 +91,28 @@ async fn graph_chunks_carry_lanes_across() {
     assert_eq!(b.rows.last().map(|r| r.parent_count), Some(0));
     assert!(walk.next_chunk(703).unwrap().0.is_none());
 }
+
+// M-30: tags pointing to blobs or trees (e.g. git/git, linux) are skipped
+// rather than aborting the entire graph walk.
+#[tokio::test]
+async fn graph_skips_blob_and_tree_tags() {
+    let f = Fixture::new().await;
+    f.write("a.txt", "a\n");
+    let commit = f.commit_all("initial").await;
+    let blob = f.git(&["rev-parse", "HEAD:a.txt"]).await;
+    let tree = f.git(&["rev-parse", "HEAD^{tree}"]).await;
+    f.git(&["tag", "blob-tag", blob.trim()]).await;
+    f.git(&["tag", "tree-tag", tree.trim()]).await;
+    f.git(&["tag", "-a", "-m", "annotated blob", "ann-blob", blob.trim()]).await;
+
+    let labels = gh_rustop_git::refs::ref_labels(&f.paths).unwrap();
+    assert!(!labels.by_commit.contains_key(&id(&blob)), "blob tag should be skipped in ref_labels");
+    assert!(!labels.by_commit.contains_key(&id(&tree)), "tree tag should be skipped in ref_labels");
+    assert!(labels.by_commit.contains_key(&id(&commit)));
+
+    let walk = GraphWalk::start(&f.paths, vec![id(&commit), id(&blob), id(&tree)]).unwrap();
+    let (chunk, done) = walk.next_chunk(0).unwrap();
+    assert!(done);
+    assert!(walk.error().is_none());
+    assert_eq!(chunk.unwrap().rows.len(), 1);
+}
