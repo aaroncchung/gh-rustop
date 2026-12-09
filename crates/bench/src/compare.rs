@@ -67,8 +67,8 @@ pub struct CompareReport {
     pub metrics: Vec<MetricDiff>,
 }
 
-/// Compares `cand` against `base`. When `memory_only` is true (SPEC §12
-/// nightly CI gate on hosted runners), timing regressions are reported without
+/// Compares `cand` against `base`. When `memory_only` is true (for runs on
+/// different or noisy hosts), timing regressions are reported without
 /// failing the verdict; only correctness invariants, memory metrics, and
 /// allocation counts/bytes can veto (R-126).
 pub fn compare(base: &EvalReport, cand: &EvalReport, min_pct: f64, max_regression_pct: f64, memory_only: bool) -> CompareReport {

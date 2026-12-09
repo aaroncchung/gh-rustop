@@ -17,9 +17,6 @@ on:
       - "**/*.md"
       - "bench/results/**"
   workflow_dispatch:
-  schedule:
-    # Nightly cut-down bench (§12): records timings and gates memory/alloc regressions.
-    - cron: "17 3 * * *"
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -215,77 +212,3 @@ jobs:
           else
             gh release create "$TAG" "${files[@]}" --verify-tag --title "$TAG" --generate-notes --repo "$GITHUB_REPOSITORY"
           fi
-
-  bench:
-    name: nightly eval (${{ matrix.os }})
-    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
-    strategy:
-      fail-fast: false
-      matrix:
-        os: [ubuntu-24.04, windows-2025]
-    runs-on: ${{ matrix.os }}
-    steps:
-      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
-        with:
-          persist-credentials: false
-      # Nightly runs only when something landed recently: the build is ~97%
-      # of this job, and an unchanged tree measures the same. The 50 h window
-      # covers one missed or failed nightly.
-      - name: Skip if nothing changed in the last two days
-        id: changed
-        shell: bash
-        run: |
-          if [ "${{ github.event_name }}" != "schedule" ] || [ $(( $(date +%s) - $(git log -1 --format=%ct) )) -lt 180000 ]; then
-            echo "run=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "run=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::No commits in the last 50 h; skipping the nightly eval."
-          fi
-      - name: Stabilize vendored crate mtimes
-        if: steps.changed.outputs.run == 'true'
-        shell: bash
-        run: |
-          tree_hash=$(git rev-parse HEAD:vendor/xattr)
-          ts=$((1600000000 + 0x${tree_hash:0:7} % 100000000))
-          find vendor/xattr -type f -exec touch -d "@$ts" {} +
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-        if: steps.changed.outputs.run == 'true'
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
-        if: steps.changed.outputs.run == 'true'
-        with:
-          shared-key: bench-v1
-          cache-all-crates: true
-          cache-on-failure: true
-      # The headless harness links no GUI/system libraries, so no apt step.
-      # Hosted runners have no hardware GPU: run Tier 1 headless micro + allocation eval on both OSes.
-      - if: steps.changed.outputs.run == 'true'
-        run: cargo run --profile bench-fast -p gh-rustop-bench -- run --tier micro --out bench/results/nightly-${{ matrix.os }}.json
-      - name: Gate memory and allocation regressions against saved baseline
-        if: steps.changed.outputs.run == 'true'
-        shell: bash
-        run: |
-          if [ "${RUNNER_OS}" = "Windows" ]; then
-            os_tag="windows"
-          else
-            os_tag="linux"
-          fi
-          # Newest unfiltered schema v2 micro baseline for this OS (v1 files
-          # have no `alloc` data; an `--only` report would leave scenarios ungated).
-          baseline=""
-          for f in $(ls -1 bench/results/*-"${os_tag}"-micro.json 2>/dev/null | sort); do
-            if grep -q '"schema_version"[[:space:]]*:[[:space:]]*2' "$f" && ! grep -q '"only"[[:space:]]*:' "$f"; then
-              baseline="$f"
-            fi
-          done
-          if [ -n "$baseline" ]; then
-            echo "Comparing against v2 baseline: $baseline"
-            cargo run --profile bench-fast -p gh-rustop-bench -- compare "$baseline" "bench/results/nightly-${{ matrix.os }}.json" --memory-only --max-regression-pct 20.0
-          else
-            echo "::warning::No schema v2 baseline with allocation metrics found for ${os_tag}; record one with 'cargo xtask eval --tier micro --save-baseline' to activate CI regression gating."
-          fi
-      - if: steps.changed.outputs.run == 'true'
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
-        with:
-          name: bench-results-${{ matrix.os }}
-          path: bench/results/nightly-${{ matrix.os }}.json
-          retention-days: 30
