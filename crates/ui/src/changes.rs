@@ -552,13 +552,19 @@ impl AppView {
         let view = cx.entity().downgrade();
         row.context_menu(move |menu, _, cx| {
             let p = path.to_string();
-            let (sides, delete_modify, marked) = view
+            let (sides, delete_modify, marked, can_mark) = view
                 .read_with(cx, |v, _| {
                     let c = v.repo().and_then(|r| r.conflicts.as_ref());
                     let cf = c.and_then(|c| c.files.iter().find(|cf| cf.path == p));
-                    (c.map(|c| c.sides.clone()).filter(|_| cf.is_some()), cf.is_some_and(|cf| cf.delete_modify), cf.is_some_and(|cf| cf.marked_resolved))
+                    let can_mark = cf.is_some_and(|cf| cf.resolution != gh_rustop_state::git::conflict::Resolution::NeedsSide || cf.marked_resolved);
+                    (
+                        c.map(|c| c.sides.clone()).filter(|_| cf.is_some()),
+                        cf.is_some_and(|cf| cf.delete_modify),
+                        cf.is_some_and(|cf| cf.marked_resolved),
+                        can_mark,
+                    )
                 })
-                .unwrap_or((None, false, false));
+                .unwrap_or((None, false, false, false));
             let mut menu = menu;
             if let Some(s) = sides {
                 let pp = p.clone();
@@ -580,12 +586,13 @@ impl AppView {
                         )
                         .item(PopupMenuItem::new("Open in merge tool").on_click(on_menu(&view, move |v, _, _| v.send(Action::OpenMergeTool(c.clone())))));
                 }
-                menu = menu
-                    .item(
+                if can_mark {
+                    menu = menu.item(
                         PopupMenuItem::new(if marked { "Mark as unresolved" } else { "Mark as resolved" })
                             .on_click(on_menu(&view, move |v, _, _| v.send(Action::MarkResolved { path: pp.clone(), resolved: !marked }))),
-                    )
-                    .separator();
+                    );
+                }
+                menu = menu.separator();
             }
             let ext = util::file_name(&p).rsplit_once('.').map(|(_, e)| e.to_string()).filter(|e| !e.is_empty());
             let (a, b, c, d, e, f) = (p.clone(), p.clone(), p.clone(), p.clone(), p.clone(), p.clone());

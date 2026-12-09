@@ -3132,3 +3132,138 @@ fn set_lines_selected_ignores_stale_fingerprint() {
     e.idle();
     assert!(matches!(e.ctrl.snapshot().repo.as_ref().unwrap().file_sel("a.txt"), FileSel::All));
 }
+
+// ------------------------------------------------------------------
+// v0.2.8 review Batch 1: data loss and conflicts.
+
+// V2-2: discarding a rename backs up a recreated file at `old_path` before
+// `git checkout HEAD -- old_path` overwrites it.
+#[test]
+fn discard_rename_backs_up_recreated_old_path() {
+    let e = setup(Settings::default());
+    e.git(&["mv", "a.txt", "b.txt"]);
+    e.write("a.txt", "recreated contents\n");
+    e.open();
+    e.wait("rename visible", |s| s.repo.as_ref().is_some_and(|r| r.status.files.iter().any(|f| f.path == "b.txt" && f.old_path.as_deref() == Some("a.txt"))));
+    e.ctrl.send(Action::DiscardFiles(vec!["b.txt".into()]));
+    e.wait("discard finished", |s| s.repo.as_ref().is_some_and(|r| !r.status.files.iter().any(|f| f.path == "b.txt")));
+    e.idle();
+    assert_eq!(std::fs::read_to_string(e.repo.join("a.txt")).unwrap(), "one\ntwo\nthree\n");
+    let discarded = e._home.path().join("data/discarded");
+    let backed_up: Vec<_> = std::fs::read_dir(&discarded)
+        .unwrap()
+        .flat_map(|r| std::fs::read_dir(r.unwrap().path()).unwrap())
+        .map(|d| d.unwrap().path().join("a.txt"))
+        .filter(|p| p.is_file())
+        .collect();
+    assert!(!backed_up.is_empty(), "expected recreated old_path a.txt to be backed up");
+    assert_eq!(std::fs::read_to_string(&backed_up[0]).unwrap(), "recreated contents\n");
+}
+
+// V2-14: an Unknown conflict state (e.g. terminal `git stash pop`) ignores
+// AbortOperation so staged work isn't dropped by `git reset --merge`.
+#[test]
+fn abort_is_ignored_for_unknown_conflict_operation() {
+    use gh_rustop_state::git::conflict::OperationKind;
+    let e = setup(Settings::default());
+    e.write("a.txt", "stashed change\n");
+    e.git(&["stash", "push", "-q"]);
+    e.write("a.txt", "new base\n");
+    e.git(&["commit", "-q", "-am", "diverge"]);
+    e.write("staged.txt", "staged work\n");
+    e.git(&["add", "staged.txt"]);
+    // External `git stash pop` leaves unmerged `a.txt` with no MERGE_HEAD/REBASE dir.
+    let _ = std::process::Command::new("git").current_dir(&e.repo).envs(e.env.iter().cloned()).args(["stash", "pop", "-q"]).output().unwrap();
+    e.open();
+    e.wait("unknown conflict detected", |s| s.repo.as_ref().and_then(|r| r.conflicts.as_ref()).is_some_and(|c| c.op == OperationKind::Unknown));
+    e.ctrl.send(Action::AbortOperation);
+    e.idle();
+    // Staged file is still staged and untouched.
+    assert_eq!(e.git(&["show", ":staged.txt"]), "staged work\n");
+    assert!(e.ctrl.snapshot().repo.as_ref().unwrap().conflicts.as_ref().is_some_and(|c| c.op == OperationKind::Unknown));
+    // Resolving the conflict by hand and clicking Continue stages the resolved
+    // file and clears the conflict banner without touching unrelated staged work.
+    e.write("a.txt", "resolved by hand\n");
+    e.refresh();
+    e.wait("unknown conflict markers gone", |s| s.repo.as_ref().and_then(|r| r.conflicts.as_ref()).is_some_and(|c| c.unresolved().is_empty()));
+    e.ctrl.send(Action::ContinueOperation);
+    e.wait("unknown conflict cleared", |s| s.repo.as_ref().is_some_and(|r| r.conflicts.is_none()));
+    e.idle();
+    assert_eq!(e.git(&["show", ":staged.txt"]), "staged work\n");
+    assert_eq!(e.git(&["show", ":a.txt"]), "resolved by hand\n");
+    assert!(e.git(&["ls-files", "-u"]).trim().is_empty());
+}
+
+// M-14: creating a repo in an existing folder preserves existing `.gitignore`
+// and `LICENSE` instead of overwriting them with templates.
+#[test]
+fn init_repo_keeps_existing_gitignore_and_license() {
+    let e = setup(Settings::default());
+    let path = e._home.path().join("existing-folder");
+    std::fs::create_dir_all(&path).unwrap();
+    std::fs::write(path.join(".gitignore"), "custom-ignore/\n").unwrap();
+    std::fs::write(path.join("LICENSE"), "Custom License\n").unwrap();
+    e.ctrl.send(Action::InitRepo { path: path.clone(), readme: true, gitignore: Some("Rust".into()), license: Some("MIT".into()), publish: None });
+    e.wait("repo opened", |s| s.repo.as_ref().is_some_and(|r| r.paths.workdir.ends_with("existing-folder")));
+    e.idle();
+    assert_eq!(std::fs::read_to_string(path.join(".gitignore")).unwrap(), "custom-ignore/\n");
+    assert_eq!(std::fs::read_to_string(path.join("LICENSE")).unwrap(), "Custom License\n");
+    assert!(path.join("README.md").is_file());
+}
+
+// M-10: UD/DU delete/modify conflicts show as unresolved until the user
+// explicitly chooses Keep or Delete.
+#[test]
+fn delete_modify_conflict_requires_explicit_resolution() {
+    let e = setup(Settings::default());
+    e.git(&["checkout", "-q", "-b", "del"]);
+    e.git(&["rm", "-q", "a.txt"]);
+    e.git(&["commit", "-q", "-m", "delete a"]);
+    e.git(&["checkout", "-q", "main"]);
+    e.write("a.txt", "modified on main\n");
+    e.git(&["commit", "-q", "-am", "modify a"]);
+    let _ = std::process::Command::new("git").current_dir(&e.repo).envs(e.env.iter().cloned()).args(["merge", "del"]).output().unwrap();
+    e.open();
+    e.wait("delete/modify conflict loaded", |s| s.repo.as_ref().and_then(|r| r.conflicts.as_ref()).is_some_and(|c| c.files.iter().any(|f| f.path == "a.txt")));
+    let s = e.ctrl.snapshot();
+    let c = s.repo.as_ref().unwrap().conflicts.as_ref().unwrap();
+    assert_eq!(c.unresolved(), vec!["a.txt"], "UD conflict must remain unresolved until resolved");
+    // MarkResolved is rejected for NeedsSide.
+    e.ctrl.send(Action::MarkResolved { path: "a.txt".into(), resolved: true });
+    e.idle();
+    assert_eq!(e.ctrl.snapshot().repo.as_ref().unwrap().conflicts.as_ref().unwrap().unresolved(), vec!["a.txt"]);
+    // Choosing DeleteFile resolves the conflict and allows ContinueOperation.
+    e.ctrl.send(Action::DeleteFile("a.txt".into()));
+    e.wait("conflict cleared after delete", |s| s.repo.as_ref().and_then(|r| r.conflicts.as_ref()).is_some_and(|c| c.unresolved().is_empty()));
+    e.ctrl.send(Action::ContinueOperation);
+    e.wait("merge finished", |s| s.repo.as_ref().is_some_and(|r| r.conflicts.is_none()));
+    e.idle();
+    assert!(!e.repo.join("a.txt").exists());
+}
+
+// M-11: resolving a conflict by deleting the file and marking it resolved
+// passes that path to `stage_paths` so ContinueOperation succeeds.
+#[test]
+fn continue_stages_deleted_conflict_marked_resolved() {
+    use gh_rustop_state::git::conflict::Resolution;
+    let e = setup(Settings::default());
+    e.git(&["checkout", "-q", "-b", "other"]);
+    e.write("a.txt", "other side\n");
+    e.git(&["commit", "-q", "-am", "other"]);
+    e.git(&["checkout", "-q", "main"]);
+    e.write("a.txt", "main side\n");
+    e.git(&["commit", "-q", "-am", "main"]);
+    let _ = std::process::Command::new("git").current_dir(&e.repo).envs(e.env.iter().cloned()).args(["merge", "other"]).output().unwrap();
+    std::fs::remove_file(e.repo.join("a.txt")).unwrap();
+    e.open();
+    e.wait("deleted conflict loaded", |s| {
+        s.repo.as_ref().and_then(|r| r.conflicts.as_ref()).is_some_and(|c| c.files.iter().any(|f| f.path == "a.txt" && f.resolution == Resolution::Deleted))
+    });
+    e.ctrl.send(Action::MarkResolved { path: "a.txt".into(), resolved: true });
+    e.wait("marked resolved", |s| s.repo.as_ref().and_then(|r| r.conflicts.as_ref()).is_some_and(|c| c.unresolved().is_empty()));
+    e.ctrl.send(Action::ContinueOperation);
+    e.wait("merge completed", |s| s.repo.as_ref().is_some_and(|r| r.conflicts.is_none()));
+    e.idle();
+    assert!(!e.repo.join("a.txt").exists());
+    assert!(e.git(&["ls-files", "-u"]).trim().is_empty());
+}

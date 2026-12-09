@@ -671,9 +671,15 @@ impl Engine {
                 let mut scans = Vec::new();
                 if op.is_some() {
                     for f in status.files.iter().filter(|f| f.conflict.is_some()) {
-                        let res =
-                            conflict::scan_conflicted_file(&runner, &paths.workdir, &f.path).await.unwrap_or(gh_rustop_git::conflict::Resolution::Unresolved);
-                        scans.push((f.path.clone(), res, f.conflict.map(|c| c.is_delete_modify()).unwrap_or(false)));
+                        let delete_modify = f.conflict.is_some_and(|c| c.is_delete_modify());
+                        let res = if delete_modify {
+                            // Delete/modify conflicts have no conflict markers on
+                            // disk, so require picking Keep or Delete explicitly.
+                            gh_rustop_git::conflict::Resolution::NeedsSide
+                        } else {
+                            conflict::scan_conflicted_file(&runner, &paths.workdir, &f.path).await.unwrap_or(gh_rustop_git::conflict::Resolution::Unresolved)
+                        };
+                        scans.push((f.path.clone(), res, delete_modify));
                     }
                 }
                 let other = match &op {
@@ -1167,15 +1173,20 @@ impl Engine {
                 ops::init(&runner, &p2, &branch).await?;
                 let name = p2.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
                 let mut files = Vec::new();
-                if readme && !p2.join("README.md").exists() {
+                let is_absent = |name: &str| matches!(std::fs::symlink_metadata(p2.join(name)), Err(e) if e.kind() == std::io::ErrorKind::NotFound);
+                if readme && is_absent("README.md") {
                     std::fs::write(p2.join("README.md"), format!("# {name}\n"))?;
                     files.push("README.md".to_string());
                 }
-                if let Some(t) = gitignore.as_deref().and_then(crate::templates::gitignore) {
+                if let Some(t) = gitignore.as_deref().and_then(crate::templates::gitignore)
+                    && is_absent(".gitignore")
+                {
                     std::fs::write(p2.join(".gitignore"), t)?;
                     files.push(".gitignore".into());
                 }
-                if let Some(t) = license.as_deref().and_then(|l| crate::templates::license(l, &chrono::Utc::now().format("%Y").to_string())) {
+                if let Some(t) = license.as_deref().and_then(|l| crate::templates::license(l, &chrono::Utc::now().format("%Y").to_string()))
+                    && is_absent("LICENSE")
+                {
                     std::fs::write(p2.join("LICENSE"), t)?;
                     files.push("LICENSE".into());
                 }

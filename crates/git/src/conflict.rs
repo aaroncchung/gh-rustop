@@ -33,7 +33,8 @@ pub enum OperationKind {
         stash_oid: String,
         pop: bool,
     },
-    /// Unmerged entries with no other clue: Abort only (`git reset --merge`).
+    /// Unmerged entries with no other clue: Abort is disabled because
+    /// `git reset --merge` could discard staged work without a backup.
     Unknown,
 }
 
@@ -52,6 +53,10 @@ impl OperationKind {
 
     pub fn supports_skip(&self) -> bool {
         matches!(self, OperationKind::Rebase { .. } | OperationKind::CherryPick { .. })
+    }
+
+    pub fn supports_abort(&self) -> bool {
+        !matches!(self, OperationKind::Unknown)
     }
 }
 
@@ -333,7 +338,9 @@ pub async fn continue_operation(runner: &GitRunner, wd: &Path, op: &OperationKin
                 runner.cmd(wd).args(["reset", "-q"]).pathspecs_stdin(resolved).run().await?;
             }
         }
-        OperationKind::Unknown => {}
+        OperationKind::Unknown => {
+            crate::ops::stage_paths(runner, wd, resolved).await?;
+        }
     }
     Ok(())
 }
@@ -344,7 +351,8 @@ pub async fn abort_operation(runner: &GitRunner, wd: &Path, op: &OperationKind) 
         OperationKind::Rebase { .. } => &["rebase", "--abort"],
         OperationKind::CherryPick { .. } => &["cherry-pick", "--abort"],
         OperationKind::Revert { .. } => &["revert", "--abort"],
-        OperationKind::SquashMerge | OperationKind::StashApply { .. } | OperationKind::Unknown => &["reset", "--merge"],
+        OperationKind::SquashMerge | OperationKind::StashApply { .. } => &["reset", "--merge"],
+        OperationKind::Unknown => return Err(crate::ops::not_supported("Abort isn't available for this conflict state.")),
     };
     runner.cmd(wd).args(args).run().await?;
     Ok(())
@@ -394,5 +402,15 @@ mod tests {
     #[test]
     fn strips_comments() {
         assert_eq!(strip_comments("Squashed commit\n# comment\n\nbody", "#"), "Squashed commit\n\nbody");
+    }
+
+    // V2-14: Unknown conflicts must not support Abort.
+    #[tokio::test]
+    async fn unknown_operation_does_not_support_abort() {
+        assert!(!OperationKind::Unknown.supports_abort());
+        assert!(OperationKind::SquashMerge.supports_abort());
+        let runner = GitRunner::new("missing-test-git");
+        let err = abort_operation(&runner, Path::new("."), &OperationKind::Unknown).await.unwrap_err();
+        assert_eq!(err.kind, GitErrorKind::InvalidArgument);
     }
 }
