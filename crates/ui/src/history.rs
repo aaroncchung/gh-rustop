@@ -257,24 +257,36 @@ impl AppView {
                 .read_with(cx, |v, _| {
                     // The list may have changed since this row was drawn: only
                     // offer neighbours while row `i` is still this commit.
+                    // M-33: Move up/down is disabled during search because
+                    // adjacent search hits skip hidden commits between them.
+                    let searching = v.repo().and_then(|r| r.history.as_ref()).is_some_and(|h| h.search.is_some());
                     let same = v.row_data(i).is_some_and(|r| r.oid == oid);
-                    let prev = if same && i > 0 { v.row_data(i - 1).map(|r| r.oid.to_string()) } else { None };
-                    let next = if same { v.row_data(i + 1).map(|r| r.oid.to_string()) } else { None };
-                    let multi_list: Vec<String> =
-                        v.repo().and_then(|r| r.history.as_ref()).map(|h| h.multi.iter().map(|x| x.to_string()).collect()).unwrap_or_default();
+                    let prev = if same && !searching && i > 0 { v.row_data(i - 1).map(|r| r.oid.to_string()) } else { None };
+                    let next = if same && !searching { v.row_data(i + 1).map(|r| r.oid.to_string()) } else { None };
+                    let multi_list: Vec<String> = v
+                        .repo()
+                        .and_then(|r| r.history.as_ref())
+                        .map(|h| {
+                            let walk_ids = h.walk.ids_range(0..h.walk.known());
+                            order_multi_by_walk(&h.multi, &walk_ids)
+                        })
+                        .unwrap_or_default();
                     let is_github = v.repo().is_some_and(|r| r.is_github);
                     (prev, next, multi_list, is_github)
                 })
                 .unwrap_or_default();
             let mut menu = commit_menu_actions(menu, &view, &o);
             if multi_list.len() >= 2 {
+                // `multi_list` is newest-first: Squash targets the oldest
+                // commit (last), while Cherry-pick applies oldest-first (V2-16).
                 let mut sources = multi_list.clone();
                 let target = sources.pop().unwrap_or_default();
                 menu = menu.item(
                     PopupMenuItem::new(format!("Squash {} commits…", multi_list.len()))
                         .on_click(on_menu(&view, move |v, w, cx| v.open_modal(Modal::Squash { target: target.clone(), sources: sources.clone() }, w, cx))),
                 );
-                let picks = multi_list.clone();
+                let mut picks = multi_list.clone();
+                picks.reverse();
                 menu = menu.item(
                     PopupMenuItem::new(format!("Cherry-pick {} commits onto…", picks.len()))
                         .on_click(on_menu(&view, move |v, w, cx| v.open_modal(Modal::CherryPickTo { oids: picks.clone() }, w, cx))),
@@ -498,6 +510,21 @@ pub(crate) enum EndStep {
     Jump,
 }
 
+/// Orders multi-selected commit OIDs by their walk position (newest-first,
+/// deduplicated) rather than click order (V2-16).
+pub(crate) fn order_multi_by_walk(multi: &[ObjectId], walk_ids: &[ObjectId]) -> Vec<String> {
+    let mut ranked: Vec<(usize, ObjectId)> = Vec::with_capacity(multi.len());
+    for oid in multi {
+        if ranked.iter().any(|(_, existing)| existing == oid) {
+            continue;
+        }
+        let pos = walk_ids.iter().position(|id| id == oid).unwrap_or(usize::MAX);
+        ranked.push((pos, *oid));
+    }
+    ranked.sort_by_key(|(pos, _)| *pos);
+    ranked.into_iter().map(|(_, oid)| oid.to_string()).collect()
+}
+
 /// R-118: `End` stays pending until the walk is done *and* the last row is
 /// loaded, so one press both scrolls to the bottom and selects the last
 /// commit. `pending` is (generation, last page already requested).
@@ -537,5 +564,21 @@ mod tests {
         assert_eq!(end_step((1, true), seen(2, true, true)), EndStep::Forget);
         assert_eq!(end_step((1, false), Some(EndSeen { generation: 1, searching: true, walked: true, last_row_loaded: true })), EndStep::Forget);
         assert_eq!(end_step((1, false), None), EndStep::Forget);
+    }
+
+    // V2-16: multi-selected commits sort by walk index (newest-first)
+    // regardless of click order, so Squash targets the oldest commit and
+    // reversing gives oldest-first for Cherry-pick.
+    #[::core::prelude::v1::test]
+    fn order_multi_by_walk_ignores_click_order() {
+        let id = |hex: &str| ObjectId::from_hex(hex.as_bytes()).unwrap();
+        let c1 = id("1111111111111111111111111111111111111111"); // newest
+        let c2 = id("2222222222222222222222222222222222222222");
+        let c3 = id("3333333333333333333333333333333333333333"); // oldest
+        let walk = [c1, c2, c3];
+        let expected = vec![c1.to_string(), c2.to_string(), c3.to_string()];
+        assert_eq!(order_multi_by_walk(&[c3, c1, c2], &walk), expected);
+        assert_eq!(order_multi_by_walk(&[c3, c2, c1], &walk), expected);
+        assert_eq!(order_multi_by_walk(&[c2, c2, c3, c1], &walk), expected);
     }
 }

@@ -245,7 +245,6 @@ impl Controller {
                 dirs: cfg.dirs,
                 next_id: 1,
                 pending_helpers: HashMap::new(),
-                prompt_repo: None,
                 prompt_queue: VecDeque::new(),
                 watcher: None,
                 refresh_scheduled: false,
@@ -432,7 +431,6 @@ pub(crate) struct Engine {
     pub dirs: AppDirs,
     pub next_id: u64,
     pending_helpers: HashMap<u64, std::sync::mpsc::Sender<HelperResponse>>,
-    pub prompt_repo: Option<RepoId>,
     pub prompt_queue: VecDeque<(Prompt, Option<RepoId>)>,
     pub watcher: Option<crate::watch::RepoWatcher>,
     pub refresh_scheduled: bool,
@@ -1180,7 +1178,11 @@ impl Engine {
             RestoreDiscard(id) => self.restore_discard(id),
 
             ForPrompt { prompt_id, repo_id, action } => {
-                let repo_ok = repo_id.is_none_or(|id| self.state.selected == Some(id) && self.is_current(id));
+                // V2-7: check the prompt's own repo scope rather than assuming
+                // `state.selected` is currently open (global/link prompts must
+                // remain answerable while a missing repo is selected).
+                let repo_ok =
+                    repo_id == self.state.prompt_repo && self.state.prompt_repo.is_none_or(|id| self.state.selected == Some(id) && self.is_current(id));
                 if self.state.prompt_id == prompt_id && repo_ok {
                     self.handle(*action);
                 } else {
@@ -1216,14 +1218,14 @@ impl Engine {
             return;
         } else if incoming_helper {
             if let Some(prev) = self.state.prompt.take() {
-                let prev_repo = self.prompt_repo.take();
+                let prev_repo = self.state.prompt_repo.take();
                 self.prompt_queue.push_front((prev, prev_repo));
             }
             self.state.prompt = Some(prompt);
-            self.prompt_repo = repo_id;
+            self.state.prompt_repo = repo_id;
         } else {
             self.state.prompt = Some(prompt);
-            self.prompt_repo = repo_id;
+            self.state.prompt_repo = repo_id;
         }
         self.state.prompt_id = self.id();
     }
@@ -1236,7 +1238,7 @@ impl Engine {
 
     pub fn take_prompt(&mut self) -> Option<(Prompt, Option<RepoId>)> {
         let prompt = self.state.prompt.take()?;
-        let repo_id = self.prompt_repo.take();
+        let repo_id = self.state.prompt_repo.take();
         self.promote_queued_prompt();
         // Whatever shows next (or nothing) is a new prompt (R-159).
         self.state.prompt_id = self.id();
@@ -1247,21 +1249,21 @@ impl Engine {
         if let Some(idx) = self.prompt_queue.iter().position(|(p, _)| Self::is_helper_prompt(p)) {
             if let Some((prompt, repo_id)) = self.prompt_queue.remove(idx) {
                 self.state.prompt = Some(prompt);
-                self.prompt_repo = repo_id;
+                self.state.prompt_repo = repo_id;
             }
             return;
         }
         while let Some((prompt, repo_id)) = self.prompt_queue.pop_front() {
             if repo_id.is_none() || repo_id == self.state.selected {
                 self.state.prompt = Some(prompt);
-                self.prompt_repo = repo_id;
+                self.state.prompt_repo = repo_id;
                 break;
             }
         }
     }
 
     pub fn discard_stale_prompt(&mut self) -> bool {
-        if self.prompt_repo.is_some_and(|id| !self.is_current(id)) {
+        if self.state.prompt_repo.is_some_and(|id| !self.is_current(id)) {
             self.take_prompt();
             return true;
         }

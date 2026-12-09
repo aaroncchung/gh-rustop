@@ -495,7 +495,7 @@ impl Engine {
         self.fetch_after_refs = None;
         self.cancel_history_background();
         self.prompt_queue.retain(|(_, repo_id)| repo_id.is_none());
-        if self.prompt_repo.is_some() {
+        if self.state.prompt_repo.is_some() {
             self.take_prompt();
         }
         self.clear_repo_feedback();
@@ -913,20 +913,27 @@ impl Engine {
         r.remotes = Arc::new(snap.remotes);
         r.stashes = Arc::new(stashes);
         let labels = Arc::new(snap.labels);
-        if let Some(g) = r.graph.as_mut() {
-            g.stale |= head_changed || *g.labels != *labels;
-        }
         if labels_changed || head_changed {
             r.graph_error = None;
         }
         if let Some(h) = r.history.as_mut() {
-            h.labels = labels;
+            h.labels = labels.clone();
         }
         let id = r.id;
         let unpushed_dirty = labels_changed || head_changed;
         let def_branch = self.default_branch();
         if let Some(r) = self.state.repo.as_deref_mut() {
             r.default_branch = def_branch;
+            // M-32: compare against labels filtered with the graph's own
+            // options so an active filter (e.g. tags/remotes off or Current
+            // only) doesn't trigger a rebuild from chunk 0 on every refresh.
+            if let Some(options) = r.graph.as_ref().map(|g| g.options) {
+                let keep = options.current_only.then(|| r.graph_current_names());
+                let filtered = crate::graph::filter_labels(&labels, options, keep.as_deref());
+                if let Some(g) = r.graph.as_mut() {
+                    g.stale |= head_changed || *g.labels != filtered;
+                }
+            }
         }
         if remotes_changed {
             let _ = store.update_repo_remotes(id, group.as_deref(), &keys);

@@ -220,11 +220,13 @@ pub struct GraphWalk {
 }
 
 impl GraphWalk {
-    /// Starts a walk from `tips` (duplicates are ignored). With a
-    /// commit-graph the order is topological, otherwise commit-date order.
+    /// Starts a walk from `tips` (duplicates and non-commit objects are
+    /// ignored). With a commit-graph the order is topological, otherwise
+    /// commit-date order.
     pub fn start(paths: &RepoPaths, mut tips: Vec<ObjectId>) -> Result<Arc<Self>, GitError> {
+        let repo = paths.open_gix()?;
         let mut seen = HashSet::new();
-        tips.retain(|t| seen.insert(*t));
+        tips.retain(|t| seen.insert(*t) && repo.find_commit(*t).is_ok());
         let walk = HistoryWalk::start(paths, tips)?;
         Ok(Arc::new(Self { paths: paths.clone(), walk, layout: Mutex::new(Layout::default()) }))
     }

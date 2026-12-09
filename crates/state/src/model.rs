@@ -729,6 +729,9 @@ pub struct AppState {
     /// Changes whenever `prompt` is shown, replaced or cleared, so an answer
     /// meant for one prompt never reaches the next (R-159).
     pub prompt_id: u64,
+    /// Repo that owns the current prompt, or `None` for global/link/helper
+    /// prompts (V2-7).
+    pub prompt_repo: Option<RepoId>,
     pub clone: Option<CloneState>,
     pub focused: bool,
     pub update: UpdateState,
@@ -758,6 +761,7 @@ impl AppState {
             notices: Vec::new(),
             prompt: None,
             prompt_id: 0,
+            prompt_repo: None,
             clone: None,
             focused: true,
             update: UpdateState::default(),
