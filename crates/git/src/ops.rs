@@ -610,7 +610,8 @@ pub struct StashEntry {
 }
 
 pub async fn stash_list(runner: &GitRunner, wd: &Path) -> Result<Vec<StashEntry>, GitError> {
-    let out = runner.cmd(wd).args(["log", "-g", "--format=%H%x1f%gd%x1f%gs%x1f%ct%x1e", "refs/stash", "--"]).ok_codes(&[0, 128]).run().await?;
+    let out =
+        runner.cmd(wd).args(["log", "-g", "--no-show-signature", "--format=%H%x1f%gd%x1f%gs%x1f%ct%x1e", "refs/stash", "--"]).ok_codes(&[0, 128]).run().await?;
     if out.exit_code != 0 {
         return Ok(Vec::new());
     }

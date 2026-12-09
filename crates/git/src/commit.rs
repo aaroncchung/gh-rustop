@@ -527,7 +527,7 @@ fn summary_abbrev(stdout: &str) -> Option<&str> {
 /// when exactly one commit matches.
 async fn commit_from_abbrev(runner: &GitRunner, paths: &RepoPaths, abbrev: &str, head_now: Option<&str>) -> Result<Option<String>, GitError> {
     let abbrev = abbrev.to_ascii_lowercase();
-    let out = runner.cmd(&paths.workdir).args(["log", "-g", "-n", "16", "--format=%H", "HEAD", "--"]).ok_codes(&[0, 128]).run().await?;
+    let out = runner.cmd(&paths.workdir).args(["log", "-g", "-n", "16", "--no-show-signature", "--format=%H", "HEAD", "--"]).ok_codes(&[0, 128]).run().await?;
     let mut candidates: Vec<String> = if out.exit_code == 0 {
         out.stdout_str().lines().map(|l| l.trim().to_string()).collect()
     } else {
@@ -558,7 +558,10 @@ async fn commit_from_abbrev(runner: &GitRunner, paths: &RepoPaths, abbrev: &str,
 async fn landed_on(runner: &GitRunner, wd: &Path, before: &Option<String>, after: &Option<String>, ours: &str) -> Option<String> {
     let last_entry_is_ours = |r: Option<String>| async move {
         let Some(r) = r else { return false };
-        let Ok(out) = runner.cmd(wd).args(["log", "-g", "-n", "1", "--format=%H %gs"]).arg(&r).arg("--").ok_codes(&[0, 128]).run().await else { return false };
+        let Ok(out) = runner.cmd(wd).args(["log", "-g", "-n", "1", "--no-show-signature", "--format=%H %gs"]).arg(&r).arg("--").ok_codes(&[0, 128]).run().await
+        else {
+            return false;
+        };
         out.exit_code == 0 && out.stdout_str().trim().strip_prefix(ours).is_some_and(|rest| rest.starts_with(" commit"))
     };
     if after.is_some() && last_entry_is_ours(after.clone()).await && !last_entry_is_ours(before.clone()).await { after.clone() } else { before.clone() }
@@ -568,7 +571,7 @@ async fn landed_on(runner: &GitRunner, wd: &Path, before: &Option<String>, after
 /// own entry, read in one `git log -g` so another write can't slip in
 /// between (R-48). Entries above it (a post-commit hook's) are skipped.
 async fn amend_replaced(runner: &GitRunner, workdir: &Path, new_head: &str) -> Result<Option<String>, GitError> {
-    let out = runner.cmd(workdir).args(["log", "-g", "-n", "16", "--format=%H", "HEAD", "--"]).ok_codes(&[0, 128]).run().await?;
+    let out = runner.cmd(workdir).args(["log", "-g", "-n", "16", "--no-show-signature", "--format=%H", "HEAD", "--"]).ok_codes(&[0, 128]).run().await?;
     if out.exit_code != 0 {
         return Ok(None);
     }
@@ -863,7 +866,7 @@ pub async fn plan_undo(runner: &GitRunner, paths: &RepoPaths, expected_oid: &str
         }
         _ => return Err(GitError::new(GitErrorKind::InvalidArgument, "Merge commits can't be undone this way.")),
     };
-    let message = runner.cmd(wd).args(["log", "-1", "--format=%B", &head]).run().await?.stdout_str().trim_end().to_string();
+    let message = runner.cmd(wd).args(["log", "-1", "--no-show-signature", "--format=%B", &head]).run().await?.stdout_str().trim_end().to_string();
     let base = match &parent {
         Some(p) => p.clone(),
         None => empty_tree(runner, wd).await?,
