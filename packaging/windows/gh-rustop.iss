@@ -32,6 +32,9 @@ ArchitecturesInstallIn64BitMode=x64compatible
 UninstallDisplayIcon={app}\gh-rustop.exe
 CloseApplications=yes
 RestartApplications=no
+; Never replay a previously opted-in `urlscheme` task during silent updates
+; after the user disabled link handling in Settings (V2-19).
+UsePreviousTasks=no
 
 [Tasks]
 ; Strictly opt-in (`unchecked`) so neither interactive nor silent installs

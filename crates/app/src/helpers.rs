@@ -180,7 +180,7 @@ const AUTO_CANDIDATES: &str = "#;@!$%^&|:";
 fn auto_comment(template: &str) -> String {
     let lines: Vec<&str> = template.lines().collect();
     for c in AUTO_CANDIDATES.chars() {
-        if lines.iter().any(|l| l.strip_prefix(c).is_some_and(|rest| rest.trim() == "------------------------ >8 ------------------------")) {
+        if lines.iter().any(|l| l.strip_prefix(c).is_some_and(|rest| rest.trim() == gh_rustop_git::conflict::SCISSORS_LINE)) {
             return c.to_string();
         }
         let start = lines.iter().rposition(|l| !(l.trim().is_empty() || l.starts_with(c))).map_or(0, |i| i + 1);
@@ -319,6 +319,7 @@ mod tests {
         // `commit -v`: the diff below the scissors line isn't comments.
         let verbose = "#1 fix\n\n; Please enter the commit message for your changes. Lines starting\n; with ';' will be ignored.\n; ------------------------ >8 ------------------------\n; Do not modify or remove the line above.\ndiff --git a/x b/x\n+#y\n";
         assert_eq!(auto_comment(verbose), ";");
+        assert_eq!(gh_rustop_git::conflict::strip_comments(verbose, ";"), "#1 fix");
     }
 
     // R-56: Git 2.43 and 2.44 ignore `core.commentString`.

@@ -9,6 +9,7 @@ use futures::StreamExt;
 use gh_rustop_state::store::settings::DiffLayout;
 use gh_rustop_state::*;
 use gh_rustop_state::{Action, Tab};
+use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::input::{InputEvent, InputState};
 use gpui_component::spinner::Spinner;
@@ -538,90 +539,154 @@ impl AppView {
 
     // ------------------------------------------------------------ actions
 
+    fn overlay_open(&self) -> bool {
+        self.overlay() != crate::dialogs::Overlay::None
+    }
+
     fn on_show_changes(&mut self, _: &ShowChanges, _: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay_open() {
+            return;
+        }
         self.select_panel(Panel::Changes, cx);
     }
     fn on_show_history(&mut self, _: &ShowHistory, _: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay_open() {
+            return;
+        }
         self.select_panel(Panel::History, cx);
     }
     fn on_show_prs(&mut self, _: &ShowPullRequests, _: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay_open() {
+            return;
+        }
         self.select_panel(Panel::PullRequests, cx);
     }
     fn on_show_branches(&mut self, _: &ShowBranches, _: &mut Window, cx: &mut Context<Self>) {
-        if self.repo().is_some() {
+        if !self.overlay_open() && self.repo().is_some() {
             self.select_panel(Panel::Branches, cx);
         }
     }
     fn on_show_graph(&mut self, _: &ShowGraph, _: &mut Window, cx: &mut Context<Self>) {
-        if self.repo().is_some() {
+        if !self.overlay_open() && self.repo().is_some() {
             self.select_panel(Panel::Graph, cx);
         }
     }
     fn on_show_stashes(&mut self, _: &ShowStashes, _: &mut Window, cx: &mut Context<Self>) {
-        if self.repo().is_some() {
+        if !self.overlay_open() && self.repo().is_some() {
             self.select_panel(Panel::Stashes, cx);
         }
     }
     fn on_switch_repo(&mut self, _: &SwitchRepository, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay_open() {
+            return;
+        }
         self.open_modal(Modal::RepoSwitcher, window, cx);
     }
     fn on_branch_picker(&mut self, _: &BranchPicker, window: &mut Window, cx: &mut Context<Self>) {
-        if self.repo().is_some() {
+        if !self.overlay_open() && self.repo().is_some() {
             self.open_modal(Modal::Branches(crate::dialogs::BranchMode::Switch), window, cx);
         }
     }
     fn on_new_branch(&mut self, _: &NewBranch, window: &mut Window, cx: &mut Context<Self>) {
-        if self.repo().is_some() {
+        if !self.overlay_open() && self.repo().is_some() {
             self.open_modal(Modal::CreateBranch { start: None }, window, cx);
         }
     }
     fn on_commit(&mut self, _: &Commit, _: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay_open() {
+            return;
+        }
         self.do_commit(cx);
     }
     fn on_push(&mut self, _: &Push, _: &mut Window, _: &mut Context<Self>) {
+        if self.overlay_open() {
+            return;
+        }
         self.send(Action::Push);
     }
     fn on_pull(&mut self, _: &Pull, _: &mut Window, _: &mut Context<Self>) {
+        if self.overlay_open() {
+            return;
+        }
         self.send(Action::Pull);
     }
     fn on_fetch(&mut self, _: &Fetch, _: &mut Window, _: &mut Context<Self>) {
+        if self.overlay_open() {
+            return;
+        }
         self.send(Action::Fetch);
     }
     fn on_palette(&mut self, _: &CommandPalette, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay_open() {
+            return;
+        }
         self.open_modal(Modal::Palette, window, cx);
     }
     fn on_open_url(&mut self, _: &OpenFromUrl, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay_open() {
+            return;
+        }
         self.open_modal(Modal::OpenUrl, window, cx);
     }
     fn on_open_editor(&mut self, _: &OpenInEditor, _: &mut Window, _: &mut Context<Self>) {
+        if self.overlay_open() {
+            return;
+        }
         self.send(Action::OpenInEditor(None));
     }
     fn on_open_terminal(&mut self, _: &OpenInTerminal, _: &mut Window, _: &mut Context<Self>) {
+        if self.overlay_open() {
+            return;
+        }
         self.send(Action::OpenInTerminal);
     }
     fn on_show_files(&mut self, _: &ShowInFileManager, _: &mut Window, _: &mut Context<Self>) {
+        if self.overlay_open() {
+            return;
+        }
         self.send(Action::ShowInFileManager(None));
     }
     fn on_toggle_layout(&mut self, _: &ToggleDiffLayout, _: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay_open() {
+            return;
+        }
         self.diff_split = !self.diff_split;
         cx.notify();
     }
     fn on_settings(&mut self, _: &OpenSettings, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay_open() {
+            return;
+        }
         self.open_modal(Modal::Settings, window, cx);
     }
     fn on_add_local(&mut self, _: &AddLocalRepository, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay_open() {
+            return;
+        }
         self.pick_folder(window, cx, "Add repository", |v, p, _, _| v.send(Action::AddLocalRepo(p)));
     }
     fn on_clone(&mut self, _: &CloneRepository, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay_open() {
+            return;
+        }
         self.open_modal(Modal::Clone, window, cx);
     }
     fn on_new_repo(&mut self, _: &NewRepository, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay_open() {
+            return;
+        }
         self.open_modal(Modal::CreateRepo, window, cx);
     }
     fn on_stash_all(&mut self, _: &StashAllChanges, _: &mut Window, _: &mut Context<Self>) {
+        if self.overlay_open() {
+            return;
+        }
         self.send(Action::StashAll);
     }
     fn on_undo_commit(&mut self, _: &UndoLastCommit, _: &mut Window, _: &mut Context<Self>) {
+        if self.overlay_open() {
+            return;
+        }
         if let Some(r) = self.repo() {
             // R-87: Ctrl-Z does nothing once HEAD has moved.
             if let Some(UndoBanner::Commit { oid, branch, moved: false, .. }) = &r.undo {
@@ -631,6 +696,9 @@ impl AppView {
         }
     }
     fn on_toggle_sidebar(&mut self, _: &ToggleSidebar, _: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay_open() {
+            return;
+        }
         self.sidebar_open = !self.sidebar_open;
         cx.notify();
     }
@@ -650,25 +718,41 @@ impl AppView {
         self.move_selection(-1, window, cx);
     }
     fn on_select_first(&mut self, _: &SelectFirst, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay_open() {
+            return;
+        }
         self.move_selection(i64::MIN, window, cx);
     }
     fn on_select_last(&mut self, _: &SelectLast, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay_open() {
+            return;
+        }
         self.move_selection(i64::MAX, window, cx);
     }
     fn on_toggle_selection(&mut self, _: &ToggleSelection, _: &mut Window, _: &mut Context<Self>) {
+        if self.overlay_open() {
+            return;
+        }
         self.toggle_selected_file();
     }
     fn on_focus_diff(&mut self, _: &FocusDiff, window: &mut Window, cx: &mut Context<Self>) {
+        if self.overlay_open() {
+            return;
+        }
         self.focus_diff(window, cx);
     }
 
     /// Arrow keys: modal list, history list or changes list.
     pub fn move_selection(&mut self, delta: i64, window: &mut Window, cx: &mut Context<Self>) {
-        if !matches!(self.modal, Modal::None) {
-            if crate::picker::is_picker(&self.modal) {
-                self.picker_move(delta, cx);
+        match self.overlay() {
+            crate::dialogs::Overlay::Modal => {
+                if crate::picker::is_picker(&self.modal) {
+                    self.picker_move(delta, cx);
+                }
+                return;
             }
-            return;
+            crate::dialogs::Overlay::Prompt | crate::dialogs::Overlay::Clone => return,
+            crate::dialogs::Overlay::None => {}
         }
         match self.panel() {
             Panel::Changes => self.move_changes_selection(delta),
@@ -763,8 +847,11 @@ impl Render for AppView {
         let shown = self.panel();
         let side = self.sidebar_open.then_some(shown);
         // Changes shows its file list and a diff only while there are files.
+        // M-29: Graph renders its commit list and diff in the main pane (so
+        // `list_focus` stays valid even with the Graph sidebar collapsed).
         let has_files = self.repo().is_some_and(|r| !r.status.files.is_empty());
-        let has_diff = shown == Panel::History || shown == Panel::Changes && has_files;
+        let has_diff = matches!(shown, Panel::History | Panel::Graph) || (shown == Panel::Changes && has_files);
+        let has_list = shown == Panel::Graph || (side.is_some() && has_diff);
         let hidden_input_focused = [
             (&self.branch_filter, Panel::Branches),
             (&self.history_search, Panel::History),
@@ -773,7 +860,7 @@ impl Render for AppView {
         ]
         .into_iter()
         .any(|(input, shown_in)| side != Some(shown_in) && input.read(cx).focus_handle(cx).is_focused(window));
-        let hidden_list_focused = (!has_diff || side.is_none()) && self.list_focus.is_focused(window);
+        let hidden_list_focused = !has_list && self.list_focus.is_focused(window);
         if hidden_input_focused || hidden_list_focused || (!has_diff && self.diff_focus.is_focused(window)) {
             self.focus.focus(window);
         }
@@ -789,10 +876,13 @@ impl Render for AppView {
         } else {
             self.render_workspace(window, cx)
         };
+        let overlay_open = self.overlay_open();
         let modal = self.render_modal_layer(window, cx);
         let root = v_flex()
             .id("app")
-            .key_context(CTX_APP)
+            // M-27: suppress global workspace shortcuts while a modal, prompt,
+            // or clone overlay is open.
+            .when(!overlay_open, |el| el.key_context(CTX_APP))
             .size_full()
             .bg(p.s0)
             .text_color(p.fg)

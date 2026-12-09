@@ -178,6 +178,18 @@ pub fn create_branch_action(name: String, start: Option<String>, offers_default:
     }
 }
 
+/// The Enter-key action for `Prompt::SwitchWithChanges`, matching the primary
+/// "Bring them to …" button (V2-15).
+fn prompt_confirm_switch(target: SwitchTarget) -> Action {
+    Action::SwitchTo { target, bring_changes: true }
+}
+
+/// The Enter-key action for `Prompt::PullDiverged`, matching the primary
+/// "Rebase" button (V2-15).
+fn prompt_confirm_pull_diverged(remember: bool) -> Action {
+    Action::PullWith { rebase: true, remember }
+}
+
 /// Name and email shown in Settings: the repo's own values over the global
 /// ones (R-120).
 pub fn identity_fields(id: &GitIdentity) -> (String, String) {
@@ -364,10 +376,11 @@ impl AppView {
         cx.notify();
     }
 
-    /// Sends the answer to the prompt on screen, bound to that prompt and the
-    /// selected repo: dropped if either changed before it arrives (R-159).
+    /// Sends the answer to the prompt on screen, bound to that prompt and its
+    /// own repo scope (`None` for global/link/helper prompts): dropped if either
+    /// changed before it arrives (R-159, V2-7).
     pub(crate) fn send_prompt(&self, action: Action) {
-        self.send(Action::ForPrompt { prompt_id: self.state.prompt_id, repo_id: self.state.selected, action: Box::new(action) });
+        self.send(Action::ForPrompt { prompt_id: self.state.prompt_id, repo_id: self.state.prompt_repo, action: Box::new(action) });
     }
 
     /// Sends an action from a repo-scoped modal, bound to the repo the modal
@@ -769,8 +782,8 @@ impl AppView {
             Prompt::ForcePush { branch, local_oid, remote, remote_branch, upstream_oid, push_urls, .. } => {
                 self.send_prompt(Action::ForcePush { branch, local_oid, remote, remote_branch, upstream_oid, push_urls })
             }
-            Prompt::SwitchWithChanges { target, .. } => self.send_prompt(Action::SwitchTo { target, bring_changes: false }),
-            Prompt::PullDiverged => self.send_prompt(Action::PullWith { rebase: false, remember: self.flag }),
+            Prompt::SwitchWithChanges { target, .. } => self.send_prompt(prompt_confirm_switch(target)),
+            Prompt::PullDiverged => self.send_prompt(prompt_confirm_pull_diverged(self.flag)),
             Prompt::CloneForLink { request, dest } => {
                 // Clone first: dismissing changes the prompt id, which would
                 // drop a second answer.
@@ -2459,5 +2472,16 @@ mod tests {
         assert_eq!(scoped_action(Some(1), Some(2), a.clone()), None);
         assert_eq!(scoped_action(Some(1), None, a.clone()), None);
         assert_eq!(scoped_action(None, Some(1), a), None);
+    }
+
+    // V2-15: Enter matches the primary button on SwitchWithChanges and PullDiverged.
+    #[::core::prelude::v1::test]
+    fn prompt_enter_matches_primary_button() {
+        assert_eq!(
+            prompt_confirm_switch(SwitchTarget::Branch("feature".into())),
+            Action::SwitchTo { target: SwitchTarget::Branch("feature".into()), bring_changes: true }
+        );
+        assert_eq!(prompt_confirm_pull_diverged(true), Action::PullWith { rebase: true, remember: true });
+        assert_eq!(prompt_confirm_pull_diverged(false), Action::PullWith { rebase: true, remember: false });
     }
 }
