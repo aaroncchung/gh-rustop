@@ -104,12 +104,14 @@ impl Engine {
             self.error_text("Some files still have conflicts", &unresolved.join("\n"), None);
             return;
         }
-        // Stage files that no longer contain markers (or were marked by hand).
+        // Stage files that no longer contain markers (or were marked by hand,
+        // including deleted files: `stage_paths` runs `git add --all`).
         let resolved: Vec<String> = c
             .files
             .iter()
-            .filter(|f| f.resolution != Resolution::Deleted || f.marked_resolved)
-            .filter(|f| r.paths.workdir.join(&f.path).exists())
+            .filter(|f| {
+                (f.resolution == Resolution::Deleted && f.marked_resolved) || (f.resolution != Resolution::Deleted && r.paths.workdir.join(&f.path).exists())
+            })
             .map(|f| f.path.clone())
             .collect();
         let op = c.op.clone();
@@ -182,6 +184,9 @@ impl Engine {
 
     pub fn abort_operation(&mut self) {
         let Some(c) = self.repo().and_then(|r| r.conflicts.clone()) else { return };
+        if !c.op.supports_abort() {
+            return;
+        }
         let op = c.op.clone();
         let expected_fp = c.fingerprint.clone();
         let untracked = self.repo().map(|r| stash_untracked(&self.store, r.id)).unwrap_or_default();

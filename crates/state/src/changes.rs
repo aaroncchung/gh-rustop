@@ -581,8 +581,9 @@ impl Engine {
             return;
         }
         let has_head = r.head.as_ref().map(|h| !h.is_unborn()).unwrap_or(false);
+        let worktree_paths = discard_worktree_backup_paths(&files);
         if backup {
-            let bytes: u64 = files.iter().map(|f| std::fs::symlink_metadata(r.paths.workdir.join(&f.path)).map(|m| m.len()).unwrap_or(0)).sum();
+            let bytes: u64 = worktree_paths.iter().map(|p| std::fs::symlink_metadata(r.paths.workdir.join(p)).map(|m| m.len()).unwrap_or(0)).sum();
             if bytes > DISCARD_BACKUP_LIMIT {
                 self.set_prompt(Prompt::DiscardWithoutBackup { paths, bytes }, Some(r.id));
                 return;
@@ -596,7 +597,6 @@ impl Engine {
             move |ctx| async move {
                 if backup {
                     ops::check_discard_files(ctx.wd(), &files, has_head)?;
-                    let worktree_paths: Vec<_> = files.iter().map(|f| f.path.clone()).collect();
                     let index_paths: Vec<_> = files.iter().filter(|f| f.staged && f.kind != ChangeKind::Untracked).map(|f| f.path.clone()).collect();
                     backup_files(&ctx, &dest, &worktree_paths, &index_paths).await?;
                 }
@@ -1147,6 +1147,26 @@ fn reset_stale_line_selections(selection: &mut HashMap<String, FileSel>, stale: 
             selection.insert(path, FileSel::All);
         }
     }
+}
+
+/// Working-tree paths that `ops::discard_files` will delete or overwrite:
+/// every discarded file plus `old_path` of a rename (which `git checkout HEAD`
+/// restores over any recreated file at the old name).
+fn discard_worktree_backup_paths(files: &[FileChange]) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(files.len());
+    for f in files {
+        if seen.insert(f.path.as_str()) {
+            out.push(f.path.clone());
+        }
+        if f.kind == ChangeKind::Renamed
+            && let Some(old) = &f.old_path
+            && seen.insert(old.as_str())
+        {
+            out.push(old.clone());
+        }
+    }
+    out
 }
 
 async fn backup_files(ctx: &OpCtx, root: &Path, files: &[String], index_paths: &[String]) -> Result<(), GitError> {

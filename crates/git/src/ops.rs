@@ -1057,7 +1057,14 @@ pub async fn apply_reverse(runner: &GitRunner, wd: &Path, patch: Vec<u8>) -> Res
 /// Appends a pattern to the repo's `.gitignore` (F2 "ignore file").
 pub fn append_gitignore(wd: &Path, pattern: &str) -> std::io::Result<()> {
     let path = wd.join(".gitignore");
-    let mut content = std::fs::read_to_string(&path).unwrap_or_default();
+    let mut content = match std::fs::read_to_string(&path) {
+        Ok(s) => s,
+        Err(err) if err.kind() == ErrorKind::NotFound => String::new(),
+        Err(err) if err.kind() == ErrorKind::InvalidData => {
+            return Err(std::io::Error::new(ErrorKind::InvalidData, ".gitignore isn't UTF-8; edit it directly so its contents aren't lost."));
+        }
+        Err(err) => return Err(err),
+    };
     if content.lines().any(|l| l.trim() == pattern) {
         return Ok(());
     }
@@ -1197,5 +1204,18 @@ mod tests {
     fn gitignore_escaping() {
         assert_eq!(gitignore_pattern_for_path("a[1].txt"), "/a\\[1\\].txt");
         assert_eq!(gitignore_pattern_for_path("dir/#x"), "/dir/\\#x");
+    }
+
+    // V2-13: a non-UTF-8 `.gitignore` (e.g. PowerShell UTF-16) must not be
+    // treated as empty and overwritten.
+    #[test]
+    fn append_gitignore_preserves_non_utf8_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join(".gitignore");
+        let utf16_bom: Vec<u8> = vec![0xFF, 0xFE, b't', 0, b'm', 0, b'p', 0, b'\n', 0];
+        std::fs::write(&path, &utf16_bom).unwrap();
+        let err = append_gitignore(dir.path(), "/secret.env").unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::InvalidData);
+        assert_eq!(std::fs::read(&path).unwrap(), utf16_bom);
     }
 }

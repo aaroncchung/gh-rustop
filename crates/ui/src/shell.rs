@@ -778,13 +778,15 @@ impl AppView {
             .when(c.op.supports_skip(), |el| {
                 el.child(Button::new("op-skip").xsmall().label("Skip").on_click(cx.listener(|this, _, _, _| this.send(Action::SkipOperation))))
             })
-            .child(
-                Button::new("op-abort")
-                    .xsmall()
-                    .danger()
-                    .label("Abort")
-                    .on_click(cx.listener(|this, _, window, cx| this.open_modal(Modal::ConfirmAbort, window, cx))),
-            )
+            .when(c.op.supports_abort(), |el| {
+                el.child(
+                    Button::new("op-abort")
+                        .xsmall()
+                        .danger()
+                        .label("Abort")
+                        .on_click(cx.listener(|this, _, window, cx| this.open_modal(Modal::ConfirmAbort, window, cx))),
+                )
+            })
             .child(
                 Button::new("op-continue")
                     .xsmall()
