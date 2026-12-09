@@ -1498,3 +1498,30 @@ async fn submodule_diff_ignores_diff_submodule_log() {
     assert!(matches!(&files[1].content, diff::DiffContent::Submodule { new: Some(n), .. } if *n == bumped));
     assert_eq!(change_lines(&files[2]), vec![(LineKind::Delete, "z".into()), (LineKind::Add, "Z".into())]);
 }
+
+// M-3: `log.showSignature=true` does not break parsed `git log` output for
+// amend backup tracking, Undo, or stash listing.
+#[tokio::test]
+async fn log_show_signature_does_not_break_amend_undo_or_stash_list() {
+    let f = Fixture::new().await;
+    f.write("a.txt", "first\n");
+    f.commit_all("first").await;
+    f.git(&["config", "log.showSignature", "true"]).await;
+    // Also test a signed commit if GPG isn't configured by testing with
+    // `log.showSignature=true` directly on commit, amend, undo, and stash_list.
+    f.write("a.txt", "second\n");
+    let created = commit::create_commit(&f.runner, &f.paths, &req(vec![all("a.txt")], "second")).await.unwrap();
+    assert_eq!(created.new_head, f.head().await);
+    f.write("a.txt", "amended\n");
+    let mut amend_req = req(vec![all("a.txt")], "second amended");
+    amend_req.amend = true;
+    let amended = commit::create_commit(&f.runner, &f.paths, &amend_req).await.unwrap();
+    assert_eq!(amended.old_head.as_deref(), Some(created.new_head.as_str()));
+    let undone = commit::undo_last_commit(&f.runner, &f.paths, &amended.new_head, Some("refs/heads/main")).await.unwrap();
+    assert_eq!(undone.message, "second amended");
+    f.write("a.txt", "stashed\n");
+    f.git(&["stash", "push", "-q", "-m", "my stash"]).await;
+    let stashes = gh_rustop_git::ops::stash_list(&f.runner, f.wd()).await.unwrap();
+    assert_eq!(stashes.len(), 1);
+    assert!(stashes[0].message.contains("my stash"));
+}

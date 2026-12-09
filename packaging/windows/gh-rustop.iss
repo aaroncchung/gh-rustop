@@ -1,8 +1,8 @@
 ; Per-user Windows installer for gh-rustop (SPEC §11.1, R-124).
-; Built with Inno Setup 6 (`iscc /DMyAppVersion=0.2.10 packaging\windows\gh-rustop.iss`).
+; Built with Inno Setup 6 (`iscc /DMyAppVersion=0.2.11 packaging\windows\gh-rustop.iss`).
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.10"
+  #define MyAppVersion "0.2.11"
 #endif
 
 #ifndef MyExePath
@@ -32,6 +32,9 @@ ArchitecturesInstallIn64BitMode=x64compatible
 UninstallDisplayIcon={app}\gh-rustop.exe
 CloseApplications=yes
 RestartApplications=no
+; Never replay a previously opted-in `urlscheme` task during silent updates
+; after the user disabled link handling in Settings (V2-19).
+UsePreviousTasks=no
 
 [Tasks]
 ; Strictly opt-in (`unchecked`) so neither interactive nor silent installs

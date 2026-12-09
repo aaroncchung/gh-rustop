@@ -2664,4 +2664,29 @@ mod tests {
         assert_eq!(notice_count, 1);
         server.abort();
     }
+
+    // M-24: with `os_integration: false` (`GH_RUSTOP_NO_OS_INTEGRATION=1`),
+    // sign-in stays memory-only without touching the OS keychain or showing
+    // the "No keyring is available" warning, and restore/sign-out skip it too.
+    #[tokio::test]
+    async fn sign_in_and_out_skip_keychain_when_os_integration_is_disabled() {
+        let (base, server) = spawn_mock_oauth_server(|_, _| ("200 OK", r#"{"id":1,"login":"isolated-test-user","name":"Test","avatar_url":""}"#.into())).await;
+        let dir = tempfile::tempdir().unwrap();
+        let ctrl = controller(dir.path());
+        on_engine(&ctrl, move |e| {
+            assert!(!e.os_integration);
+            e.api_base = Some(base);
+        })
+        .await;
+
+        ctrl.send(Action::SignInWithToken("ghp_isolated_test_token".into()));
+        assert!(ctrl.wait_for(Duration::from_secs(5), |s| s.account.user.as_ref().is_some_and(|u| u.login == "isolated-test-user")).await);
+        let snap = ctrl.snapshot();
+        assert!(snap.account.memory_only, "isolated sign-in must stay memory-only");
+        assert!(snap.notices.is_empty(), "isolated sign-in must not show a missing-keyring notice: {:?}", snap.notices);
+
+        ctrl.send(Action::SignOut);
+        assert!(ctrl.wait_for(Duration::from_secs(5), |s| s.account.user.is_none()).await);
+        server.abort();
+    }
 }
