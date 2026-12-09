@@ -24,6 +24,17 @@ fn wanted(l: &RefLabel, o: GraphOptions, keep: Option<&[String]>) -> bool {
     }
 }
 
+/// Keeps only the labels included by `options` and `keep` (used both when
+/// building a graph and when checking whether a refs refresh made it stale).
+pub(crate) fn filter_labels(labels: &refs::RefLabels, options: GraphOptions, keep: Option<&[String]>) -> refs::RefLabels {
+    let mut out = labels.clone();
+    out.by_commit.retain(|_, ls| {
+        ls.retain(|l| wanted(l, options, keep));
+        !ls.is_empty()
+    });
+    out
+}
+
 impl RepoState {
     /// Branch names (local and remote) walked in Graph's Current-only mode:
     /// HEAD's branch and its upstream, plus the default branch locally and
@@ -85,11 +96,8 @@ impl Engine {
         }
         self.spawn_blocking(
             move || -> Result<_, GitError> {
-                let mut labels = refs::ref_labels(&paths)?;
-                labels.by_commit.retain(|_, ls| {
-                    ls.retain(|l| wanted(l, options, keep.as_deref()));
-                    !ls.is_empty()
-                });
+                let raw = refs::ref_labels(&paths)?;
+                let labels = filter_labels(&raw, options, keep.as_deref());
                 let mut tips: Vec<ObjectId> = head.into_iter().collect();
                 tips.extend(labels.by_commit.keys().copied());
                 let walk = GraphWalk::start(&paths, tips)?;

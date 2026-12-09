@@ -88,7 +88,7 @@ pub const DEFAULT_KEYMAP: &[(&str, &str, Option<&str>)] = &[
     ("ctrl-shift-s", "StashAllChanges", Some(CTX_APP)),
     ("ctrl-z", "UndoLastCommit", Some(CTX_LIST)),
     ("ctrl-shift-b", "ToggleSidebar", Some(CTX_APP)),
-    ("ctrl-q", "Quit", Some(CTX_APP)),
+    ("ctrl-q", "Quit", None),
     ("escape", "CloseModal", Some(CTX_MODAL)),
     ("down", "SelectNext", Some(CTX_LIST)),
     ("up", "SelectPrev", Some(CTX_LIST)),

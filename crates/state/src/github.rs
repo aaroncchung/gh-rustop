@@ -332,6 +332,9 @@ impl Engine {
     // ----------------------------------------------------------- account
 
     pub fn restore_account(&mut self) {
+        if !self.os_integration {
+            return;
+        }
         let Some(saved) = self.store.ui::<SavedAccount>("account").ok().flatten() else { return };
         let auth_gen = self.auth_gen;
         // Keyring I/O never runs on the controller task (R-109).
@@ -631,6 +634,10 @@ impl Engine {
     /// Saves the credentials in the keyring off the controller task (R-109),
     /// then signs in — unless something superseded this sign-in meanwhile.
     fn finish_sign_in(&mut self, user: gh_rustop_github::User, auth: StoredAuth, auth_gen: u64) {
+        if !self.os_integration {
+            self.apply_sign_in(user, auth, false);
+            return;
+        }
         let key = account_key(&user.login);
         let payload = auth.to_keychain_secret();
         let payload_save = payload.clone();
@@ -674,11 +681,13 @@ impl Engine {
             // R-110: nothing is kept for this account, so a restart must not
             // bring back the one signed in before it.
             let _ = self.store.set_ui::<Option<SavedAccount>>("account", &None);
-            let backend = if cfg!(windows) { "Windows Credential Manager" } else { "Secret Service" };
-            self.notice(
-                format!("No keyring ({backend}) is available, so your GitHub sign-in is kept in memory for this session only. It's never written to disk."),
-                vec![],
-            );
+            if self.os_integration {
+                let backend = if cfg!(windows) { "Windows Credential Manager" } else { "Secret Service" };
+                self.notice(
+                    format!("No keyring ({backend}) is available, so your GitHub sign-in is kept in memory for this session only. It's never written to disk."),
+                    vec![],
+                );
+            }
         }
         let acc = &mut self.state.account;
         acc.memory_only = !saved;
@@ -715,6 +724,9 @@ impl Engine {
     /// With `only`, only while the keyring still holds that token, so a
     /// newer sign-in's token saved before this runs is kept (R-109).
     fn delete_token_if_current(&self, key: String, only: Option<String>) {
+        if !self.os_integration {
+            return;
+        }
         let (lock, live, auth_gen) = (self.keychain_lock.clone(), self.auth_gen_live.clone(), self.auth_gen);
         tokio::task::spawn_blocking(move || {
             keychain_write_if_current(&lock, &live, auth_gen, || {

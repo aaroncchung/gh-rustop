@@ -144,8 +144,14 @@ pub fn ref_labels(paths: &RepoPaths) -> Result<RefLabels, GitError> {
         } else {
             continue;
         };
+        // M-30: skip tags pointing to blobs or trees (e.g. git/git, linux) so
+        // commit walks seeded from `ref_labels` don't abort on a non-commit tip.
         let Ok(id) = r.peel_to_id() else { continue };
-        labels.by_commit.entry(id.detach()).or_default().push(RefLabel { name, kind });
+        let oid = id.detach();
+        if repo.find_commit(oid).is_err() {
+            continue;
+        }
+        labels.by_commit.entry(oid).or_default().push(RefLabel { name, kind });
     }
     Ok(labels)
 }

@@ -189,8 +189,13 @@ pub fn read_squash_msg(paths: &RepoPaths, comment_char: &str) -> Option<String> 
     Some(strip_comments(&s, comment_char))
 }
 
+/// Git's `-v` / `commit.verbose` scissors marker (without the leading comment
+/// prefix). Everything from this line onward is a diff preview, not the message.
+pub const SCISSORS_LINE: &str = "------------------------ >8 ------------------------";
+
 pub fn strip_comments(s: &str, comment: &str) -> String {
-    let kept: Vec<&str> = s.lines().filter(|l| !l.starts_with(comment)).collect();
+    let before_scissors = s.lines().take_while(|l| !l.strip_prefix(comment).is_some_and(|rest| rest.trim() == SCISSORS_LINE));
+    let kept: Vec<&str> = before_scissors.filter(|l| !l.starts_with(comment)).collect();
     kept.join("\n").trim().to_string()
 }
 
@@ -402,6 +407,16 @@ mod tests {
     #[test]
     fn strips_comments() {
         assert_eq!(strip_comments("Squashed commit\n# comment\n\nbody", "#"), "Squashed commit\n\nbody");
+    }
+
+    // M-1: `commit.verbose=true` puts a diff below the scissors line; drop
+    // everything from the scissors line onward.
+    #[test]
+    fn strips_verbose_diff_after_scissors() {
+        let verbose = "Fix bug\n\nDetails\n# Please enter the commit message\n# ------------------------ >8 ------------------------\n# Do not modify\ndiff --git a/f b/f\n-old\n+new\n";
+        assert_eq!(strip_comments(verbose, "#"), "Fix bug\n\nDetails");
+        let custom = "Fix #1\n// ------------------------ >8 ------------------------\ndiff --git a/f b/f\n+line\n";
+        assert_eq!(strip_comments(custom, "//"), "Fix #1");
     }
 
     // V2-14: Unknown conflicts must not support Abort.

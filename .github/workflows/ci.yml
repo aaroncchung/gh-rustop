@@ -116,6 +116,19 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
+      - name: Verify release tag matches Cargo.toml version
+        shell: bash
+        run: |
+          tag_ver="${GITHUB_REF_NAME#v}"
+          cargo_ver="$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version *= *"\([^"]*\)".*/\1/p;}' Cargo.toml)"
+          if [ -z "$cargo_ver" ]; then
+            echo "Could not read [workspace.package].version from Cargo.toml" >&2
+            exit 1
+          fi
+          if [ "$tag_ver" != "$cargo_ver" ]; then
+            echo "Release tag ($GITHUB_REF_NAME -> $tag_ver) does not match Cargo.toml version ($cargo_ver)" >&2
+            exit 1
+          fi
       - name: Stabilize vendored crate mtimes
         shell: bash
         run: |
