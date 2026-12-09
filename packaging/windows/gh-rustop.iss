@@ -1,8 +1,8 @@
 ; Per-user Windows installer for gh-rustop (SPEC §11.1, R-124).
-; Built with Inno Setup 6 (`iscc /DMyAppVersion=0.2.11 packaging\windows\gh-rustop.iss`).
+; Built with Inno Setup 6 (`iscc /DMyAppVersion=0.2.12 packaging\windows\gh-rustop.iss`).
 
 #ifndef MyAppVersion
-  #define MyAppVersion "0.2.11"
+  #define MyAppVersion "0.2.12"
 #endif
 
 #ifndef MyExePath

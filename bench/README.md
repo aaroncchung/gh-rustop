@@ -37,7 +37,7 @@ Scenarios: micro `status`, `history`, `diff`, `refs`, `state`; GUI `size`, `star
 
 Prefer `eval-ab` over comparing against an old report: both builds run on the same machine, minutes apart, in alternating order, so thermal and background drift cancel, and every metric gets at least one sample per round. Copy the base binary aside before editing (`cp target/bench-fast/gh-rustop /tmp/base/`). Micro scenarios run inside the harness, so A/B them with `--base-harness` (a copy of `target/bench-fast/gh-rustop-bench` from the base code); otherwise restrict `--only` to GUI scenarios. Pooled reports and each round's report land in `--out-dir` (a temp dir by default). p95-gated metrics are tested on the per-round p95s when there are 3+ rounds per side, otherwise with a bootstrap of the p95 difference.
 
-`--save-baseline` refuses `--only`: the nightly CI gate needs every micro scenario in its baseline.
+`--save-baseline` refuses `--only`: a saved baseline must cover every micro scenario so later compares leave none unchecked.
 
 For repeat runs, build the app with `cargo build --release -p gh-rustop --features bench` and add `--no-build` to the full eval while the binary matches the source. Record build and eval time separately. The Windows full eval took about four minutes with the binaries and fixtures ready.
 
