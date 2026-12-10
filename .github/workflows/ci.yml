@@ -39,6 +39,20 @@ jobs:
           components: rustfmt
       - run: cargo fmt --all -- --check
 
+  version:
+    name: version bump
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - env:
+          BASE_REF: ${{ github.base_ref }}
+        run: cargo xtask check-version "origin/$BASE_REF"
+
   check:
     name: ${{ matrix.os }}
     if: github.event_name != 'schedule'
