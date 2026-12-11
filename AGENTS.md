@@ -2,6 +2,11 @@
 
 Before finishing, run `cargo fmt --all`, `cargo clippy --workspace --all-targets -- -D warnings` and `cargo test --workspace`, and bump `[workspace.package].version` (`cargo xtask check-version` verifies it).
 
+## Safety
+- Manual runs never touch real repos or this checkout: set `GH_RUSTOP_HOME=<abs-tempdir>` and `GH_RUSTOP_NO_OS_INTEGRATION=1`.
+- Never log tokens or credential/askpass payloads; route logs and Git errors through `crates/platform/src/redact.rs`.
+- Back up affected files and refs before any destructive operation (discard, rewrite, rebase, reset, branch delete, stash drop, force push, Undo).
+
 ## Process
 - Asking me a question is better than making an incorrect assumption.
 - Critical code must be reviewed before merging.
