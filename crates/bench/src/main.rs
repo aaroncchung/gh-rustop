@@ -163,6 +163,11 @@ fn cmd_run(args: &[String], dir: &Path) -> i32 {
     let quick = has_flag(args, "--quick");
     let tier = arg_value(args, "--tier").unwrap_or_else(|| if quick { "gui".into() } else { "full".into() });
     let profile = arg_value(args, "--profile").unwrap_or_else(|| if tier == "full" { "release".into() } else { "bench-fast".into() });
+    // Numbers from unoptimized builds are meaningless, so never produce them.
+    if cfg!(debug_assertions) || !matches!(profile.as_str(), "release" | "bench-fast") {
+        eprintln!("error: refusing to measure an unoptimized build; run `cargo xtask eval` with --profile bench-fast or release");
+        return 2;
+    }
     let json_out = has_flag(args, "--json");
     let quiet = has_flag(args, "--quiet");
     let strict = has_flag(args, "--strict");

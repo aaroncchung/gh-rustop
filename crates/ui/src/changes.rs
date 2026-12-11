@@ -632,8 +632,8 @@ impl AppView {
         let unborn = r.head.as_ref().is_some_and(|h| h.is_unborn());
         let co = self.co_authors.clone();
         let n = summary_counts.picked;
-        let reason: Option<&str> = if conflicts {
-            Some("Resolve the conflicts first, or abort.")
+        let reason: Option<&str> = if let Some(c) = &r.conflicts {
+            Some(if c.op.supports_abort() { "Resolve the conflicts first, or abort." } else { "Resolve the conflicts first." })
         } else if summary_empty {
             Some("Write a summary to commit.")
         } else if !any && !self.amend {
