@@ -597,7 +597,11 @@ impl Engine {
             move |ctx| async move {
                 if backup {
                     ops::check_discard_files(ctx.wd(), &files, has_head)?;
-                    let index_paths: Vec<_> = files.iter().filter(|f| f.staged && f.kind != ChangeKind::Untracked).map(|f| f.path.clone()).collect();
+                    // Discarding a rename also resets its old path in the index,
+                    // so a staged edit there is backed up (skipped if not indexed).
+                    let renamed_from = files.iter().filter(|f| f.kind == ChangeKind::Renamed).filter_map(|f| f.old_path.clone());
+                    let index_paths: Vec<_> =
+                        files.iter().filter(|f| f.staged && f.kind != ChangeKind::Untracked).map(|f| f.path.clone()).chain(renamed_from).collect();
                     backup_files(&ctx, &dest, &worktree_paths, &index_paths).await?;
                 }
                 ops::discard_files(&ctx.runner, ctx.wd(), &files, has_head).await

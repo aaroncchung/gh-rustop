@@ -3160,6 +3160,28 @@ fn discard_rename_backs_up_recreated_old_path() {
     assert_eq!(std::fs::read_to_string(&backed_up[0]).unwrap(), "recreated contents\n");
 }
 
+// Discarding a worktree rename resets its old path in the index too, so a
+// staged edit there must be in the backup.
+#[test]
+fn discard_worktree_rename_backs_up_staged_edit_at_old_path() {
+    let e = setup(Settings::default());
+    e.write("a.txt", "one\ntwo\nthree\nstaged edit\n");
+    e.git(&["add", "a.txt"]);
+    e.write("a.txt", "one\ntwo\nthree\nworktree edit\n");
+    std::fs::rename(e.repo.join("a.txt"), e.repo.join("b.txt")).unwrap();
+    e.git(&["add", "-N", "b.txt"]);
+    e.open();
+    e.wait("rename visible", |s| s.repo.as_ref().is_some_and(|r| r.status.files.iter().any(|f| f.path == "b.txt" && f.old_path.as_deref() == Some("a.txt"))));
+    e.ctrl.send(Action::DiscardFiles(vec!["b.txt".into()]));
+    e.wait("discard finished", |s| s.repo.as_ref().is_some_and(|r| !r.status.files.iter().any(|f| f.path == "b.txt")));
+    e.idle();
+    e.ctrl.send(Action::LoadDiscards);
+    e.wait("discard recorded", |s| s.recover.len() == 1);
+    let rec = &e.ctrl.snapshot().recover[0];
+    assert_eq!(std::fs::read_to_string(rec.folder.join("b.txt")).unwrap(), "one\ntwo\nthree\nworktree edit\n");
+    assert_eq!(std::fs::read_to_string(rec.folder.join("a.txt")).unwrap(), "one\ntwo\nthree\nstaged edit\n");
+}
+
 // V2-14: an Unknown conflict state (e.g. terminal `git stash pop`) ignores
 // AbortOperation so staged work isn't dropped by `git reset --merge`.
 #[test]
