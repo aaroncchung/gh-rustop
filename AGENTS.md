@@ -9,7 +9,6 @@ Before finishing, run `cargo fmt --all`, `cargo clippy --workspace --all-targets
 
 ## Process
 - Asking me a question is better than making an incorrect assumption.
-- Critical code must be reviewed before merging.
 - When addressing a review, push back on points you disagree with. Skip a fix if its regression risk outweighs the bug, or if the bug isn't worth the extra lines. Don't chase minor issues.
 
 ## Subagents/Models
