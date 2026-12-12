@@ -100,12 +100,13 @@ jobs:
             ~/.cargo/git/db
             ~/.cargo/git/checkouts
             target
-          key: ${{ runner.os }}-check-v2-${{ steps.rust.outputs.cachekey }}-${{ steps.deps.outputs.key }}
+          key: ${{ runner.os }}-check-v3-${{ steps.rust.outputs.cachekey }}-${{ steps.deps.outputs.key }}
           restore-keys: |
-            ${{ runner.os }}-check-v2-${{ steps.rust.outputs.cachekey }}-
+            ${{ runner.os }}-check-v3-${{ steps.rust.outputs.cachekey }}-
       - name: Linux build dependencies
         if: runner.os == 'Linux'
         run: |
+          sudo rm -f /etc/apt/sources.list.d/*.list
           sudo apt-get update -o Acquire::Languages=none
           sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get install -y --no-install-recommends \
             libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
@@ -159,7 +160,13 @@ jobs:
         shell: bash
         run: |
           if [ "${RUNNER_OS}" = "Windows" ]; then
-            cargo test --locked --workspace -- --test-threads=8
+            # `controller` integration tests run in the parallel `windows-controller` job.
+            args=(--lib --bins)
+            while IFS= read -r t; do
+              [ -n "$t" ] && [ "$t" != "controller" ] && args+=(--test "$t")
+            done < <(cargo metadata --no-deps --format-version 1 | jq -r '.packages[].targets[] | select(.kind | index("test")) | .name' | tr -d '\r')
+            cargo test --locked --workspace "${args[@]}"
+            cargo test --locked --workspace --doc
           else
             cargo test --locked --workspace
           fi
@@ -173,17 +180,7 @@ jobs:
           rm -rf target/debug/deps/gh_rustop* target/debug/deps/libgh_rustop* target/debug/deps/xtask*
           rm -rf target/debug/.fingerprint/gh-rustop* target/debug/.fingerprint/xtask*
           rm -f target/debug/gh-rustop* target/debug/xtask*
-          # Prune pure-Rust sources from registry/src (~33k small files); keep crates with
-          # build.rs (e.g. *-sys, tree-sitter-*) so Cargo skips rerunning their build scripts.
           cargo_home=$(cygpath -u "${CARGO_HOME:-$HOME/.cargo}" 2>/dev/null || printf '%s' "${CARGO_HOME:-$HOME/.cargo}")
-          if [ -d "$cargo_home/registry/src" ]; then
-            for crate_dir in "$cargo_home"/registry/src/*/*; do
-              [ -d "$crate_dir" ] || continue
-              if [ ! -f "$crate_dir/build.rs" ] && [ ! -f "$crate_dir/bindings/rust/build.rs" ]; then
-                rm -rf "$crate_dir"
-              fi
-            done
-          fi
           rm -f "$cargo_home/credentials.toml"
       - uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
         if: (success() || failure()) && steps.cache.outputs.cache-hit != 'true' && steps.clippy.outcome == 'success'
@@ -195,11 +192,82 @@ jobs:
             ~/.cargo/git/db
             ~/.cargo/git/checkouts
             target
-          key: ${{ runner.os }}-check-v2-${{ steps.rust.outputs.cachekey }}-${{ steps.deps.outputs.key }}
+          key: ${{ runner.os }}-check-v3-${{ steps.rust.outputs.cachekey }}-${{ steps.deps.outputs.key }}
+
+  windows-controller:
+    name: windows-2025 (controller)
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Exclude build directories from Windows Defender
+        shell: pwsh
+        run: |
+          Add-MpPreference -ExclusionPath "$env:GITHUB_WORKSPACE", "$env:USERPROFILE\.cargo", "$env:TEMP", "$env:RUNNER_TEMP" -ErrorAction SilentlyContinue
+          Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction SilentlyContinue
+      - id: rust
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: Compute dependency cache key
+        id: deps
+        shell: bash
+        run: |
+          key=$( (
+            tr -d '\r' < Cargo.lock | awk 'BEGIN { RS=""; FS="\n" } /source = / { print }'
+            cat .cargo/config.toml crates/*/Cargo.toml xtask/Cargo.toml | tr -d '\r'
+            git rev-parse HEAD:vendor/xattr
+          ) | sha256sum | cut -c1-16 )
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+      - id: cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+            ~/.cargo/git/checkouts
+            target
+          key: ${{ runner.os }}-check-v3-${{ steps.rust.outputs.cachekey }}-${{ steps.deps.outputs.key }}
+          restore-keys: |
+            ${{ runner.os }}-check-v3-${{ steps.rust.outputs.cachekey }}-
+      - name: Configure fast CI profile
+        shell: bash
+        run: |
+          cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+          mkdir -p "$cargo_home"
+          cat > "$cargo_home/config.toml" <<'EOF'
+          [profile.dev]
+          debug = 0
+
+          [profile.dev.package."*"]
+          opt-level = 0
+          EOF
+          if [ -x "/c/Program Files/LLVM/bin/lld-link.exe" ]; then
+            cat >> "$cargo_home/config.toml" <<'EOF'
+
+          [target.x86_64-pc-windows-msvc]
+          linker = "C:/Program Files/LLVM/bin/lld-link.exe"
+          EOF
+          elif command -v lld-link >/dev/null 2>&1; then
+            cat >> "$cargo_home/config.toml" <<'EOF'
+
+          [target.x86_64-pc-windows-msvc]
+          linker = "lld-link"
+          EOF
+          fi
+          if [ "${{ steps.cache.outputs.cache-hit }}" = "true" ]; then
+            echo "CARGO_NET_OFFLINE=true" >> "$GITHUB_ENV"
+          fi
+      - name: Git identity for tests
+        run: |
+          git config --global user.name "CI"
+          git config --global user.email "ci@example.invalid"
+      - run: cargo test --locked --workspace --test controller
 
   package:
     name: package (${{ matrix.os }})
-    needs: [fmt, check]
+    needs: [fmt, check, windows-controller]
     if: startsWith(github.ref, 'refs/tags/v')
     strategy:
       matrix:
@@ -258,12 +326,13 @@ jobs:
             ~/.cargo/git/db
             ~/.cargo/git/checkouts
             target
-          key: ${{ runner.os }}-package-v2-${{ steps.rust.outputs.cachekey }}-${{ steps.deps.outputs.key }}
+          key: ${{ runner.os }}-package-v3-${{ steps.rust.outputs.cachekey }}-${{ steps.deps.outputs.key }}
           restore-keys: |
-            ${{ runner.os }}-package-v2-${{ steps.rust.outputs.cachekey }}-
+            ${{ runner.os }}-package-v3-${{ steps.rust.outputs.cachekey }}-
       - name: Linux build dependencies
         if: runner.os == 'Linux'
         run: |
+          sudo rm -f /etc/apt/sources.list.d/*.list
           sudo apt-get update -o Acquire::Languages=none
           sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get install -y --no-install-recommends \
             libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
@@ -328,14 +397,6 @@ jobs:
           rm -rf target/release/build/gh-rustop target/release/build/gh-rustop-* target/release/build/xtask target/debian
           rm -f target/release/gh-rustop* target/release/gh_rustop*
           cargo_home=$(cygpath -u "${CARGO_HOME:-$HOME/.cargo}" 2>/dev/null || printf '%s' "${CARGO_HOME:-$HOME/.cargo}")
-          if [ -d "$cargo_home/registry/src" ]; then
-            for crate_dir in "$cargo_home"/registry/src/*/*; do
-              [ -d "$crate_dir" ] || continue
-              if [ ! -f "$crate_dir/build.rs" ] && [ ! -f "$crate_dir/bindings/rust/build.rs" ]; then
-                rm -rf "$crate_dir"
-              fi
-            done
-          fi
           rm -f "$cargo_home/credentials.toml"
       - uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
         if: (success() || failure()) && steps.cache.outputs.cache-hit != 'true'
@@ -348,7 +409,7 @@ jobs:
             ~/.cargo/git/db
             ~/.cargo/git/checkouts
             target
-          key: ${{ runner.os }}-package-v2-${{ steps.rust.outputs.cachekey }}-${{ steps.deps.outputs.key }}
+          key: ${{ runner.os }}-package-v3-${{ steps.rust.outputs.cachekey }}-${{ steps.deps.outputs.key }}
 
   release:
     name: publish GitHub Release
