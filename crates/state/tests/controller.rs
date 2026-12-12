@@ -2162,14 +2162,14 @@ fn readding_repo_waits_for_queued_removal() {
     loop {
         let errs_before = e.ctrl.snapshot().errors.len();
         e.ctrl.send(Action::AddLocalRepo(repo.clone()));
-        e._rt.block_on(e.ctrl.flush());
-        if e.ctrl.snapshot().errors.len() == errs_before {
+        let r = repo.clone();
+        e.wait("re-add attempt settled", move |s| s.repos.iter().any(|x| x.record.path == r) || s.errors.len() > errs_before);
+        if e.ctrl.snapshot().repos.iter().any(|x| x.record.path == repo) {
             break;
         }
         assert!(start.elapsed() < T, "repo never finished removing: {:?}", errors_of(&e));
-        std::thread::sleep(Duration::from_millis(10));
+        std::thread::sleep(Duration::from_millis(20));
     }
-    e.wait("re-added", move |s| s.repos.iter().any(|r| r.record.path == repo));
     let new_id = e.ctrl.snapshot().repos[0].record.id;
     assert_ne!(new_id, id, "R-158: a removed repo's ID is never reused");
 }

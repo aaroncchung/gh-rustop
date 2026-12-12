@@ -91,7 +91,7 @@ jobs:
           ) | sha256sum | cut -c1-16 )
           echo "key=$key" >> "$GITHUB_OUTPUT"
       - id: cache
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: |
             ~/.cargo/registry/index
@@ -185,7 +185,7 @@ jobs:
             done
           fi
           rm -f "$cargo_home/credentials.toml"
-      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      - uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
         if: (success() || failure()) && steps.cache.outputs.cache-hit != 'true' && steps.clippy.outcome == 'success'
         with:
           path: |
@@ -248,7 +248,7 @@ jobs:
           ) | sha256sum | cut -c1-16 )
           echo "key=$key" >> "$GITHUB_OUTPUT"
       - id: cache
-        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: |
             ~/.cargo/bin/cargo-deb
@@ -337,7 +337,7 @@ jobs:
             done
           fi
           rm -f "$cargo_home/credentials.toml"
-      - uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+      - uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
         if: (success() || failure()) && steps.cache.outputs.cache-hit != 'true'
         with:
           path: |
