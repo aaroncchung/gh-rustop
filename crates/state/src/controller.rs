@@ -1488,6 +1488,9 @@ impl Engine {
                     return;
                 }
                 e.refresh_scheduled = false;
+                if !e.state.focused {
+                    return;
+                }
                 e.refresh_status();
                 e.refresh_refs();
             })));
