@@ -85,6 +85,7 @@ pub struct ControllerConfig {
 pub struct Controller {
     tx: mpsc::UnboundedSender<Msg>,
     shared: Arc<RwLock<Arc<AppState>>>,
+    published: tokio::sync::watch::Receiver<u64>,
     runtime: tokio::runtime::Handle,
     next_helper_id: Arc<AtomicU64>,
     _rt: Option<Arc<OwnedRuntime>>,
@@ -168,7 +169,8 @@ impl Controller {
         let mut state = AppState::new(cfg.settings.clone());
         state.settings_error = cfg.settings_error.clone();
         let shared = Arc::new(RwLock::new(Arc::new(state.clone())));
-        let ctrl = Self { tx: tx.clone(), shared: shared.clone(), runtime: runtime.clone(), next_helper_id: Arc::default(), _rt: None };
+        let (pub_tx, pub_rx) = tokio::sync::watch::channel(0u64);
+        let ctrl = Self { tx: tx.clone(), shared: shared.clone(), published: pub_rx, runtime: runtime.clone(), next_helper_id: Arc::default(), _rt: None };
         let helper_ctrl = cfg.helpers.then(|| ctrl.clone());
         // R-131: opening the database, the helper endpoint and finding Git
         // are file I/O, so they happen on the runtime, never on the UI
@@ -208,6 +210,7 @@ impl Controller {
                 git_env: cfg.git_env.clone(),
                 tx,
                 shared,
+                published: pub_tx,
                 notify,
                 queues: HashMap::new(),
                 repo_common_dirs: HashMap::new(),
@@ -340,17 +343,19 @@ impl Controller {
     /// Waits until in-flight status, ref, and diff reads have finished and
     /// applied their results to the published state (tests).
     pub async fn wait_reads(&self, timeout: Duration) -> bool {
-        let start = Instant::now();
+        let mut rx = self.published.clone();
+        let deadline = tokio::time::Instant::now() + timeout;
         loop {
+            let _ = rx.borrow_and_update();
             self.flush().await;
-            let (tx, rx) = tokio::sync::oneshot::channel();
+            let (tx, done_rx) = tokio::sync::oneshot::channel();
             let _ = self.tx.send(Msg::Apply(Box::new(move |e: &mut Engine| {
                 let done = e.status_task.as_ref().is_none_or(|t| t.is_finished())
                     && e.refs_task.as_ref().is_none_or(|t| t.is_finished())
                     && e.diff_task.as_ref().is_none_or(|t| t.is_finished());
                 let _ = tx.send(done);
             })));
-            if rx.await.unwrap_or(false) {
+            if done_rx.await.unwrap_or(false) {
                 self.flush().await;
                 let (tx2, rx2) = tokio::sync::oneshot::channel();
                 let _ = self.tx.send(Msg::Apply(Box::new(move |e: &mut Engine| {
@@ -363,23 +368,27 @@ impl Controller {
                     return true;
                 }
             }
-            if start.elapsed() >= timeout {
+            let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now()) else {
                 return false;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            let _ = tokio::time::timeout(remaining.min(Duration::from_millis(10)), rx.changed()).await;
         }
     }
 
     /// Waits until `pred` holds for the published state (tests).
     pub async fn wait_for(&self, timeout: Duration, pred: impl Fn(&AppState) -> bool) -> bool {
-        let start = Instant::now();
-        while start.elapsed() < timeout {
+        let mut rx = self.published.clone();
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let _ = rx.borrow_and_update();
             if pred(&self.snapshot()) {
                 return true;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now()) else {
+                return pred(&self.snapshot());
+            };
+            let _ = tokio::time::timeout(remaining.min(Duration::from_millis(50)), rx.changed()).await;
         }
-        pred(&self.snapshot())
     }
 }
 
@@ -390,6 +399,7 @@ pub(crate) struct Engine {
     pub git_env: Vec<(String, String)>,
     pub tx: mpsc::UnboundedSender<Msg>,
     shared: Arc<RwLock<Arc<AppState>>>,
+    published: tokio::sync::watch::Sender<u64>,
     notify: Arc<dyn Fn() + Send + Sync>,
     queues: HashMap<QueueKey, WriteQueue>,
     /// Cached `common_dir` of each repo, for queueing writes to repos that
@@ -577,6 +587,7 @@ impl Engine {
     pub fn publish(&mut self) {
         self.dirty = false;
         *self.shared.write() = Arc::new(self.state.clone());
+        self.published.send_modify(|n| *n = n.wrapping_add(1));
         (self.notify)();
     }
 

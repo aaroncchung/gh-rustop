@@ -1,7 +1,7 @@
 //! Action → state tests against real Git repos in temp folders.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use gh_rustop_state::platform::dirs::AppDirs;
@@ -56,6 +56,90 @@ fn setup(settings: Settings) -> Env {
     setup_with(settings, false, |_, _| {})
 }
 
+struct RepoTemplate {
+    dirs: Vec<PathBuf>,
+    files: Vec<(PathBuf, Vec<u8>)>,
+}
+
+fn collect_tree(base: &Path, dir: &Path, dirs: &mut Vec<PathBuf>, files: &mut Vec<(PathBuf, Vec<u8>)>) {
+    let Ok(rd) = std::fs::read_dir(dir) else { return };
+    for entry in rd.flatten() {
+        let path = entry.path();
+        let rel = path.strip_prefix(base).unwrap().to_path_buf();
+        if path.is_dir() {
+            dirs.push(rel);
+            collect_tree(base, &path, dirs, files);
+        } else {
+            if path.extension().is_some_and(|e| e == "sample") && path.parent().and_then(|p| p.file_name()).is_some_and(|n| n == "hooks") {
+                continue;
+            }
+            files.push((rel, std::fs::read(&path).unwrap()));
+        }
+    }
+}
+
+fn materialize_template(tpl: &RepoTemplate, dest: &Path) {
+    std::fs::create_dir_all(dest).unwrap();
+    for d in &tpl.dirs {
+        std::fs::create_dir_all(dest.join(d)).unwrap();
+    }
+    for (rel, bytes) in &tpl.files {
+        std::fs::write(dest.join(rel), bytes).unwrap();
+    }
+}
+
+fn empty_repo_template() -> &'static RepoTemplate {
+    static TEMPLATE: OnceLock<RepoTemplate> = OnceLock::new();
+    TEMPLATE.get_or_init(|| {
+        let home = tempfile::tempdir().unwrap();
+        let cfg = home.path().join(".gitconfig");
+        std::fs::write(
+            &cfg,
+            "[user]\n\tname = Test User\n\temail = test@example.com\n[init]\n\tdefaultBranch = main\n[commit]\n\tgpgsign = false\n[core]\n\tautocrlf = false\n",
+        )
+        .unwrap();
+        let env: Vec<(String, String)> = vec![
+            ("HOME".into(), home.path().to_string_lossy().into()),
+            ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+            ("GIT_CONFIG_GLOBAL".into(), cfg.to_string_lossy().into()),
+        ];
+        let repo = home.path().join("repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        git(&env, &repo, &["init", "-q", "-b", "main"]);
+        let mut dirs = Vec::new();
+        let mut files = Vec::new();
+        collect_tree(&repo, &repo, &mut dirs, &mut files);
+        RepoTemplate { dirs, files }
+    })
+}
+
+fn base_repo_template() -> &'static RepoTemplate {
+    static TEMPLATE: OnceLock<RepoTemplate> = OnceLock::new();
+    TEMPLATE.get_or_init(|| {
+        let home = tempfile::tempdir().unwrap();
+        let cfg = home.path().join(".gitconfig");
+        std::fs::write(
+            &cfg,
+            "[user]\n\tname = Test User\n\temail = test@example.com\n[init]\n\tdefaultBranch = main\n[commit]\n\tgpgsign = false\n[core]\n\tautocrlf = false\n",
+        )
+        .unwrap();
+        let env: Vec<(String, String)> = vec![
+            ("HOME".into(), home.path().to_string_lossy().into()),
+            ("GIT_CONFIG_NOSYSTEM".into(), "1".into()),
+            ("GIT_CONFIG_GLOBAL".into(), cfg.to_string_lossy().into()),
+        ];
+        let repo = home.path().join("repo");
+        materialize_template(empty_repo_template(), &repo);
+        std::fs::write(repo.join("a.txt"), "one\ntwo\nthree\n").unwrap();
+        git(&env, &repo, &["add", "-A"]);
+        git(&env, &repo, &["commit", "-q", "-m", "first"]);
+        let mut dirs = Vec::new();
+        let mut files = Vec::new();
+        collect_tree(&repo, &repo, &mut dirs, &mut files);
+        RepoTemplate { dirs, files }
+    })
+}
+
 fn setup_with(mut settings: Settings, helpers: bool, configure: impl FnOnce(&mut Settings, &Path)) -> Env {
     let home = tempfile::tempdir().unwrap();
     configure(&mut settings, home.path());
@@ -71,11 +155,7 @@ fn setup_with(mut settings: Settings, helpers: bool, configure: impl FnOnce(&mut
         ("GIT_CONFIG_GLOBAL".into(), cfg.to_string_lossy().into()),
     ];
     let repo = home.path().join("repo");
-    std::fs::create_dir_all(&repo).unwrap();
-    git(&env, &repo, &["init", "-q", "-b", "main"]);
-    std::fs::write(repo.join("a.txt"), "one\ntwo\nthree\n").unwrap();
-    git(&env, &repo, &["add", "-A"]);
-    git(&env, &repo, &["commit", "-q", "-m", "first"]);
+    materialize_template(base_repo_template(), &repo);
     let dirs = AppDirs { config: home.path().join("cfg"), data: home.path().join("data"), cache: home.path().join("cache") };
     let exe = helper_script(home.path());
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(2).enable_all().build().unwrap();
@@ -452,12 +532,13 @@ impl Env {
     /// A second repo with one commit, not yet added.
     fn other_repo(&self, files: &[(&str, &str)]) -> PathBuf {
         let other = self._home.path().join("other");
-        std::fs::create_dir_all(&other).unwrap();
-        git(&self.env, &other, &["init", "-q", "-b", "main"]);
+        materialize_template(empty_repo_template(), &other);
         for (p, c) in files {
             std::fs::write(other.join(p), c).unwrap();
         }
-        git(&self.env, &other, &["add", "-A"]);
+        if !files.is_empty() {
+            git(&self.env, &other, &["add", "-A"]);
+        }
         git(&self.env, &other, &["commit", "-q", "--allow-empty", "-m", "other first"]);
         git::repo::dunce_canonicalize(&other)
     }
@@ -475,14 +556,22 @@ impl Env {
         self.wait("repo added and selected", move |s| s.repo.as_ref().map(|r| r.paths.workdir == p2 && r.status_loaded).unwrap_or(false));
     }
     #[cfg(unix)]
-    fn slow_pre_commit_hook(&self, secs: u32) {
+    fn gated_pre_commit_hook(&self) {
         let hook = self.repo.join(".git/hooks/pre-commit");
-        std::fs::write(&hook, format!("#!/bin/sh\nsleep {secs}\n")).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
+        std::fs::write(&hook, "#!/bin/sh\ntouch .git/hook-started\nwhile [ ! -f .git/resume-hook ]; do sleep 0.01; done\n").unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    #[cfg(unix)]
+    fn gated_pre_commit_hook_seq(&self) {
+        let hook = self.repo.join(".git/hooks/pre-commit");
+        std::fs::write(
+            &hook,
+            "#!/bin/sh\nif [ ! -f .git/hook-1-started ]; then\n  touch .git/hook-1-started\n  while [ ! -f .git/resume-1 ]; do sleep 0.01; done\nelse\n  touch .git/hook-2-started\n  while [ ! -f .git/resume-2 ]; do sleep 0.01; done\nfi\n",
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
     }
     #[cfg(unix)]
     fn wait_for_commit(&self, summary: &str) {
@@ -491,7 +580,7 @@ impl Env {
             if self.git(&["log", "-1", "--format=%s"]).trim() == summary {
                 return;
             }
-            std::thread::sleep(Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(10));
         }
         panic!("commit {summary:?} never landed");
     }
@@ -763,13 +852,14 @@ fn reselecting_repo_during_commit_keeps_temp_index() {
     e.git(&["commit", "-q", "-m", "add keep"]);
     let other = e.other_repo(&[("o.txt", "o\n")]);
     e.open();
-    e.slow_pre_commit_hook(3);
+    e.gated_pre_commit_hook();
     e.write("a.txt", "one\ntwo\nthree\nfour\n");
     e.refresh();
     e.ctrl.send(Action::Commit { summary: "Add four".into(), description: "".into(), amend: false, co_authors: vec![] });
-    std::thread::sleep(Duration::from_millis(700)); // inside the hook
+    wait_for_path(&e.repo.join(".git/hook-started"));
     e.add_and_select(&other);
     e.select_path(&e.repo);
+    e.write(".git/resume-hook", "");
     e.wait_for_commit("Add four");
     let tree = e.git(&["ls-tree", "--name-only", "HEAD"]);
     assert!(tree.contains("keep.txt") && tree.contains("a.txt"), "commit dropped tracked files: {tree:?}");
@@ -781,15 +871,16 @@ fn commit_completion_does_not_touch_other_repo() {
     let e = setup(Settings::default());
     let other = e.other_repo(&[("o.txt", "o\n")]);
     e.open();
-    e.slow_pre_commit_hook(2);
+    e.gated_pre_commit_hook();
     e.write("a.txt", "changed\n");
     e.refresh();
     e.ctrl.send(Action::Commit { summary: "In A".into(), description: "".into(), amend: false, co_authors: vec![] });
-    std::thread::sleep(Duration::from_millis(500));
+    wait_for_path(&e.repo.join(".git/hook-started"));
     e.add_and_select(&other);
     e.ctrl.send(Action::SaveDraft { summary: "Draft in B".into(), description: "Keep this".into(), branch: "main".into() });
+    e.write(".git/resume-hook", "");
     e.wait_for_commit("In A");
-    std::thread::sleep(Duration::from_millis(300));
+    std::thread::sleep(Duration::from_millis(100));
     e._rt.block_on(e.ctrl.flush());
     let s = e.ctrl.snapshot();
     let r = s.repo.as_ref().unwrap();
@@ -851,15 +942,18 @@ impl Env {
 fn back_to_back_ops_run_in_order_and_stay_busy() {
     let e = setup(Settings::default());
     e.open();
-    e.slow_pre_commit_hook(2);
+    e.gated_pre_commit_hook_seq();
     e.write("a.txt", "changed\n");
     e.refresh();
     e.ctrl.send(Action::Commit { summary: "c1".into(), description: "".into(), amend: false, co_authors: vec![] });
     e.ctrl.send(Action::Commit { summary: "c2".into(), description: "".into(), amend: true, co_authors: vec![] });
+    wait_for_path(&e.repo.join(".git/hook-1-started"));
+    e.write(".git/resume-1", "");
     e.wait_for_commit("c1");
+    wait_for_path(&e.repo.join(".git/hook-2-started"));
     // c1's completion must not clear the indicator while c2 still runs.
-    std::thread::sleep(Duration::from_millis(300));
     assert_eq!(e.busy_label().as_deref(), Some("Amending"), "busy cleared while the amend is still running");
+    e.write(".git/resume-2", "");
     e.wait_for_commit("c2");
     e.idle();
     // FIFO: the amend rewrote c1, not "first".
@@ -872,15 +966,16 @@ fn reselecting_repo_during_op_keeps_busy() {
     let e = setup(Settings::default());
     let other = e.other_repo(&[("o.txt", "o\n")]);
     e.open();
-    e.slow_pre_commit_hook(3);
+    e.gated_pre_commit_hook();
     e.write("a.txt", "changed\n");
     e.refresh();
     e.ctrl.send(Action::Commit { summary: "slow".into(), description: "".into(), amend: false, co_authors: vec![] });
-    std::thread::sleep(Duration::from_millis(500));
+    wait_for_path(&e.repo.join(".git/hook-started"));
     e.add_and_select(&other);
     assert_eq!(e.busy_label(), None, "A's op shows on B");
     e.select_path(&e.repo);
     assert_eq!(e.busy_label().as_deref(), Some("Committing"), "busy lost on reselect");
+    e.write(".git/resume-hook", "");
     e.wait_for_commit("slow");
     e.idle();
 }
@@ -898,20 +993,20 @@ fn remove_repo_waits_for_running_commit_and_deletes_discards() {
     let discards = e._home.path().join("data").join("discarded").join(id.to_string());
     assert!(discards.is_dir(), "no discard backup at {}", discards.display());
 
-    e.slow_pre_commit_hook(2);
+    e.gated_pre_commit_hook();
     e.write("a.txt", "changed\n");
     e.refresh();
     e.ctrl.send(Action::Commit { summary: "in flight".into(), description: "".into(), amend: false, co_authors: vec![] });
-    std::thread::sleep(Duration::from_millis(500));
+    wait_for_path(&e.repo.join(".git/hook-started"));
     e.ctrl.send(Action::RemoveRepo { id, move_to_trash: false });
-    std::thread::sleep(Duration::from_millis(500));
     e._rt.block_on(e.ctrl.flush());
     assert!(e.ctrl.snapshot().repos.is_empty());
     assert!(discards.is_dir(), "removal ran before the commit finished");
+    e.write(".git/resume-hook", "");
     e.wait_for_commit("in flight");
     let start = std::time::Instant::now();
     while discards.exists() && start.elapsed() < T {
-        std::thread::sleep(Duration::from_millis(50));
+        std::thread::sleep(Duration::from_millis(10));
     }
     assert!(!discards.exists(), "discard backups left behind");
 }
@@ -2051,21 +2146,30 @@ fn readding_repo_waits_for_queued_removal() {
     let e = setup(Settings::default());
     e.open();
     let id = selected_id(&e);
-    e.slow_pre_commit_hook(2);
+    e.gated_pre_commit_hook();
     e.write("a.txt", "changed\n");
     e.refresh();
     e.ctrl.send(Action::Commit { summary: "in flight".into(), description: "".into(), amend: false, co_authors: vec![] });
-    std::thread::sleep(Duration::from_millis(400));
+    wait_for_path(&e.repo.join(".git/hook-started"));
     e.ctrl.send(Action::RemoveRepo { id, move_to_trash: false });
     e.ctrl.send(Action::AddLocalRepo(e.repo.clone()));
     e.wait("re-add refused", |s| s.errors.iter().any(|x| x.message.contains("still being removed")));
     assert!(e.ctrl.snapshot().repos.is_empty(), "{:?}", errors_of(&e));
+    e.write(".git/resume-hook", "");
     e.wait_for_commit("in flight");
-    std::thread::sleep(Duration::from_millis(300));
-    e._rt.block_on(e.ctrl.flush());
-    e.ctrl.send(Action::AddLocalRepo(e.repo.clone()));
     let repo = e.repo.clone();
-    e.wait("re-added", move |s| s.repos.iter().any(|r| r.record.path == repo));
+    let start = std::time::Instant::now();
+    loop {
+        let errs_before = e.ctrl.snapshot().errors.len();
+        e.ctrl.send(Action::AddLocalRepo(repo.clone()));
+        let r = repo.clone();
+        e.wait("re-add attempt settled", move |s| s.repos.iter().any(|x| x.record.path == r) || s.errors.len() > errs_before);
+        if e.ctrl.snapshot().repos.iter().any(|x| x.record.path == repo) {
+            break;
+        }
+        assert!(start.elapsed() < T, "repo never finished removing: {:?}", errors_of(&e));
+        std::thread::sleep(Duration::from_millis(20));
+    }
     let new_id = e.ctrl.snapshot().repos[0].record.id;
     assert_ne!(new_id, id, "R-158: a removed repo's ID is never reused");
 }

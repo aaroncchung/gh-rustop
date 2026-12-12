@@ -28,7 +28,6 @@ env:
 jobs:
   fmt:
     name: fmt
-    if: github.event_name != 'schedule'
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
@@ -55,7 +54,6 @@ jobs:
 
   check:
     name: ${{ matrix.os }}
-    if: github.event_name != 'schedule'
     strategy:
       fail-fast: false
       matrix:
@@ -65,28 +63,55 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
+      - name: Exclude build directories from Windows Defender
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Add-MpPreference -ExclusionPath "$env:GITHUB_WORKSPACE", "$env:USERPROFILE\.cargo", "$env:TEMP", "$env:RUNNER_TEMP" -ErrorAction SilentlyContinue
+          Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction SilentlyContinue
       - name: Stabilize vendored crate mtimes
+        if: runner.os == 'Linux'
         shell: bash
         run: |
           tree_hash=$(git rev-parse HEAD:vendor/xattr)
           ts=$((1600000000 + 0x${tree_hash:0:7} % 100000000))
           find vendor/xattr -type f -exec touch -d "@$ts" {} +
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - id: rust
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
         with:
           components: clippy
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - name: Compute dependency cache key
+        id: deps
+        shell: bash
+        run: |
+          key=$( (
+            tr -d '\r' < Cargo.lock | awk 'BEGIN { RS=""; FS="\n" } /source = / { print }'
+            cat .cargo/config.toml crates/*/Cargo.toml xtask/Cargo.toml | tr -d '\r'
+            git rev-parse HEAD:vendor/xattr
+          ) | sha256sum | cut -c1-16 )
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+      - id: cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
-          shared-key: check-v1
-          cache-all-crates: true
-          cache-on-failure: true
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+            ~/.cargo/git/checkouts
+            target
+          key: ${{ runner.os }}-check-v3-${{ steps.rust.outputs.cachekey }}-${{ steps.deps.outputs.key }}
+          restore-keys: |
+            ${{ runner.os }}-check-v3-${{ steps.rust.outputs.cachekey }}-
       - name: Linux build dependencies
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          sudo rm -f /etc/apt/sources.list.d/*.list
+          sudo apt-get update -o Acquire::Languages=none
+          sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get install -y --no-install-recommends \
             libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
             libvulkan-dev libx11-xcb-dev libxcb1-dev libfontconfig1-dev libfreetype-dev \
-            libdbus-1-dev pkg-config clang mold
+            libdbus-1-dev clang mold
       - name: Configure fast CI profile
         shell: bash
         run: |
@@ -106,18 +131,143 @@ jobs:
           linker = "clang"
           rustflags = ["-C", "link-arg=-fuse-ld=mold"]
           EOF
+          elif [ "${RUNNER_OS}" = "Windows" ]; then
+            if [ -x "/c/Program Files/LLVM/bin/lld-link.exe" ]; then
+              cat >> "$cargo_home/config.toml" <<'EOF'
+
+          [target.x86_64-pc-windows-msvc]
+          linker = "C:/Program Files/LLVM/bin/lld-link.exe"
+          EOF
+            elif command -v lld-link >/dev/null 2>&1; then
+              cat >> "$cargo_home/config.toml" <<'EOF'
+
+          [target.x86_64-pc-windows-msvc]
+          linker = "lld-link"
+          EOF
+            fi
+          fi
+          if [ "${{ steps.cache.outputs.cache-hit }}" = "true" ]; then
+            echo "CARGO_NET_OFFLINE=true" >> "$GITHUB_ENV"
           fi
       - name: Git identity for tests
         run: |
           git config --global user.name "CI"
           git config --global user.email "ci@example.invalid"
-      - run: cargo clippy --workspace --all-targets -- -D warnings
-      - run: cargo clippy -p gh-rustop --all-targets --features bench -- -D warnings
-      - run: cargo test --workspace
+      - id: clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+      - run: cargo clippy --locked --workspace --all-targets --features gh-rustop/bench -- -D warnings
+      - name: Run tests
+        shell: bash
+        run: |
+          if [ "${RUNNER_OS}" = "Windows" ]; then
+            # `controller` integration tests run in the parallel `windows-controller` job.
+            args=(--lib --bins)
+            while IFS= read -r t; do
+              [ -n "$t" ] && [ "$t" != "controller" ] && args+=(--test "$t")
+            done < <(cargo metadata --no-deps --format-version 1 | jq -r '.packages[].targets[] | select(.kind | index("test")) | .name' | tr -d '\r')
+            cargo test --locked --workspace "${args[@]}"
+            cargo test --locked --workspace --doc
+          else
+            cargo test --locked --workspace
+          fi
+      - name: Prune Cargo cache before save
+        if: (success() || failure()) && steps.cache.outputs.cache-hit != 'true' && steps.clippy.outcome == 'success'
+        shell: bash
+        run: |
+          # Drop workspace crate artifacts so they don't bloat the cache, while keeping
+          # vendored path deps (`vendor/xattr`) so Linux doesn't rebuild gpui every run.
+          rm -rf target/debug/build/gh-rustop target/debug/build/gh-rustop-* target/debug/build/xtask target/debug/incremental
+          rm -rf target/debug/deps/gh_rustop* target/debug/deps/libgh_rustop* target/debug/deps/xtask*
+          rm -rf target/debug/.fingerprint/gh-rustop* target/debug/.fingerprint/xtask*
+          rm -f target/debug/gh-rustop* target/debug/xtask*
+          cargo_home=$(cygpath -u "${CARGO_HOME:-$HOME/.cargo}" 2>/dev/null || printf '%s' "${CARGO_HOME:-$HOME/.cargo}")
+          rm -f "$cargo_home/credentials.toml"
+      - uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        if: (success() || failure()) && steps.cache.outputs.cache-hit != 'true' && steps.clippy.outcome == 'success'
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+            ~/.cargo/git/checkouts
+            target
+          key: ${{ runner.os }}-check-v3-${{ steps.rust.outputs.cachekey }}-${{ steps.deps.outputs.key }}
+
+  windows-controller:
+    name: windows-2025 (controller)
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
+        with:
+          persist-credentials: false
+      - name: Exclude build directories from Windows Defender
+        shell: pwsh
+        run: |
+          Add-MpPreference -ExclusionPath "$env:GITHUB_WORKSPACE", "$env:USERPROFILE\.cargo", "$env:TEMP", "$env:RUNNER_TEMP" -ErrorAction SilentlyContinue
+          Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction SilentlyContinue
+      - id: rust
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: Compute dependency cache key
+        id: deps
+        shell: bash
+        run: |
+          key=$( (
+            tr -d '\r' < Cargo.lock | awk 'BEGIN { RS=""; FS="\n" } /source = / { print }'
+            cat .cargo/config.toml crates/*/Cargo.toml xtask/Cargo.toml | tr -d '\r'
+            git rev-parse HEAD:vendor/xattr
+          ) | sha256sum | cut -c1-16 )
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+      - id: cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
+        with:
+          path: |
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+            ~/.cargo/git/checkouts
+            target
+          key: ${{ runner.os }}-check-v3-${{ steps.rust.outputs.cachekey }}-${{ steps.deps.outputs.key }}
+          restore-keys: |
+            ${{ runner.os }}-check-v3-${{ steps.rust.outputs.cachekey }}-
+      - name: Configure fast CI profile
+        shell: bash
+        run: |
+          cargo_home="${CARGO_HOME:-$HOME/.cargo}"
+          mkdir -p "$cargo_home"
+          cat > "$cargo_home/config.toml" <<'EOF'
+          [profile.dev]
+          debug = 0
+
+          [profile.dev.package."*"]
+          opt-level = 0
+          EOF
+          if [ -x "/c/Program Files/LLVM/bin/lld-link.exe" ]; then
+            cat >> "$cargo_home/config.toml" <<'EOF'
+
+          [target.x86_64-pc-windows-msvc]
+          linker = "C:/Program Files/LLVM/bin/lld-link.exe"
+          EOF
+          elif command -v lld-link >/dev/null 2>&1; then
+            cat >> "$cargo_home/config.toml" <<'EOF'
+
+          [target.x86_64-pc-windows-msvc]
+          linker = "lld-link"
+          EOF
+          fi
+          if [ "${{ steps.cache.outputs.cache-hit }}" = "true" ]; then
+            echo "CARGO_NET_OFFLINE=true" >> "$GITHUB_ENV"
+          fi
+      - name: Git identity for tests
+        run: |
+          git config --global user.name "CI"
+          git config --global user.email "ci@example.invalid"
+      - run: cargo test --locked --workspace --test controller
 
   package:
     name: package (${{ matrix.os }})
-    needs: [fmt, check]
+    needs: [fmt, check, windows-controller]
     if: startsWith(github.ref, 'refs/tags/v')
     strategy:
       matrix:
@@ -140,31 +290,60 @@ jobs:
             echo "Release tag ($GITHUB_REF_NAME -> $tag_ver) does not match Cargo.toml version ($cargo_ver)" >&2
             exit 1
           fi
+      - name: Exclude build directories from Windows Defender
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Add-MpPreference -ExclusionPath "$env:GITHUB_WORKSPACE", "$env:USERPROFILE\.cargo", "$env:TEMP", "$env:RUNNER_TEMP" -ErrorAction SilentlyContinue
+          Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction SilentlyContinue
       - name: Stabilize vendored crate mtimes
+        if: runner.os == 'Linux'
         shell: bash
         run: |
           tree_hash=$(git rev-parse HEAD:vendor/xattr)
           ts=$((1600000000 + 0x${tree_hash:0:7} % 100000000))
           find vendor/xattr -type f -exec touch -d "@$ts" {} +
-      - uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+      - id: rust
+        uses: dtolnay/rust-toolchain@39008827e6b4319a349e9a42dfc90579dd25f1ca # stable
+      - name: Compute dependency cache key
+        id: deps
+        shell: bash
+        run: |
+          key=$( (
+            tr -d '\r' < Cargo.lock | awk 'BEGIN { RS=""; FS="\n" } /source = / { print }'
+            cat .cargo/config.toml crates/*/Cargo.toml xtask/Cargo.toml | tr -d '\r'
+            git rev-parse HEAD:vendor/xattr
+          ) | sha256sum | cut -c1-16 )
+          echo "key=$key" >> "$GITHUB_OUTPUT"
+      - id: cache
+        uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
-          cache-all-crates: true
-          cache-on-failure: true
+          path: |
+            ~/.cargo/bin/cargo-deb
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+            ~/.cargo/git/checkouts
+            target
+          key: ${{ runner.os }}-package-v3-${{ steps.rust.outputs.cachekey }}-${{ steps.deps.outputs.key }}
+          restore-keys: |
+            ${{ runner.os }}-package-v3-${{ steps.rust.outputs.cachekey }}-
       - name: Linux build dependencies
         if: runner.os == 'Linux'
         run: |
-          sudo apt-get update
-          sudo apt-get install -y --no-install-recommends \
+          sudo rm -f /etc/apt/sources.list.d/*.list
+          sudo apt-get update -o Acquire::Languages=none
+          sudo DEBIAN_FRONTEND=noninteractive NEEDRESTART_SUSPEND=1 apt-get install -y --no-install-recommends \
             libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev \
             libvulkan-dev libx11-xcb-dev libxcb1-dev libfontconfig1-dev libfreetype-dev \
-            libdbus-1-dev pkg-config
+            libdbus-1-dev
       - name: Build .deb and standalone binary
         if: runner.os == 'Linux'
         env:
           GH_RUSTOP_OAUTH_CLIENT_ID: ${{ vars.GH_RUSTOP_OAUTH_CLIENT_ID }}
         run: |
-          cargo install cargo-deb --locked
+          command -v cargo-deb >/dev/null 2>&1 || cargo install cargo-deb --locked
           cargo deb -p gh-rustop
           mkdir -p dist
           cp target/debian/*.deb dist/
@@ -176,7 +355,7 @@ jobs:
         env:
           GH_RUSTOP_OAUTH_CLIENT_ID: ${{ vars.GH_RUSTOP_OAUTH_CLIENT_ID }}
         run: |
-          cargo build --release -p gh-rustop
+          cargo build --release --locked -p gh-rustop
           # Cargo names the MSVC PDB with underscores (`gh_rustop.pdb`) for binary `gh-rustop`.
           if (-not (Test-Path target\release\gh_rustop.pdb)) {
             throw "Expected target\release\gh_rustop.pdb to be emitted (R-127)"
@@ -211,6 +390,26 @@ jobs:
           name: gh-rustop-${{ matrix.os }}
           path: dist/*
           if-no-files-found: error
+      - name: Prune Cargo cache before save
+        if: (success() || failure()) && steps.cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          rm -rf target/release/build/gh-rustop target/release/build/gh-rustop-* target/release/build/xtask target/debian
+          rm -f target/release/gh-rustop* target/release/gh_rustop*
+          cargo_home=$(cygpath -u "${CARGO_HOME:-$HOME/.cargo}" 2>/dev/null || printf '%s' "${CARGO_HOME:-$HOME/.cargo}")
+          rm -f "$cargo_home/credentials.toml"
+      - uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
+        if: (success() || failure()) && steps.cache.outputs.cache-hit != 'true'
+        with:
+          path: |
+            ~/.cargo/bin/cargo-deb
+            ~/.cargo/registry/index
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/src
+            ~/.cargo/git/db
+            ~/.cargo/git/checkouts
+            target
+          key: ${{ runner.os }}-package-v3-${{ steps.rust.outputs.cachekey }}-${{ steps.deps.outputs.key }}
 
   release:
     name: publish GitHub Release
