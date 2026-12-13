@@ -23,6 +23,9 @@ use tokio::task::AbortHandle;
 use crate::Action;
 use crate::model::*;
 
+/// How long error banners and notices stay before they dismiss themselves.
+const BANNER_SECS: u64 = 10;
+
 pub(crate) type Apply = Box<dyn FnOnce(&mut Engine) + Send>;
 pub(crate) type OnRepoOpen = Box<dyn FnOnce(&mut Engine, RepoId) + Send>;
 /// A step [`Engine::run_op`] runs first, inside the same queued job (R-157).
@@ -853,13 +856,7 @@ impl Engine {
             .filter(|f| allow_repo_fix || !Self::fix_uses_selected_repo(f));
         let id = self.id();
         let output = err.git_output().map(|s| gh_rustop_platform::redact::redact(&s));
-        self.state.errors.push(ErrorBanner {
-            id,
-            title: title.to_string(),
-            message: gh_rustop_platform::redact::redact(&err.message),
-            git_output: output,
-            fix,
-        });
+        self.push_error(ErrorBanner { id, title: title.to_string(), message: gh_rustop_platform::redact::redact(&err.message), git_output: output, fix });
     }
 
     fn fix_uses_selected_repo(fix: &ErrorFix) -> bool {
@@ -885,7 +882,21 @@ impl Engine {
 
     pub fn error_text(&mut self, title: &str, message: &str, fix: Option<ErrorFix>) {
         let id = self.id();
-        self.state.errors.push(ErrorBanner { id, title: title.to_string(), message: gh_rustop_platform::redact::redact(message), git_output: None, fix });
+        self.push_error(ErrorBanner { id, title: title.to_string(), message: gh_rustop_platform::redact::redact(message), git_output: None, fix });
+    }
+
+    /// Shows an error banner, which goes away by itself after [`BANNER_SECS`].
+    pub fn push_error(&mut self, banner: ErrorBanner) {
+        self.dismiss_after(Duration::from_secs(BANNER_SECS), Action::DismissError(banner.id));
+        self.state.errors.push(banner);
+    }
+
+    fn dismiss_after(&self, after: Duration, action: Action) {
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(after).await;
+            let _ = tx.send(Msg::Action(action));
+        });
     }
 
     pub fn toast(&mut self, text: impl Into<String>) {
@@ -894,16 +905,13 @@ impl Engine {
         if self.state.toasts.len() > 4 {
             self.state.toasts.remove(0);
         }
-        let tx = self.tx.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(5)).await;
-            let _ = tx.send(Msg::Action(Action::DismissToast(id)));
-        });
+        self.dismiss_after(Duration::from_secs(5), Action::DismissToast(id));
     }
 
     pub fn notice(&mut self, text: impl Into<String>, actions: Vec<(String, Action)>) {
         let id = self.id();
         self.state.notices.push(Notice { id, text: text.into(), actions });
+        self.dismiss_after(Duration::from_secs(BANNER_SECS), Action::DismissNotice(id));
     }
 
     pub fn repo_mut(&mut self) -> Option<&mut RepoState> {

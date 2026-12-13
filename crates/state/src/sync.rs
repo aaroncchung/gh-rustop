@@ -109,7 +109,7 @@ impl Engine {
         );
         if err.kind == GitErrorKind::AuthenticationFailed && is_github {
             let id = self.id();
-            self.state.errors.push(ErrorBanner {
+            self.push_error(ErrorBanner {
                 id,
                 title: title.to_string(),
                 message: "GitHub didn't accept your credentials. Sign in again to continue.".into(),

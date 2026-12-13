@@ -847,7 +847,7 @@ impl Engine {
                         let _ = e.store.set_pending_sync(repo_id, Some(&pending));
                         if e.is_current(repo_id) {
                             let eid = e.id();
-                            e.state.errors.push(ErrorBanner {
+                            e.push_error(ErrorBanner {
                                 id: eid,
                                 title: "The commit was made, but the staging area couldn't be updated".into(),
                                 message: gh_rustop_platform::redact::redact(&err.message),
@@ -992,7 +992,7 @@ impl Engine {
                         // R-66: an automatic retry that fails (e.g. after a
                         // restart) shows the same error with Retry, once.
                         let eid = e.id();
-                        e.state.errors.push(ErrorBanner {
+                        e.push_error(ErrorBanner {
                             id: eid,
                             title: "A commit was made, but the staging area couldn't be updated".into(),
                             message: gh_rustop_platform::redact::redact(&err.message),
