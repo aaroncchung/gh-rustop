@@ -154,6 +154,11 @@ pub enum Action {
     SelectCommit(Option<ObjectId>),
     ToggleCommitMulti(ObjectId),
     SelectCommitFile(usize),
+    ReadFileHistory(Option<gh_rustop_git::file_history::FileQuery>),
+    OpenFileCommit {
+        id: ObjectId,
+        path: String,
+    },
 
     // ------------------------------------------------------------ graph
     LoadGraph,

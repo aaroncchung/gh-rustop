@@ -10,6 +10,7 @@ mod branches;
 mod changes;
 mod dialogs;
 mod diff;
+mod file_history;
 mod fuzzy;
 mod graph;
 mod history;

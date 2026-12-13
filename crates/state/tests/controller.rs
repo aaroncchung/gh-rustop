@@ -461,6 +461,32 @@ fn history_pages_and_search() {
 }
 
 #[test]
+fn file_history_opens_the_requested_file_in_a_multi_file_commit() {
+    use git::file_history::{FileQuery, FileResult};
+    let e = setup(Settings::default());
+    e.write("a.txt", "changed\n");
+    e.write("z.txt", "target\n");
+    e.git(&["add", "-A"]);
+    e.git(&["commit", "-qm", "multiple files"]);
+    e.open();
+    let id = git::ObjectId::from_hex(e.git(&["rev-parse", "HEAD"]).trim().as_bytes()).unwrap();
+    let path = "z.txt".to_string();
+    e.ctrl.send(Action::ReadFileHistory(Some(FileQuery::Files(id))));
+    e.ctrl.send(Action::ReadFileHistory(Some(FileQuery::Blame { revision: id, path: path.clone() })));
+    e.wait("blame replaces file list", |s| {
+        let result = s.repo.as_ref().and_then(|r| r.file_read.as_ref()).and_then(|read| read.result.as_ref());
+        matches!(result.map(Result::as_deref), Some(Ok(FileResult::Blame { lines, .. })) if lines[0].commit.id == id)
+    });
+    e.ctrl.send(Action::OpenFileCommit { id, path });
+    e.ctrl.send(Action::ReadFileHistory(None));
+    e.wait("target diff", |s| {
+        let Some(r) = s.repo.as_ref() else { return false };
+        let diff = r.history.as_ref().and_then(|h| h.detail.as_ref()?.diff.as_ref());
+        s.tab == Tab::History && r.file_read.is_none() && diff.is_some_and(|d| d.path == "z.txt")
+    });
+}
+
+#[test]
 fn graph_follows_options_and_ref_changes() {
     let e = setup(Settings::default());
     e.git(&["checkout", "-q", "-b", "feature"]);

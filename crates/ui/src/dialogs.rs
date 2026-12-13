@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
+use gh_rustop_state::git::file_history::FileQuery;
 use gh_rustop_state::store::settings::{Density, DiffLayout, PullStrategy, SwitchChanges, Theme};
 use gh_rustop_state::templates::{GITIGNORES, LICENSES};
 use gh_rustop_state::*;
@@ -39,6 +40,7 @@ pub enum Modal {
     None,
     Palette,
     RepoSwitcher,
+    File(FileQuery),
     Branches(BranchMode),
     CherryPickTo {
         oids: Vec<String>,
@@ -112,6 +114,7 @@ impl Modal {
     pub fn is_repo_scoped(&self) -> bool {
         match self {
             Modal::Branches(_)
+            | Modal::File(_)
             | Modal::CherryPickTo { .. }
             | Modal::CoAuthors
             | Modal::CreateBranch { .. }
@@ -243,7 +246,9 @@ impl AppView {
                 cx.notify();
                 return;
             }
-            Modal::Palette | Modal::RepoSwitcher | Modal::Branches(_) | Modal::CherryPickTo { .. } | Modal::CoAuthors => focus_filter = true,
+            Modal::Palette | Modal::RepoSwitcher | Modal::Branches(_) | Modal::CherryPickTo { .. } | Modal::CoAuthors | Modal::File(FileQuery::Files(_)) => {
+                focus_filter = true
+            }
             Modal::RenameBranch { old } => {
                 clear(&self.field_a.clone(), old, window, cx);
                 focus_a = true;
@@ -305,12 +310,20 @@ impl AppView {
         if matches!(m, Modal::CoAuthors) {
             self.send(Action::LoadCoAuthors);
         }
+        if let Modal::File(query) = &m {
+            self.picker_cache = None;
+            if let FileQuery::History { limit, .. } = query {
+                self.file_history_scroll.scroll_to_item(limit.saturating_sub(git::file_history::PAGE), ScrollStrategy::Top);
+            }
+            self.send_modal_repo_action(Action::ReadFileHistory(Some(query.clone())));
+        }
         self.modal = m;
         if focus_filter {
             let ph = match &self.modal {
                 Modal::Palette => "Search commands",
                 Modal::RepoSwitcher => "Find a repository",
                 Modal::CoAuthors => "Find a co-author",
+                Modal::File(_) => "Find a committed file",
                 _ => "Find a branch",
             };
             self.picker_visible = 0..0;
@@ -370,6 +383,9 @@ impl AppView {
             self.send(a);
         }
         if !matches!(self.modal, Modal::None) {
+            if matches!(self.modal, Modal::File(_)) {
+                self.send_modal_repo_action(Action::ReadFileHistory(None));
+            }
             self.summary_key = None;
             self.modal = Modal::None;
             self.modal_repo = None;
@@ -488,6 +504,9 @@ impl AppView {
         if has_repo {
             cmd!("Show changes", sc("ShowChanges"), |v: &mut AppView, _w, cx| v.select_panel(crate::shell::Panel::Changes, cx));
             cmd!("Show history", sc("ShowHistory"), |v: &mut AppView, _w, cx| v.select_panel(crate::shell::Panel::History, cx));
+            if self.head_revision().is_some() {
+                cmd!("File history and blame…", None, |v: &mut AppView, w, cx| v.pick_file_history(w, cx));
+            }
             cmd!("Show pull requests", sc("ShowPullRequests"), |v: &mut AppView, _w, cx| v.select_panel(crate::shell::Panel::PullRequests, cx));
             cmd!("Show branches", sc("ShowBranches"), |v: &mut AppView, _w, cx| v.select_panel(crate::shell::Panel::Branches, cx));
             cmd!("Show stashes", sc("ShowStashes"), |v: &mut AppView, _w, cx| v.select_panel(crate::shell::Panel::Stashes, cx));
@@ -590,6 +609,13 @@ impl AppView {
                 }
                 close = false;
             }
+            Modal::File(FileQuery::Files(revision)) => {
+                if let Some(path) = picked.and_then(|i| self.history_files().get(i)).cloned() {
+                    self.open_file_history(revision, path, false, window, cx);
+                }
+                return;
+            }
+            Modal::File(_) => return,
             Modal::RepoSwitcher => match picked.and_then(|i| self.state.repos.get(i)) {
                 Some(e) => self.send(Action::SelectRepo(e.record.id)),
                 None => close = false,
@@ -908,7 +934,9 @@ impl AppView {
             Overlay::Modal if crate::picker::is_picker(&self.modal) => return Some(self.render_picker(window, cx)),
             Overlay::Modal => {
                 let (t, b, f, wide) = self.render_modal(window, cx)?;
-                let w = if matches!(self.modal, Modal::Settings) {
+                let w = if matches!(self.modal, Modal::File(_)) {
+                    1100.
+                } else if matches!(self.modal, Modal::Settings) {
                     720.
                 } else if wide {
                     640.
@@ -997,6 +1025,7 @@ impl AppView {
         Some(match modal {
             Modal::None | Modal::Clone => return None,
             Modal::Palette | Modal::RepoSwitcher | Modal::Branches(_) | Modal::CherryPickTo { .. } | Modal::CoAuthors => return None,
+            Modal::File(query) => return Some(self.render_file_history(query, window, cx)),
             Modal::CreateBranch { start } => {
                 let cur = self.repo().and_then(|r| r.current_branch()).unwrap_or("HEAD").to_string();
                 let offers_default = self.offers_default_start(&start);
