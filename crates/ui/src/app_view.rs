@@ -28,6 +28,11 @@ pub struct AppView {
     pub list_focus: FocusHandle,
     pub branch_filter: Entity<InputState>,
     pub summary: Entity<InputState>,
+    pub generating: bool,
+    pub claude_auth: Option<summary::ClaudeAuth>,
+    pub summary_error: Option<&'static str>,
+    pub summary_key: Option<Entity<InputState>>,
+    pub saving_key: bool,
     pub description: Entity<InputState>,
     pub history_search: Entity<InputState>,
     pub modal_filter: Entity<InputState>,
@@ -174,7 +179,9 @@ impl AppView {
         for st in [summary.clone(), description.clone()] {
             subs.push(cx.subscribe_in(&st, window, |this: &mut Self, _, ev: &InputEvent, _, cx| {
                 if let InputEvent::Change = ev {
+                    this.summary_error = None;
                     this.schedule_draft_save(cx);
+                    cx.notify();
                 }
             }));
         }
@@ -237,6 +244,11 @@ impl AppView {
             list_focus: cx.focus_handle(),
             branch_filter,
             summary,
+            generating: false,
+            claude_auth: None,
+            summary_error: None,
+            summary_key: None,
+            saving_key: false,
             description,
             history_search,
             modal_filter,
@@ -400,6 +412,15 @@ impl AppView {
             && old.account.device_code.as_ref().map(|o| &o.user_code) != Some(&dc.user_code)
         {
             cx.write_to_clipboard(ClipboardItem::new_string(dc.user_code.clone()));
+        }
+        if old.settings.summaries != self.state.settings.summaries || old.selected != self.state.selected {
+            self.summary_error = None;
+        }
+        let (prev, current) = (&old.settings.summaries, &self.state.settings.summaries);
+        if prev.provider != current.provider || prev.use_api_key != current.use_api_key {
+            self.claude_auth = None;
+            self.summary_key = None;
+            self.local_toast = None;
         }
         if old.identity != self.state.identity && matches!(self.modal, Modal::Settings) {
             if let Some(id) = self.state.identity.as_ref() {
