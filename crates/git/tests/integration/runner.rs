@@ -2,8 +2,6 @@
 //! cancellation (R-55), spawn errors and signals (R-80), and the editor
 //! environment without a helper (R-132).
 
-mod common;
-
 #[cfg(unix)]
 use std::path::Path;
 #[cfg(unix)]
@@ -13,7 +11,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 #[cfg(unix)]
 use std::time::{Duration, Instant};
 
-use common::isolated_runner;
+use crate::common::isolated_runner;
 use gh_rustop_git::GitErrorKind;
 use gh_rustop_git::runner::HelperConfig;
 #[cfg(unix)]

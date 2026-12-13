@@ -620,6 +620,8 @@ impl AppView {
         // The file tab names a Changes file, so the header only names the
         // path in History, or while another tab's diff is still loading.
         let show_name = !changes || self.repo().and_then(|r| r.selected_file.as_deref()) != Some(ld.path.as_str());
+        let revision = if changes { self.head_revision() } else { self.repo().and_then(|r| r.history.as_ref()?.selected) };
+        let history_path = if changes { ld.old_path.clone().unwrap_or_else(|| path.clone()) } else { path.clone() };
         let hunks = text.map(|t| t.hunks.len()).unwrap_or(0);
         let name = match &ld.old_path {
             Some(o) if o != &ld.path => format!("{o} → {}", ld.path),
@@ -644,6 +646,12 @@ impl AppView {
                 el.child(div().flex_none().text_color(p.warn).child(format!("mode {:o} → {:o}", ld.diff.old_mode, ld.diff.new_mode)))
             })
             .child(div().flex_1().min_w_0().truncate().text_color(p.faint).when(show_name, |el| el.child(name)))
+            .when_some(revision, |el, rev| {
+                el.child(
+                    kit::icon_button("diff-history", Ico::History, self.tip("File history and blame"))
+                        .on_click(cx.listener(move |this, _, w, cx| this.open_file_history(rev, history_path.clone(), false, w, cx))),
+                )
+            })
             .child(kit::segmented("diff-layout", &["Unified", "Split"], usize::from(self.diff_split), p, m, {
                 let view = cx.entity().downgrade();
                 move |i, _, cx| {

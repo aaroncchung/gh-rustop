@@ -2,7 +2,7 @@ use gh_rustop_state::store::settings::{
     SummaryProvider::{self, *},
     SummarySettings,
 };
-use gh_rustop_state::summary::{ClaudeAuth, available, claude_auth, key_env, still_current};
+use gh_rustop_state::summary::{ADD_KEY_FOR_MODELS, ClaudeAuth, SummaryModel, available, claude_auth, key_env, still_current, valid_model};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::button::{Button, ButtonVariants};
@@ -13,6 +13,25 @@ use gpui_component::{Disableable, Sizable, h_flex, v_flex};
 use crate::app_view::{AppView, on_menu};
 use crate::dialogs::{Modal, SUMMARY_SECTION};
 use crate::kit::{Ico, icon};
+
+#[derive(Debug, Default)]
+pub(crate) struct ModelCatalog {
+    pub(crate) key: Option<(SummaryProvider, bool)>,
+    pub(crate) loading: bool,
+    pub(crate) models: Vec<SummaryModel>,
+    pub(crate) error: Option<&'static str>,
+    pub(crate) generation: u64,
+}
+
+impl ModelCatalog {
+    pub(crate) fn reset(&mut self) {
+        self.key = None;
+        self.loading = false;
+        self.models.clear();
+        self.error = None;
+        self.generation = self.generation.wrapping_add(1);
+    }
+}
 
 fn auth_label(auth: ClaudeAuth) -> &'static str {
     match auth {
@@ -28,19 +47,8 @@ fn needs_confirmation(previous: Option<ClaudeAuth>, current: ClaudeAuth) -> bool
     previous.unwrap_or(ClaudeAuth::Account) != current
 }
 
-fn models(provider: SummaryProvider, api: bool) -> &'static [(&'static str, &'static str)] {
-    match (provider, api) {
-        (OpenAi, false) => &[("CLI default", ""), ("GPT-5.4 mini", "gpt-5.4-mini"), ("GPT-5.4", "gpt-5.4"), ("GPT-6.2 Sol", "gpt-6.2-sol")],
-        (OpenAi, true) => &[("GPT-5.4 mini", "gpt-5.4-mini"), ("GPT-5.4 nano", "gpt-5.4-nano"), ("GPT-5.4", "gpt-5.4"), ("GPT-6.2 Sol", "gpt-6.2-sol")],
-        (Anthropic, false) => &[("CLI default", ""), ("Haiku", "haiku"), ("Sonnet", "sonnet"), ("Opus", "opus")],
-        (Anthropic, true) => &[("Haiku 4.5", "claude-haiku-4-5"), ("Sonnet 5", "claude-sonnet-5"), ("Opus 4.8", "claude-opus-4-8")],
-        (Google, false) => &[("CLI default", ""), ("Gemini 4 Hydrogen", "Gemini 4 Hydrogen"), ("Gemini 4 Neon", "Gemini 4 Neon")],
-        (Google, true) => &[("Gemini 3.5 Flash-Lite", "gemini-3.5-flash-lite"), ("Gemini 3.8 Flash", "gemini-3.8-flash")],
-    }
-}
-
 fn reset_model(settings: &mut SummarySettings) {
-    settings.model = settings.provider.map(|p| models(p, settings.use_api_key)[0].1).unwrap_or_default().into();
+    settings.model.clear();
 }
 
 fn active_provider(settings: &SummarySettings) -> Option<SummaryProvider> {
@@ -58,7 +66,69 @@ fn choose_provider(settings: &mut SummarySettings, provider: Option<SummaryProvi
     reset_model(settings);
 }
 
+fn picker_options(catalog: &ModelCatalog, use_api_key: bool) -> Vec<SummaryModel> {
+    if !catalog.models.is_empty() {
+        catalog.models.clone()
+    } else if !use_api_key {
+        vec![SummaryModel { id: String::new(), label: "CLI default".into() }]
+    } else {
+        Vec::new()
+    }
+}
+
+fn needs_manual_model_input(loading: bool, load_error: Option<&'static str>) -> bool {
+    !loading && load_error.is_some_and(|err| err != ADD_KEY_FOR_MODELS)
+}
+
+fn selected_label(options: &[SummaryModel], current: &str, use_api_key: bool, loading: bool) -> String {
+    if let Some(found) = options.iter().find(|m| m.id == current) {
+        return found.label.clone();
+    }
+    if !current.is_empty() {
+        return current.to_owned();
+    }
+    if !use_api_key {
+        "CLI default".into()
+    } else if loading {
+        "Loading models…".into()
+    } else {
+        "Choose a model".into()
+    }
+}
+
 impl AppView {
+    pub(crate) fn refresh_summary_models(&mut self, provider: SummaryProvider, use_api_key: bool, cx: &mut Context<Self>) {
+        self.summary_model_input = None;
+        self.summary_models.key = Some((provider, use_api_key));
+        self.summary_models.loading = true;
+        self.summary_models.models.clear();
+        self.summary_models.error = None;
+        self.summary_models.generation = self.summary_models.generation.wrapping_add(1);
+        let generation = self.summary_models.generation;
+        let ctrl = self.ctrl.clone();
+        cx.spawn(async move |this, cx| {
+            let result = ctrl.list_summary_models(provider, use_api_key).await;
+            let _ = this.update(cx, |v, cx| {
+                if v.summary_models.generation != generation || v.summary_models.key != Some((provider, use_api_key)) {
+                    return;
+                }
+                v.summary_models.loading = false;
+                match result {
+                    Ok(models) => {
+                        v.summary_models.models = models;
+                        v.summary_models.error = None;
+                    }
+                    Err(err) => {
+                        v.summary_models.models.clear();
+                        v.summary_models.error = Some(err);
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
     pub(crate) fn settings_summaries(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let s = self.state.settings.summaries.clone();
         let p = self.palette(cx);
@@ -83,20 +153,41 @@ impl AppView {
                 cx,
             ));
         let Some(provider) = active else { return panel.child(privacy).into_any_element() };
-        let options = models(provider, s.use_api_key);
-        let selected = options.iter().find(|(_, id)| *id == s.model).map_or(s.model.as_str(), |(label, _)| *label);
+        if self.summary_models.key != Some((provider, s.use_api_key)) {
+            self.refresh_summary_models(provider, s.use_api_key, cx);
+        }
+        let loading = self.summary_models.loading;
+        let load_error = self.summary_models.error;
+        let options = picker_options(&self.summary_models, s.use_api_key);
+        let selected = selected_label(&options, &s.model, s.use_api_key, loading);
+        let current_model = s.model.clone();
         let view = cx.entity().downgrade();
-        let picker = Button::new("summary-model").small().label(selected.to_owned()).child(icon(Ico::ChevronDown).size(px(12.))).dropdown_menu_with_anchor(
+        let picker = Button::new("summary-model").small().label(selected).child(icon(Ico::ChevronDown).size(px(12.))).dropdown_menu_with_anchor(
             Corner::TopRight,
             move |mut menu, _, _| {
-                for &(label, id) in options {
-                    menu = menu.item(PopupMenuItem::new(label).on_click(on_menu(&view, move |v, _, _| {
-                        v.update(|s| s.summaries.model = id.into());
+                menu = menu.scrollable(true).max_h(px(320.));
+                for m in &options {
+                    let id = m.id.clone();
+                    menu = menu.item(PopupMenuItem::new(m.label.clone()).checked(m.id == current_model).on_click(on_menu(&view, move |v, _, _| {
+                        v.update(|s| s.summaries.model = id.clone());
                     })));
+                }
+                if loading {
+                    menu = menu.item(PopupMenuItem::new("Loading models…").disabled(true));
+                } else if options.is_empty()
+                    && let Some(err) = load_error
+                {
+                    menu = menu.item(PopupMenuItem::new(err).disabled(true));
                 }
                 menu
             },
         );
+        let refresh =
+            Button::new("refresh-summary-models").ghost().small().icon(icon(Ico::RefreshCw)).disabled(loading).on_click(cx.listener(move |v, _, _, cx| {
+                v.refresh_summary_models(provider, s.use_api_key, cx);
+                cx.notify();
+            }));
+        let model_control = h_flex().gap_1().items_center().child(picker).child(refresh);
         let access = if available(provider, !s.use_api_key) {
             self.choice(
                 "summary-access",
@@ -114,7 +205,30 @@ impl AppView {
         } else {
             self.setting_row("Access", None, div().text_sm().child("Antigravity CLI only"), false, cx)
         };
-        let panel = panel.child(access).child(self.setting_row("Model", None, picker, false, cx));
+        let manual_input = needs_manual_model_input(loading, load_error).then(|| {
+            let field = self.summary_model_input.get_or_insert_with(|| {
+                let placeholder = match (provider, s.use_api_key) {
+                    (OpenAi, _) => "Model ID (e.g. gpt-5.4-mini)",
+                    (Anthropic, true) => "Model ID (e.g. claude-haiku-4-5)",
+                    (Anthropic, false) => "Model ID or alias (e.g. haiku)",
+                    (Google, true) => "Model ID (e.g. gemini-3.8-flash)",
+                    (Google, false) => "Model ID (e.g. gemini-4-hydrogen)",
+                };
+                cx.new(|cx| InputState::new(window, cx).placeholder(placeholder))
+            });
+            h_flex().w_full().gap_2().child(Input::new(field).small().flex_1().min_w_0()).child(
+                Button::new("set-summary-model")
+                    .small()
+                    .label("Use model")
+                    .on_click(cx.listener(move |v, _, _, cx| v.apply_custom_model(provider, s.use_api_key, cx))),
+            )
+        });
+        let panel = panel
+            .child(access)
+            .child(self.setting_row("Model", None, model_control, false, cx))
+            .when(loading, |el| el.child(div().text_sm().text_color(p.muted).child("Loading available models…")))
+            .when(!loading, |el| el.when_some(load_error, |el, err| el.child(div().text_sm().text_color(p.warn).child(err))))
+            .when_some(manual_input, |el, row| el.child(row));
         if !s.use_api_key {
             let help = match provider {
                 OpenAi => "Sign in to Codex CLI with ChatGPT using codex login.",
@@ -124,6 +238,7 @@ impl AppView {
                 Google => "Sign in to Antigravity CLI using agy login.",
             };
             return panel
+                .when_some(self.local_toast.clone(), |el, text| el.child(div().text_sm().child(text)))
                 .child(div().text_sm().text_color(p.muted).child(format!("{help} The CLI must be on PATH.")))
                 .when(provider == Anthropic, |el| {
                     let status = self.claude_auth.map_or_else(
@@ -169,6 +284,20 @@ impl AppView {
             .into_any_element()
     }
 
+    fn apply_custom_model(&mut self, provider: SummaryProvider, use_api_key: bool, cx: &mut Context<Self>) {
+        let Some(field) = self.summary_model_input.as_ref() else { return };
+        let id = field.read(cx).value().trim().to_owned();
+        if id.is_empty() || !valid_model(provider, use_api_key, &id) {
+            self.local_toast = Some("Enter a valid model ID.".into());
+            cx.notify();
+            return;
+        }
+        self.summary_model_input = None;
+        self.local_toast = None;
+        self.update(|s| s.summaries.model = id);
+        cx.notify();
+    }
+
     fn change_key(&mut self, provider: SummaryProvider, save: bool, cx: &mut Context<Self>) {
         let key = if save {
             let Some(field) = self.summary_key.as_ref() else { return };
@@ -191,8 +320,15 @@ impl AppView {
             let result = ctrl.set_summary_key(provider, key).await;
             let _ = this.update(cx, |v, cx| {
                 v.saving_key = false;
-                if v.modal == Modal::Settings && v.settings_section == SUMMARY_SECTION && v.state.settings.summaries.provider == Some(provider) {
+                let ok = result.is_ok();
+                let viewing = v.modal == Modal::Settings && v.settings_section == SUMMARY_SECTION && v.state.settings.summaries.provider == Some(provider);
+                if viewing {
                     v.local_toast = Some(result.unwrap_or_else(str::to_owned));
+                    if ok && v.state.settings.summaries.use_api_key {
+                        v.refresh_summary_models(provider, true, cx);
+                    }
+                } else if ok {
+                    v.summary_models.reset();
                 }
                 cx.notify();
             });
@@ -302,19 +438,40 @@ impl AppView {
 
 #[cfg(test)]
 mod tests {
-    use super::{Anthropic, Google, OpenAi, SummarySettings, active_provider, available, choose_provider, models};
+    use super::{
+        ADD_KEY_FOR_MODELS, Anthropic, Google, ModelCatalog, OpenAi, SummaryModel, SummarySettings, active_provider, available, choose_provider,
+        needs_manual_model_input, picker_options, selected_label,
+    };
 
     #[test]
-    fn provider_changes_select_a_supported_model_and_access_method() {
-        let mut s = SummarySettings::default();
+    fn provider_changes_select_a_supported_access_method_and_clear_stale_model() {
+        let mut s = SummarySettings { provider: Some(OpenAi), use_api_key: false, model: "old-model".into() };
         for provider in [Anthropic, Google, OpenAi] {
             choose_provider(&mut s, Some(provider));
             assert_eq!(active_provider(&s), Some(provider));
-            assert_eq!(s.model, models(provider, s.use_api_key)[0].1);
-            if s.use_api_key {
-                assert!(!s.model.is_empty());
-            }
+            assert!(s.model.is_empty());
         }
+    }
+
+    #[test]
+    fn picker_options_and_labels_reflect_catalog_state() {
+        let mut catalog = ModelCatalog::default();
+        assert_eq!(picker_options(&catalog, false), vec![SummaryModel { id: String::new(), label: "CLI default".into() }]);
+        assert!(picker_options(&catalog, true).is_empty());
+        assert_eq!(selected_label(&[], "", true, true), "Loading models…");
+        assert_eq!(selected_label(&[], "", true, false), "Choose a model");
+        assert_eq!(selected_label(&[], "saved-id", true, true), "saved-id");
+        assert!(!needs_manual_model_input(true, Some("failed")));
+        assert!(!needs_manual_model_input(false, None));
+        assert!(!needs_manual_model_input(false, Some(ADD_KEY_FOR_MODELS)));
+        assert!(needs_manual_model_input(false, Some("API key lacks permission to list models.")));
+
+        catalog.models =
+            vec![SummaryModel { id: String::new(), label: "CLI default (Opus 5.5)".into() }, SummaryModel { id: "haiku".into(), label: "Haiku 5.5".into() }];
+        let opts = picker_options(&catalog, false);
+        assert_eq!(selected_label(&opts, "", false, false), "CLI default (Opus 5.5)");
+        assert_eq!(selected_label(&opts, "haiku", false, false), "Haiku 5.5");
+        assert_eq!(selected_label(&opts, "custom", false, false), "custom");
     }
 
     #[test]

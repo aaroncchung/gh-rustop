@@ -1,6 +1,4 @@
-mod common;
-
-use common::Fixture;
+use crate::common::Fixture;
 use gh_rustop_git::ObjectId;
 use gh_rustop_git::graph::{GraphWalk, SegKind};
 

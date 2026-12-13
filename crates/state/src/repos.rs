@@ -36,6 +36,7 @@ impl RepoState {
             selected_file: None,
             diff: None,
             history: None,
+            file_read: None,
             graph: None,
             graph_options: GraphOptions::default(),
             graph_error: None,
@@ -501,7 +502,10 @@ impl Engine {
         self.clear_repo_feedback();
         self.watcher = None;
         self.refresh_scheduled = false;
-        for t in [self.status_task.take(), self.diff_task.take(), self.history_diff_task.take(), self.refs_task.take()].into_iter().flatten() {
+        for t in [self.status_task.take(), self.file_read_task.take(), self.diff_task.take(), self.history_diff_task.take(), self.refs_task.take()]
+            .into_iter()
+            .flatten()
+        {
             t.abort();
         }
     }

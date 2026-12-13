@@ -23,6 +23,9 @@ use tokio::task::AbortHandle;
 use crate::Action;
 use crate::model::*;
 
+/// How long error banners and notices stay before they dismiss themselves.
+const BANNER_SECS: u64 = 10;
+
 pub(crate) type Apply = Box<dyn FnOnce(&mut Engine) + Send>;
 pub(crate) type OnRepoOpen = Box<dyn FnOnce(&mut Engine, RepoId) + Send>;
 /// A step [`Engine::run_op`] runs first, inside the same queued job (R-157).
@@ -85,6 +88,7 @@ pub struct ControllerConfig {
 pub struct Controller {
     pub(crate) tx: mpsc::UnboundedSender<Msg>,
     shared: Arc<RwLock<Arc<AppState>>>,
+    published: tokio::sync::watch::Receiver<u64>,
     runtime: tokio::runtime::Handle,
     next_helper_id: Arc<AtomicU64>,
     _rt: Option<Arc<OwnedRuntime>>,
@@ -168,7 +172,8 @@ impl Controller {
         let mut state = AppState::new(cfg.settings.clone());
         state.settings_error = cfg.settings_error.clone();
         let shared = Arc::new(RwLock::new(Arc::new(state.clone())));
-        let ctrl = Self { tx: tx.clone(), shared: shared.clone(), runtime: runtime.clone(), next_helper_id: Arc::default(), _rt: None };
+        let (pub_tx, pub_rx) = tokio::sync::watch::channel(0u64);
+        let ctrl = Self { tx: tx.clone(), shared: shared.clone(), published: pub_rx, runtime: runtime.clone(), next_helper_id: Arc::default(), _rt: None };
         let helper_ctrl = cfg.helpers.then(|| ctrl.clone());
         // R-131: opening the database, the helper endpoint and finding Git
         // are file I/O, so they happen on the runtime, never on the UI
@@ -208,6 +213,7 @@ impl Controller {
                 git_env: cfg.git_env.clone(),
                 tx,
                 shared,
+                published: pub_tx,
                 notify,
                 queues: HashMap::new(),
                 repo_common_dirs: HashMap::new(),
@@ -217,6 +223,7 @@ impl Controller {
                 refs_task: None,
                 diff_task: None,
                 history_diff_task: None,
+                file_read_task: None,
                 search_task: None,
                 search_cancel: None,
                 walk_all_cancel: None,
@@ -341,17 +348,19 @@ impl Controller {
     /// Waits until in-flight status, ref, and diff reads have finished and
     /// applied their results to the published state (tests).
     pub async fn wait_reads(&self, timeout: Duration) -> bool {
-        let start = Instant::now();
+        let mut rx = self.published.clone();
+        let deadline = tokio::time::Instant::now() + timeout;
         loop {
+            let _ = rx.borrow_and_update();
             self.flush().await;
-            let (tx, rx) = tokio::sync::oneshot::channel();
+            let (tx, done_rx) = tokio::sync::oneshot::channel();
             let _ = self.tx.send(Msg::Apply(Box::new(move |e: &mut Engine| {
                 let done = e.status_task.as_ref().is_none_or(|t| t.is_finished())
                     && e.refs_task.as_ref().is_none_or(|t| t.is_finished())
                     && e.diff_task.as_ref().is_none_or(|t| t.is_finished());
                 let _ = tx.send(done);
             })));
-            if rx.await.unwrap_or(false) {
+            if done_rx.await.unwrap_or(false) {
                 self.flush().await;
                 let (tx2, rx2) = tokio::sync::oneshot::channel();
                 let _ = self.tx.send(Msg::Apply(Box::new(move |e: &mut Engine| {
@@ -364,23 +373,27 @@ impl Controller {
                     return true;
                 }
             }
-            if start.elapsed() >= timeout {
+            let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now()) else {
                 return false;
-            }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            };
+            let _ = tokio::time::timeout(remaining.min(Duration::from_millis(10)), rx.changed()).await;
         }
     }
 
     /// Waits until `pred` holds for the published state (tests).
     pub async fn wait_for(&self, timeout: Duration, pred: impl Fn(&AppState) -> bool) -> bool {
-        let start = Instant::now();
-        while start.elapsed() < timeout {
+        let mut rx = self.published.clone();
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let _ = rx.borrow_and_update();
             if pred(&self.snapshot()) {
                 return true;
             }
-            tokio::time::sleep(Duration::from_millis(10)).await;
+            let Some(remaining) = deadline.checked_duration_since(tokio::time::Instant::now()) else {
+                return pred(&self.snapshot());
+            };
+            let _ = tokio::time::timeout(remaining.min(Duration::from_millis(50)), rx.changed()).await;
         }
-        pred(&self.snapshot())
     }
 }
 
@@ -391,6 +404,7 @@ pub(crate) struct Engine {
     pub git_env: Vec<(String, String)>,
     pub tx: mpsc::UnboundedSender<Msg>,
     shared: Arc<RwLock<Arc<AppState>>>,
+    published: tokio::sync::watch::Sender<u64>,
     notify: Arc<dyn Fn() + Send + Sync>,
     queues: HashMap<QueueKey, WriteQueue>,
     /// Cached `common_dir` of each repo, for queueing writes to repos that
@@ -403,6 +417,7 @@ pub(crate) struct Engine {
     pub refs_task: Option<AbortHandle>,
     pub diff_task: Option<AbortHandle>,
     pub history_diff_task: Option<AbortHandle>,
+    pub file_read_task: Option<AbortHandle>,
     pub search_task: Option<AbortHandle>,
     pub search_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// Stops a running full history walk (R-140).
@@ -580,6 +595,7 @@ impl Engine {
     pub fn publish(&mut self) {
         self.dirty = false;
         *self.shared.write() = Arc::new(self.state.clone());
+        self.published.send_modify(|n| *n = n.wrapping_add(1));
         (self.notify)();
     }
 
@@ -843,13 +859,7 @@ impl Engine {
             .filter(|f| allow_repo_fix || !Self::fix_uses_selected_repo(f));
         let id = self.id();
         let output = err.git_output().map(|s| gh_rustop_platform::redact::redact(&s));
-        self.state.errors.push(ErrorBanner {
-            id,
-            title: title.to_string(),
-            message: gh_rustop_platform::redact::redact(&err.message),
-            git_output: output,
-            fix,
-        });
+        self.push_error(ErrorBanner { id, title: title.to_string(), message: gh_rustop_platform::redact::redact(&err.message), git_output: output, fix });
     }
 
     fn fix_uses_selected_repo(fix: &ErrorFix) -> bool {
@@ -875,7 +885,21 @@ impl Engine {
 
     pub fn error_text(&mut self, title: &str, message: &str, fix: Option<ErrorFix>) {
         let id = self.id();
-        self.state.errors.push(ErrorBanner { id, title: title.to_string(), message: gh_rustop_platform::redact::redact(message), git_output: None, fix });
+        self.push_error(ErrorBanner { id, title: title.to_string(), message: gh_rustop_platform::redact::redact(message), git_output: None, fix });
+    }
+
+    /// Shows an error banner, which goes away by itself after [`BANNER_SECS`].
+    pub fn push_error(&mut self, banner: ErrorBanner) {
+        self.dismiss_after(Duration::from_secs(BANNER_SECS), Action::DismissError(banner.id));
+        self.state.errors.push(banner);
+    }
+
+    fn dismiss_after(&self, after: Duration, action: Action) {
+        let tx = self.tx.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(after).await;
+            let _ = tx.send(Msg::Action(action));
+        });
     }
 
     pub fn toast(&mut self, text: impl Into<String>) {
@@ -884,16 +908,13 @@ impl Engine {
         if self.state.toasts.len() > 4 {
             self.state.toasts.remove(0);
         }
-        let tx = self.tx.clone();
-        tokio::spawn(async move {
-            tokio::time::sleep(Duration::from_secs(5)).await;
-            let _ = tx.send(Msg::Action(Action::DismissToast(id)));
-        });
+        self.dismiss_after(Duration::from_secs(5), Action::DismissToast(id));
     }
 
     pub fn notice(&mut self, text: impl Into<String>, actions: Vec<(String, Action)>) {
         let id = self.id();
         self.state.notices.push(Notice { id, text: text.into(), actions });
+        self.dismiss_after(Duration::from_secs(BANNER_SECS), Action::DismissNotice(id));
     }
 
     pub fn repo_mut(&mut self) -> Option<&mut RepoState> {
@@ -1017,6 +1038,11 @@ impl Engine {
             SelectCommit(c) => self.select_commit(c),
             ToggleCommitMulti(c) => self.toggle_commit_multi(c),
             SelectCommitFile(i) => self.select_commit_file(i),
+            ReadFileHistory(query) => self.read_file_history(query),
+            OpenFileCommit { id, path } => {
+                self.select_tab(Tab::History);
+                self.select_commit_at(Some(id), Some(path));
+            }
             LoadGraph => self.load_graph(),
             LoadGraphMore => self.load_graph_more(),
             SetGraphOptions(o) => self.set_graph_options(o),
@@ -1481,6 +1507,9 @@ impl Engine {
                     return;
                 }
                 e.refresh_scheduled = false;
+                if !e.state.focused {
+                    return;
+                }
                 e.refresh_status();
                 e.refresh_refs();
             })));

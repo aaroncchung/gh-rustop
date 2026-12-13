@@ -6,6 +6,7 @@
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
+use gh_rustop_state::git::file_history::FileQuery;
 use gh_rustop_state::{Action, AppState};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -97,7 +98,7 @@ pub(crate) struct PickerCache {
 }
 
 pub fn is_picker(m: &Modal) -> bool {
-    matches!(m, Modal::Palette | Modal::RepoSwitcher | Modal::Branches(_) | Modal::CherryPickTo { .. } | Modal::CoAuthors)
+    matches!(m, Modal::Palette | Modal::RepoSwitcher | Modal::Branches(_) | Modal::CherryPickTo { .. } | Modal::CoAuthors | Modal::File(FileQuery::Files(_)))
 }
 
 impl AppView {
@@ -113,6 +114,7 @@ impl AppView {
         let entries: Vec<Entry> = match &self.modal {
             Modal::Palette => self.palette_commands().into_iter().enumerate().map(|(i, (l, s, _))| (i, l, s.unwrap_or("").to_string(), None)).collect(),
             Modal::RepoSwitcher => self.repo_entries(),
+            Modal::File(_) => self.history_files().iter().enumerate().map(|(i, path)| (i, path.clone(), String::new(), None)).collect(),
             Modal::Branches(_) => self
                 .branch_entries()
                 .into_iter()
@@ -188,6 +190,7 @@ impl AppView {
         match &self.modal {
             Modal::Palette => "Commands".into(),
             Modal::RepoSwitcher => "Repositories".into(),
+            Modal::File(_) => "File history and blame".into(),
             Modal::Branches(BranchMode::Switch) => "Switch branch".into(),
             Modal::Branches(BranchMode::Merge) => "Merge into current branch".into(),
             Modal::Branches(BranchMode::Squash) => "Squash and merge into current".into(),
@@ -352,7 +355,7 @@ impl AppView {
                     .child(div().flex_none().text_size(m.caption).text_color(p.faint).child(self.picker_title())),
             )
             .child(div().py_1().child(if n_items == 0 {
-                div().h(row_h).px_3().flex().items_center().text_size(m.small).text_color(p.muted).child("Nothing matches").into_any_element()
+                div().h(row_h).px_3().flex().items_center().text_size(m.small).text_color(p.muted).child(self.file_picker_message()).into_any_element()
             } else {
                 list.into_any_element()
             }))
