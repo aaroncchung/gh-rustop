@@ -12,7 +12,7 @@ use gpui::*;
 use gpui_component::input::Input;
 use gpui_component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_component::resizable::{resizable_panel, v_resizable};
-use gpui_component::{ActiveTheme, Sizable, h_flex, v_flex};
+use gpui_component::{ActiveTheme, Disableable, Sizable, h_flex, v_flex};
 
 use crate::app_view::{AppView, on_menu};
 use crate::dialogs::Modal;
@@ -127,10 +127,16 @@ impl AppView {
         }
         let p = self.palette(cx);
         let m = self.metrics();
-        let header = kit::panel_header("History", p, m).child(
-            kit::icon_button("compare", Ico::GitCompare, self.tip("Compare with a branch"))
-                .on_click(cx.listener(|this, _, _, cx| this.select_panel(Panel::Branches, cx))),
-        );
+        let header = kit::panel_header("History", p, m)
+            .child(
+                kit::icon_button("file-history", Ico::File, self.tip("File history and blame"))
+                    .disabled(self.head_revision().is_none())
+                    .on_click(cx.listener(|this, _, w, cx| this.pick_file_history(w, cx))),
+            )
+            .child(
+                kit::icon_button("compare", Ico::GitCompare, self.tip("Compare with a branch"))
+                    .on_click(cx.listener(|this, _, _, cx| this.select_panel(Panel::Branches, cx))),
+            );
         v_flex()
             .size_full()
             .child(header)
@@ -404,6 +410,7 @@ impl AppView {
                     }),
             );
         let row_h = m.row;
+        let revision = h.selected;
         let file_list = uniform_list(
             "commit-files",
             files.len(),
@@ -429,6 +436,7 @@ impl AppView {
                                 .child(div().flex_none().max_w(px(260.)).truncate().child(util::file_name(&path).to_string()))
                                 .child(div().flex_1().min_w_0().truncate().text_size(m.small).text_color(p.faint).child(util::dir_name(&path).to_string()))
                                 .child(kit::status_badge(letter, color, m))
+                                .context_menu(this.file_history_menu(revision, path, cx))
                                 .into_any_element(),
                         )
                     })

@@ -220,6 +220,7 @@ impl Controller {
                 refs_task: None,
                 diff_task: None,
                 history_diff_task: None,
+                file_read_task: None,
                 search_task: None,
                 search_cancel: None,
                 walk_all_cancel: None,
@@ -412,6 +413,7 @@ pub(crate) struct Engine {
     pub refs_task: Option<AbortHandle>,
     pub diff_task: Option<AbortHandle>,
     pub history_diff_task: Option<AbortHandle>,
+    pub file_read_task: Option<AbortHandle>,
     pub search_task: Option<AbortHandle>,
     pub search_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// Stops a running full history walk (R-140).
@@ -1025,6 +1027,11 @@ impl Engine {
             SelectCommit(c) => self.select_commit(c),
             ToggleCommitMulti(c) => self.toggle_commit_multi(c),
             SelectCommitFile(i) => self.select_commit_file(i),
+            ReadFileHistory(query) => self.read_file_history(query),
+            OpenFileCommit { id, path } => {
+                self.select_tab(Tab::History);
+                self.select_commit_at(Some(id), Some(path));
+            }
             LoadGraph => self.load_graph(),
             LoadGraphMore => self.load_graph_more(),
             SetGraphOptions(o) => self.set_graph_options(o),

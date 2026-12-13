@@ -76,6 +76,7 @@ pub struct AppView {
     pub expanded_output: HashSet<u64>,
     pub(crate) lines_picked_cache: Option<(Arc<Vec<bool>>, Arc<gh_rustop_state::git::diff::FileDiff>, (usize, usize))>,
     pub history_scroll: UniformListScrollHandle,
+    pub file_history_scroll: UniformListScrollHandle,
     /// R-118: `End` was pressed for this history generation; `true` once
     /// the walk is done and the last row's page was requested.
     pub history_end_pending: Option<(u64, bool)>,
@@ -283,6 +284,7 @@ impl AppView {
             expanded_output: HashSet::new(),
             lines_picked_cache: None,
             history_scroll: UniformListScrollHandle::new(),
+            file_history_scroll: UniformListScrollHandle::new(),
             history_end_pending: None,
             graph_scroll: UniformListScrollHandle::new(),
             graph_jump: None,

@@ -141,6 +141,13 @@ impl PageCache {
 }
 
 #[derive(Clone)]
+pub struct FileRead {
+    pub generation: u64,
+    pub query: gh_rustop_git::file_history::FileQuery,
+    pub result: Option<Result<Arc<gh_rustop_git::file_history::FileResult>, String>>,
+}
+
+#[derive(Clone)]
 pub struct HistoryState {
     pub walk: Arc<HistoryWalk>,
     pub generation: u64,
@@ -375,6 +382,7 @@ pub struct RepoState {
     pub selected_file: Option<String>,
     pub diff: Option<LoadedDiff>,
     pub history: Option<HistoryState>,
+    pub file_read: Option<FileRead>,
     pub graph: Option<GraphState>,
     pub graph_options: GraphOptions,
     /// Why the graph couldn't be built; cleared when the refs change.

@@ -550,7 +550,10 @@ impl AppView {
             })
             .child(kit::status_badge(letter, color, m));
         let view = cx.entity().downgrade();
-        row.context_menu(move |menu, _, cx| {
+        let revision = self.head_revision();
+        let history_menu = self.file_history_menu(revision, f.old_path.clone().unwrap_or_else(|| f.path.clone()), cx);
+        row.context_menu(move |menu, window, cx| {
+            let menu = if revision.is_some() { history_menu(menu, window, cx).separator() } else { menu };
             let p = path.to_string();
             let (sides, delete_modify, marked, can_mark) = view
                 .read_with(cx, |v, _| {

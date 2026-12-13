@@ -283,7 +283,28 @@ impl Engine {
         );
     }
 
+    pub fn read_file_history(&mut self, query: Option<gh_rustop_git::file_history::FileQuery>) {
+        if let Some(task) = self.file_read_task.take() {
+            task.abort();
+        }
+        let generation = self.id();
+        let Some(repo) = self.repo_mut() else { return };
+        repo.file_read = None;
+        let Some(query) = query else { return };
+        let (id, wd) = (repo.id, repo.paths.workdir.clone());
+        repo.file_read = Some(FileRead { generation, query: query.clone(), result: None });
+        let runner = self.runner.clone();
+        self.file_read_task = Some(self.spawn(async move { query.read(&runner, &wd).await }, move |e, result| {
+            let Some(read) = e.repo_mut_if(id).and_then(|r| r.file_read.as_mut()).filter(|r| r.generation == generation) else { return };
+            read.result = Some(result.map(Arc::new).map_err(|err| gh_rustop_platform::redact::redact(&err.message)));
+        }));
+    }
+
     pub fn select_commit(&mut self, c: Option<ObjectId>) {
+        self.select_commit_at(c, None);
+    }
+
+    pub fn select_commit_at(&mut self, c: Option<ObjectId>, path: Option<String>) {
         let Some((id, generation, _)) = self.history_gen() else { return };
         let Some(h) = self.history_mut(id, generation) else { return };
         h.selected = c;
@@ -311,7 +332,10 @@ impl Engine {
                 }
                 match r {
                     Ok((info, files)) => {
-                        let first = if files.is_empty() { None } else { Some(0) };
+                        let first = match path {
+                            Some(path) => files.iter().position(|f| f.new_path == path).or_else(|| files.iter().position(|f| f.old_path == path)),
+                            None => (!files.is_empty()).then_some(0),
+                        };
                         h.detail = Some(CommitDetail { info, files: Arc::new(files), selected_file: None, diff: None });
                         if let Some(i) = first {
                             e.select_commit_file(i);

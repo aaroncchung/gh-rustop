@@ -17,7 +17,9 @@ See [SPEC.md](SPEC.md) for the full specification.
 - **Diffs:** unified or split, syntax colours, word highlights, expand
   context, large-diff guard, image previews.
 - **History:** virtualised list over a streaming walk, search, commit
-  details; create branch/tag, checkout, revert, reset, reword, squash,
+  details, rename-aware file history and line-by-line blame. Use the file
+  icon in History or right-click a file to inspect its committed version.
+  Create branch/tag, checkout, revert, reset, reword, squash,
   reorder and cherry-pick, each with **Undo** backed by backup refs.
 - **Branches:** switch (leave or bring your changes), create, rename,
   delete, merge, squash-merge, rebase, compare, stashes.
