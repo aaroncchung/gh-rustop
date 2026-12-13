@@ -64,6 +64,13 @@ const PULL_ALL_PARALLEL: usize = 4;
 /// Fast-forwards the checked-out branch from its upstream; never merges,
 /// rebases or touches another branch.
 async fn pull_ff_only(runner: &GitRunner, wd: &Path, net: &[(String, String)]) -> Result<PullAllOutcome, GitError> {
+    // A listed repo whose `.git` is gone mustn't resolve to a parent repo.
+    let runner = &match wd.parent() {
+        Some(parent) => runner.clone().with_env("GIT_CEILING_DIRECTORIES", parent),
+        None => runner.clone(),
+    };
+    // Autostash could fast-forward, then leave conflicts in a repo nobody is looking at.
+    let net = &[net, &[("merge.autoStash".to_string(), "false".to_string())]].concat();
     let Some(head_ref) = commit::head_symref(runner, wd).await? else { return Ok(PullAllOutcome::Skipped) };
     let out = runner.cmd(wd).args(["for-each-ref", "--format=%(upstream:remotename)%00%(upstream:remoteref)"]).arg(&head_ref).run().await?;
     let upstream = out.stdout_trimmed();
@@ -285,7 +292,10 @@ impl Engine {
         }
         let repos: Vec<(RepoId, String, PathBuf)> =
             self.state.repos.iter().filter(|r| !r.missing).map(|r| (r.record.id, r.record.name.clone(), r.record.path.clone())).collect();
-        let jobs: Vec<_> = repos.into_iter().filter_map(|(id, name, path)| Some((self.common_dir_of(id)?, id, name, path))).collect();
+        let mut jobs: Vec<_> = repos.into_iter().filter_map(|(id, name, path)| Some((self.common_dir_of(id)?, id, name, path))).collect();
+        // The open repo first: each job holds its repo's queue while it waits for a slot.
+        let current = self.state.selected;
+        jobs.sort_by_key(|j| Some(j.1) != current);
         if jobs.is_empty() {
             self.toast("No repositories to pull");
             return;
@@ -660,5 +670,46 @@ mod tests {
         assert_eq!(pull_ff_only(&runner, &b, &[]).await.unwrap(), PullAllOutcome::Skipped);
         git(&b, &["switch", "-q", "--detach"]).await;
         assert_eq!(pull_ff_only(&runner, &b, &[]).await.unwrap(), PullAllOutcome::Skipped);
+    }
+
+    #[tokio::test]
+    async fn pull_ff_only_never_autostashes_or_pulls_a_parent_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = GitRunner::new("git")
+            .with_env("GIT_CONFIG_NOSYSTEM", "1")
+            .with_env("GIT_CONFIG_GLOBAL", dir.path().join("global-config"))
+            .with_env("GIT_AUTHOR_NAME", "t")
+            .with_env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .with_env("GIT_COMMITTER_NAME", "t")
+            .with_env("GIT_COMMITTER_EMAIL", "t@example.com");
+        let git = |wd: &Path, args: &[&str]| {
+            let (runner, wd, args) = (runner.clone(), wd.to_path_buf(), args.iter().map(|a| a.to_string()).collect::<Vec<_>>());
+            async move { runner.cmd(&wd).args(args).run().await.unwrap().stdout_trimmed() }
+        };
+        let (origin, a, b) = (dir.path().join("origin.git"), dir.path().join("a"), dir.path().join("b"));
+        git(dir.path(), &["init", "-q", "--bare", "-b", "main", origin.to_str().unwrap()]).await;
+        git(dir.path(), &["clone", "-q", origin.to_str().unwrap(), a.to_str().unwrap()]).await;
+        std::fs::write(a.join("f"), "1\n").unwrap();
+        git(&a, &["add", "f"]).await;
+        git(&a, &["commit", "-q", "-m", "one"]).await;
+        git(&a, &["push", "-q", "-u", "origin", "main"]).await;
+        git(dir.path(), &["clone", "-q", origin.to_str().unwrap(), b.to_str().unwrap()]).await;
+        std::fs::write(a.join("f"), "2\n").unwrap();
+        git(&a, &["commit", "-q", "-am", "two"]).await;
+        git(&a, &["push", "-q"]).await;
+        let before = git(&b, &["rev-parse", "HEAD"]).await;
+
+        // A listed nested repo whose `.git` is gone must not pull its parent.
+        let child = b.join("child");
+        std::fs::create_dir(&child).unwrap();
+        assert!(pull_ff_only(&runner, &child, &[]).await.is_err());
+        assert_eq!(git(&b, &["rev-parse", "HEAD"]).await, before);
+
+        // merge.autoStash would fast-forward, then leave conflicts behind.
+        git(&b, &["config", "merge.autoStash", "true"]).await;
+        std::fs::write(b.join("f"), "local\n").unwrap();
+        assert!(pull_ff_only(&runner, &b, &[]).await.is_err());
+        assert_eq!(git(&b, &["rev-parse", "HEAD"]).await, before);
+        assert_eq!(std::fs::read_to_string(b.join("f")).unwrap(), "local\n");
     }
 }
