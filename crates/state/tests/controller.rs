@@ -2655,10 +2655,17 @@ fn pending_sync_is_retried_on_refresh_and_drop_is_announced() {
     e.wait("sync failed", |s| s.errors.iter().any(|x| x.fix == Some(ErrorFix::RetrySync)));
     e.idle();
     std::fs::remove_file(e.repo.join(".git/hooks/post-commit")).unwrap();
-    std::fs::remove_file(e.repo.join(".git/index.lock")).unwrap();
-    // Staged elsewhere meanwhile: the retry must not wipe it.
+    // Staged elsewhere meanwhile: the retry must not wipe it. Staged into a
+    // copy of the index swapped in before the lock goes, so an automatic
+    // retry still in flight can't sync in between and skip the notice.
     e.write("a.txt", "staged elsewhere\n");
-    e.git(&["add", "a.txt"]);
+    let staged = e.repo.join(".git/index-staged-elsewhere");
+    std::fs::copy(e.repo.join(".git/index"), &staged).unwrap();
+    let mut env = e.env.clone();
+    env.push(("GIT_INDEX_FILE".into(), staged.to_string_lossy().into_owned()));
+    git(&env, &e.repo, &["add", "a.txt"]);
+    std::fs::rename(&staged, e.repo.join(".git/index")).unwrap();
+    std::fs::remove_file(e.repo.join(".git/index.lock")).unwrap();
     let start = std::time::Instant::now();
     while start.elapsed() < T && !e.ctrl.snapshot().notices.iter().any(|n| n.text.contains("staging area wasn't updated")) {
         e.refresh();
