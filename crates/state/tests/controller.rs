@@ -2962,6 +2962,7 @@ fn rewrite_warning_is_refused_after_a_branch_switch() {
     let other_tip = e.git(&["rev-parse", "other"]).trim().to_string();
     e.ctrl.send(Action::ResetToCommit(root));
     e.wait("pushed warning", |s| matches!(s.prompt, Some(Prompt::RewritePushed { .. })));
+    e.idle();
     e.git(&["checkout", "-q", "other"]);
     e.refresh();
     e.wait("other checked out", |s| s.repo.as_ref().is_some_and(|r| r.current_branch() == Some("other")));
