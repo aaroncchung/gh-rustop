@@ -1,8 +1,8 @@
-mod common;
-
 use std::sync::Arc;
 
-use common::Fixture;
+#[cfg(unix)]
+use crate::common;
+use crate::common::Fixture;
 use gh_rustop_git::commit::{self, CommitRequest, FileSelection, Selection};
 use gh_rustop_git::diff::{self, DiffOptions, LineKind};
 use gh_rustop_git::status::{self, ChangeKind};

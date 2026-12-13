@@ -1,6 +1,4 @@
-mod common;
-
-use common::Fixture;
+use crate::common::Fixture;
 use gh_rustop_git::conflict::{self, OperationKind, Resolution};
 use gh_rustop_git::history::{HistoryOrder, HistoryWalk, PAGE_SIZE};
 use gh_rustop_git::rebase::{self, plans};
@@ -809,6 +807,6 @@ async fn operation_fingerprints() {
 // The git crate stays independent of the platform crate (Track 2B).
 #[test]
 fn git_crate_does_not_depend_on_platform() {
-    let manifest = include_str!("../Cargo.toml");
+    let manifest = include_str!("../../Cargo.toml");
     assert!(!manifest.contains("gh-rustop-platform"), "crates/git must not depend on gh-rustop-platform");
 }
