@@ -676,7 +676,9 @@ impl AppView {
                     ),
                 )
             })
+            .child(self.generate_button(any && !busy && !conflicts, cx))
             .child(Input::new(&self.summary).small())
+            .when_some(self.summary_error, |el, msg| el.child(div().text_size(m.caption).text_color(p.warn).child(msg)))
             .child(Input::new(&self.description).small())
             .child(
                 h_flex()

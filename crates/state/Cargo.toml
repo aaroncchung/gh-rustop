@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [features]
+private-ai = []
 bench = ["gh-rustop-platform/bench", "gh-rustop-git/bench"]
 
 [dependencies]
@@ -20,9 +21,10 @@ tracing.workspace = true
 chrono.workspace = true
 notify.workspace = true
 rand.workspace = true
+tempfile.workspace = true
+reqwest.workspace = true
 
 [dev-dependencies]
-tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
 
 [lints]

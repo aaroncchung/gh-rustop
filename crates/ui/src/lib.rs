@@ -19,6 +19,7 @@ mod picker;
 mod prs;
 mod shell;
 mod stashes;
+mod summaries;
 mod syntax;
 mod tabs;
 mod util;

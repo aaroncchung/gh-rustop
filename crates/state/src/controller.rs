@@ -83,7 +83,7 @@ pub struct ControllerConfig {
 /// The UI's handle.
 #[derive(Clone)]
 pub struct Controller {
-    tx: mpsc::UnboundedSender<Msg>,
+    pub(crate) tx: mpsc::UnboundedSender<Msg>,
     shared: Arc<RwLock<Arc<AppState>>>,
     runtime: tokio::runtime::Handle,
     next_helper_id: Arc<AtomicU64>,

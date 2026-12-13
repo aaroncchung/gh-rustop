@@ -145,6 +145,24 @@ impl Default for AdvancedSettings {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum SummaryProvider {
+    OpenAi,
+    Anthropic,
+    Google,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SummarySettings {
+    /// Unset until the user chooses where to send checked changes.
+    pub provider: Option<SummaryProvider>,
+    pub use_api_key: bool,
+    /// Empty selects the signed-in CLI's default model.
+    pub model: String,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Settings {
@@ -154,6 +172,7 @@ pub struct Settings {
     pub behaviour: BehaviourSettings,
     pub diffs: DiffSettings,
     pub advanced: AdvancedSettings,
+    pub summaries: SummarySettings,
 }
 
 impl Settings {
