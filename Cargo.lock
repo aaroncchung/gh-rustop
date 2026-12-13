@@ -2451,6 +2451,7 @@ dependencies = [
  "notify 9.0.0",
  "parking_lot 0.12.5",
  "rand 0.10.4",
+ "reqwest",
  "serde",
  "serde_json",
  "tempfile",

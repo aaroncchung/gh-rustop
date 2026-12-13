@@ -11,6 +11,9 @@ See [SPEC.md](SPEC.md) for the full specification.
 - **Changes:** tick files or individual lines (click or drag in the diff
   gutter, or click a hunk header) and commit exactly that; amend, undo the
   last commit, co-authors, discard with a backup you can recover, ignore.
+- **AI summaries:** choose a provider and model in Settings → AI summaries.
+  Only **Generate summary** sends checked changes for an editable draft.
+  See the [AI summary privacy policy](docs/ai-summary-privacy.txt).
 - **Diffs:** unified or split, syntax colours, word highlights, expand
   context, large-diff guard, image previews.
 - **History:** virtualised list over a streaming walk, search, commit

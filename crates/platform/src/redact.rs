@@ -1,7 +1,7 @@
 //! The one redaction filter for everything gh-rustop writes or shows (§8.2):
 //! log lines, Git output in error dialogs, diagnostics and crash reports.
 
-const TOKEN_PREFIXES: &[&str] = &["github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_"];
+const TOKEN_PREFIXES: &[&str] = &["github_pat_", "ghp_", "gho_", "ghu_", "ghs_", "ghr_", "sk-", "AIza", "AQ."];
 
 pub fn redact(input: &str) -> String {
     let mut s = redact_tokens(input);
@@ -22,8 +22,9 @@ fn redact_tokens(input: &str) -> String {
             if input[i..].starts_with(p) {
                 let prev_ok = i == 0 || !is_token_char(input[..i].chars().next_back().unwrap_or(' '));
                 let tail = &input[i + p.len()..];
-                let n = tail.chars().take_while(|c| is_token_char(*c)).count();
-                if prev_ok && n >= 8 {
+                let ai_key = matches!(*p, "sk-" | "AIza" | "AQ.");
+                let n = tail.chars().take_while(|c| is_token_char(*c) || ai_key && *c == '-').count();
+                if prev_ok && n >= if ai_key { 16 } else { 8 } {
                     out.push_str(p);
                     out.push_str("[REDACTED]");
                     i += p.len() + n;
@@ -100,6 +101,10 @@ mod tests {
         assert_eq!(redact("Authorization: Bearer abc\nnext"), "Authorization: [REDACTED]\nnext");
         assert_eq!(redact("https://github.com/o/r"), "https://github.com/o/r");
         assert_eq!(redact("ghp_short"), "ghp_short");
+        for prefix in ["sk-", "AIza", "AQ."] {
+            let example = format!("{prefix}{}", "abc-_".repeat(5));
+            assert_eq!(redact(&example), format!("{prefix}[REDACTED]"));
+        }
     }
 
     #[test]

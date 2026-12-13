@@ -200,7 +200,8 @@ pub fn identity_fields(id: &GitIdentity) -> (String, String) {
 
 type Cmd = Box<dyn Fn(&mut AppView, &mut Window, &mut Context<AppView>)>;
 
-pub const SETTINGS_SECTIONS: &[&str] = &["Accounts", "Git", "Integrations", "Appearance", "Behaviour", "Diffs", "Advanced"];
+pub const SETTINGS_SECTIONS: &[&str] = &["Accounts", "Git", "Integrations", "Appearance", "Behaviour", "Diffs", "Advanced", "AI summaries"];
+pub const SUMMARY_SECTION: usize = 7;
 
 impl AppView {
     pub fn open_modal(&mut self, m: Modal, window: &mut Window, cx: &mut Context<Self>) {
@@ -228,6 +229,7 @@ impl AppView {
         }
         let masked = matches!(m, Modal::SignIn);
         self.field_a.update(cx, |s, cx| s.set_masked(masked, window, cx));
+        self.summary_key = None;
         self.local_toast = None;
         let mut focus_filter = false;
         let mut focus_a = false;
@@ -368,6 +370,7 @@ impl AppView {
             self.send(a);
         }
         if !matches!(self.modal, Modal::None) {
+            self.summary_key = None;
             self.modal = Modal::None;
             self.modal_repo = None;
             self.picker_cache = None;
@@ -1634,7 +1637,7 @@ impl AppView {
 
     // ----------------------------------------------------------- settings
 
-    fn render_settings(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    fn render_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let sec = self.settings_section.min(SETTINGS_SECTIONS.len() - 1);
         let t = crate::kit::palette(cx);
         let nav = v_flex().w(px(130.)).flex_none().gap_0p5().children(SETTINGS_SECTIONS.iter().enumerate().map(|(i, name)| {
@@ -1648,6 +1651,8 @@ impl AppView {
                 .when(i == sec, |el| el.bg(t.sel))
                 .hover(|s| s.bg(t.s2))
                 .on_click(cx.listener(move |this, _, _, cx| {
+                    this.summary_key = None;
+                    this.local_toast = None;
                     this.settings_section = i;
                     cx.notify()
                 }))
@@ -1660,12 +1665,13 @@ impl AppView {
             3 => self.settings_appearance(cx),
             4 => self.settings_behaviour(cx),
             5 => self.settings_diffs(cx),
+            SUMMARY_SECTION => self.settings_summaries(window, cx),
             _ => self.settings_advanced(cx),
         };
         h_flex().gap_4().items_start().child(nav).child(v_flex().flex_1().min_w_0().child(content)).into_any_element()
     }
 
-    fn update(&self, f: impl FnOnce(&mut gh_rustop_state::store::Settings)) {
+    pub(crate) fn update(&self, f: impl FnOnce(&mut gh_rustop_state::store::Settings)) {
         let mut s = (*self.state.settings).clone();
         f(&mut s);
         if s != *self.state.settings {
@@ -1675,7 +1681,14 @@ impl AppView {
 
     /// One setting: its label (and detail) on the left and the control on
     /// the right, or under the label when the control is wide.
-    fn setting_row(&self, label: impl Into<SharedString>, detail: Option<SharedString>, control: impl IntoElement, stacked: bool, cx: &App) -> AnyElement {
+    pub(crate) fn setting_row(
+        &self,
+        label: impl Into<SharedString>,
+        detail: Option<SharedString>,
+        control: impl IntoElement,
+        stacked: bool,
+        cx: &App,
+    ) -> AnyElement {
         let p = self.palette(cx);
         let m = self.metrics();
         let text = v_flex()
@@ -1688,7 +1701,7 @@ impl AppView {
         row.w_full().py_2p5().border_b_1().border_color(p.border).child(text).child(div().flex_none().max_w_full().child(control)).into_any_element()
     }
 
-    fn choice<T: Copy + PartialEq + 'static>(
+    pub(crate) fn choice<T: Copy + PartialEq + 'static>(
         &self,
         id: &'static str,
         label: &'static str,

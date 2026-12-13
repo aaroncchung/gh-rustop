@@ -11,6 +11,8 @@ name = "gh-rustop"
 path = "src/main.rs"
 
 [features]
+# Local testing only. Release builds always use the public provider list.
+private-ai = ["gh-rustop-state/private-ai"]
 # Enables ready-signal, startup phase telemetry, and the bench control IPC (§3.2).
 bench = ["gh-rustop-ui/bench", "gh-rustop-state/bench", "gh-rustop-platform/bench"]
 

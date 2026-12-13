@@ -16,6 +16,7 @@ mod graph;
 mod history;
 pub mod links;
 mod repos;
+pub mod summary;
 mod sync;
 mod updater;
 
