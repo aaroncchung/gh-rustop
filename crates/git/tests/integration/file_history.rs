@@ -42,6 +42,28 @@ async fn file_history_follows_renames_and_blames_only_the_requested_snapshot() {
 }
 
 #[tokio::test]
+async fn blame_keeps_both_source_paths_when_a_merge_combines_two_renames() {
+    let f = Fixture::new().await;
+    f.write("a.txt", "first\nsecond\n");
+    f.write("b.txt", "third\nfourth\n");
+    let original = ObjectId::from_hex(f.commit_all("both files").await.as_bytes()).unwrap();
+    f.git(&["checkout", "-qb", "side"]).await;
+    f.git(&["mv", "b.txt", "combined.txt"]).await;
+    f.commit_all("rename b").await;
+    f.git(&["checkout", "-q", "main"]).await;
+    f.git(&["mv", "a.txt", "combined.txt"]).await;
+    f.commit_all("rename a").await;
+    f.runner.cmd(f.wd()).args(["merge", "side"]).ok_codes(&[1]).run().await.unwrap();
+    f.write("combined.txt", "first\nsecond\nthird\nfourth\n");
+    let revision = ObjectId::from_hex(f.commit_all("combine").await.as_bytes()).unwrap();
+
+    let q = FileQuery::Blame { revision, path: "combined.txt".into() };
+    let FileResult::Blame { lines, .. } = q.read(&f.runner, f.wd()).await.unwrap() else { panic!() };
+    assert_eq!(lines.iter().map(|l| l.commit.path.as_str()).collect::<Vec<_>>(), ["a.txt", "a.txt", "b.txt", "b.txt"]);
+    assert!(lines.iter().all(|l| l.commit.id == original && l.commit.summary == "both files"));
+}
+
+#[tokio::test]
 async fn file_history_handles_empty_binary_and_missing_files() {
     let f = Fixture::new().await;
     f.write("binary", b"a\0b");

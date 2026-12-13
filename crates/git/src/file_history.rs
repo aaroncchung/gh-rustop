@@ -22,7 +22,7 @@ pub enum FileResult {
     Blame { lines: Vec<BlameLine>, widest: Option<usize> },
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct FileCommit {
     pub id: ObjectId,
     pub author: String,
@@ -140,7 +140,7 @@ async fn blame(runner: &GitRunner, wd: &Path, rev: &str, path: &str) -> Result<V
 }
 
 fn parse_blame(output: &str) -> Result<Vec<BlameLine>, GitError> {
-    let mut commits = HashMap::new();
+    let mut commits = HashMap::<ObjectId, Arc<FileCommit>>::new();
     let mut lines = Vec::new();
     let mut input = output.lines();
     while let Some(header) = input.next() {
@@ -175,10 +175,17 @@ fn parse_blame(output: &str) -> Result<Vec<BlameLine>, GitError> {
             } else {
                 path.to_owned()
             };
-            commits.insert(
-                id,
-                Arc::new(FileCommit { id, author: author.ok_or_else(malformed)?.into(), time: time.ok_or_else(malformed)?, summary: summary.into(), path }),
-            );
+            if let Some(commit) = commits.get_mut(&id) {
+                // A merge can blame two paths from one commit. Keep the earlier lines' path intact.
+                if commit.path != path {
+                    Arc::make_mut(commit).path = path;
+                }
+            } else {
+                commits.insert(
+                    id,
+                    Arc::new(FileCommit { id, author: author.ok_or_else(malformed)?.into(), time: time.ok_or_else(malformed)?, summary: summary.into(), path }),
+                );
+            }
         }
         let commit = commits.get(&id).ok_or_else(malformed)?.clone();
         lines.push(BlameLine { commit, text: text.to_owned() });
