@@ -374,10 +374,12 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/registry/src
+            ~/.cargo/git/db
+            ~/.cargo/git/checkouts
             target
-          key: Windows-ctrl-v3-${{ steps.rust.outputs.cachekey }}-${{ steps.deps.outputs.key }}
+          key: Windows-ctrl-v4-${{ steps.rust.outputs.cachekey }}-${{ steps.deps.outputs.key }}
           restore-keys: |
-            Windows-ctrl-v3-${{ steps.rust.outputs.cachekey }}-
+            Windows-ctrl-v4-${{ steps.rust.outputs.cachekey }}-
       - name: Configure fast CI profile
         shell: bash
         run: |
@@ -428,8 +430,10 @@ jobs:
             ~/.cargo/registry/index
             ~/.cargo/registry/cache
             ~/.cargo/registry/src
+            ~/.cargo/git/db
+            ~/.cargo/git/checkouts
             target
-          key: Windows-ctrl-v3-${{ steps.rust.outputs.cachekey }}-${{ steps.deps.outputs.key }}
+          key: Windows-ctrl-v4-${{ steps.rust.outputs.cachekey }}-${{ steps.deps.outputs.key }}
 
   package:
     name: package (${{ matrix.os }})
