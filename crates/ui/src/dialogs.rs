@@ -462,6 +462,7 @@ impl AppView {
         cmd!("New repository…", sc("NewRepository"), |v: &mut AppView, w, cx| v.open_modal(Modal::CreateRepo, w, cx));
         cmd!("Open from URL…", sc("OpenFromUrl"), |v: &mut AppView, w, cx| v.open_modal(Modal::OpenUrl, w, cx));
         cmd!("Switch repository…", sc("SwitchRepository"), |v: &mut AppView, w, cx| v.open_modal(Modal::RepoSwitcher, w, cx));
+        cmd!("Pull all repositories", None, |v: &mut AppView, _w, _cx| v.send(Action::PullAll));
         cmd!("Settings", sc("OpenSettings"), |v: &mut AppView, w, cx| v.open_modal(Modal::Settings, w, cx));
         cmd!("Recover discarded changes…", None, |v: &mut AppView, w, cx| v.open_modal(Modal::Recover, w, cx));
         cmd!("Toggle side panel", sc("ToggleSidebar"), |v: &mut AppView, _w, cx| {
