@@ -33,6 +33,7 @@ const STALE: &str = "Changes or settings changed. Generate again.";
 const INVALID: &str = "No usable summary returned. Check the model and try again.";
 const UNAVAILABLE: &str = "This access method is unavailable in this build. Choose another in Settings → AI summaries.";
 const TIMEOUT: Duration = Duration::from_secs(90);
+pub const ADD_KEY_FOR_MODELS: &str = "Add an API key below to load available models.";
 const LIST_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Keep the picker and dispatch in sync. Never silently turn a saved
@@ -131,7 +132,7 @@ impl Controller {
     }
 }
 
-pub(crate) fn valid_model(provider: SummaryProvider, use_api_key: bool, model: &str) -> bool {
+pub fn valid_model(provider: SummaryProvider, use_api_key: bool, model: &str) -> bool {
     if model.is_empty() {
         return !use_api_key;
     }
@@ -190,7 +191,7 @@ async fn list_models(provider: SummaryProvider, use_api_key: bool, use_keychain:
         return Err(UNAVAILABLE);
     }
     if use_api_key {
-        let key = load_key(provider, use_keychain).await.ok_or("Add an API key below to load available models.")?;
+        let key = load_key(provider, use_keychain).await.ok_or(ADD_KEY_FOR_MODELS)?;
         api::list_models(provider, &key).await
     } else {
         cli::list_models(provider).await

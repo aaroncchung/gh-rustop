@@ -32,6 +32,7 @@ pub struct AppView {
     pub claude_auth: Option<summary::ClaudeAuth>,
     pub summary_error: Option<&'static str>,
     pub summary_key: Option<Entity<InputState>>,
+    pub summary_model_input: Option<Entity<InputState>>,
     pub(crate) summary_models: crate::summaries::ModelCatalog,
     pub saving_key: bool,
     pub description: Entity<InputState>,
@@ -250,6 +251,7 @@ impl AppView {
             claude_auth: None,
             summary_error: None,
             summary_key: None,
+            summary_model_input: None,
             summary_models: crate::summaries::ModelCatalog::default(),
             saving_key: false,
             description,
@@ -424,6 +426,7 @@ impl AppView {
         if prev.provider != current.provider || prev.use_api_key != current.use_api_key {
             self.claude_auth = None;
             self.summary_key = None;
+            self.summary_model_input = None;
             self.summary_models.reset();
             self.local_toast = None;
         }

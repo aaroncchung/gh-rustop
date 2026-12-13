@@ -2,7 +2,7 @@ use gh_rustop_state::store::settings::{
     SummaryProvider::{self, *},
     SummarySettings,
 };
-use gh_rustop_state::summary::{ClaudeAuth, SummaryModel, available, claude_auth, key_env, still_current};
+use gh_rustop_state::summary::{ADD_KEY_FOR_MODELS, ClaudeAuth, SummaryModel, available, claude_auth, key_env, still_current, valid_model};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::button::{Button, ButtonVariants};
@@ -76,6 +76,10 @@ fn picker_options(catalog: &ModelCatalog, use_api_key: bool) -> Vec<SummaryModel
     }
 }
 
+fn needs_manual_model_input(loading: bool, load_error: Option<&'static str>) -> bool {
+    !loading && load_error.is_some_and(|err| err != ADD_KEY_FOR_MODELS)
+}
+
 fn selected_label(options: &[SummaryModel], current: &str, use_api_key: bool, loading: bool) -> String {
     if let Some(found) = options.iter().find(|m| m.id == current) {
         return found.label.clone();
@@ -94,6 +98,7 @@ fn selected_label(options: &[SummaryModel], current: &str, use_api_key: bool, lo
 
 impl AppView {
     pub(crate) fn refresh_summary_models(&mut self, provider: SummaryProvider, use_api_key: bool, cx: &mut Context<Self>) {
+        self.summary_model_input = None;
         self.summary_models.key = Some((provider, use_api_key));
         self.summary_models.loading = true;
         self.summary_models.models.clear();
@@ -200,11 +205,30 @@ impl AppView {
         } else {
             self.setting_row("Access", None, div().text_sm().child("Antigravity CLI only"), false, cx)
         };
+        let manual_input = needs_manual_model_input(loading, load_error).then(|| {
+            let field = self.summary_model_input.get_or_insert_with(|| {
+                let placeholder = match (provider, s.use_api_key) {
+                    (OpenAi, _) => "Model ID (e.g. gpt-5.4-mini)",
+                    (Anthropic, true) => "Model ID (e.g. claude-haiku-4-5)",
+                    (Anthropic, false) => "Model ID or alias (e.g. haiku)",
+                    (Google, true) => "Model ID (e.g. gemini-3.8-flash)",
+                    (Google, false) => "Model ID (e.g. gemini-4-hydrogen)",
+                };
+                cx.new(|cx| InputState::new(window, cx).placeholder(placeholder))
+            });
+            h_flex().w_full().gap_2().child(Input::new(field).small().flex_1().min_w_0()).child(
+                Button::new("set-summary-model")
+                    .small()
+                    .label("Use model")
+                    .on_click(cx.listener(move |v, _, _, cx| v.apply_custom_model(provider, s.use_api_key, cx))),
+            )
+        });
         let panel = panel
             .child(access)
             .child(self.setting_row("Model", None, model_control, false, cx))
             .when(loading, |el| el.child(div().text_sm().text_color(p.muted).child("Loading available models…")))
-            .when(!loading, |el| el.when_some(load_error, |el, err| el.child(div().text_sm().text_color(p.warn).child(err))));
+            .when(!loading, |el| el.when_some(load_error, |el, err| el.child(div().text_sm().text_color(p.warn).child(err))))
+            .when_some(manual_input, |el, row| el.child(row));
         if !s.use_api_key {
             let help = match provider {
                 OpenAi => "Sign in to Codex CLI with ChatGPT using codex login.",
@@ -214,6 +238,7 @@ impl AppView {
                 Google => "Sign in to Antigravity CLI using agy login.",
             };
             return panel
+                .when_some(self.local_toast.clone(), |el, text| el.child(div().text_sm().child(text)))
                 .child(div().text_sm().text_color(p.muted).child(format!("{help} The CLI must be on PATH.")))
                 .when(provider == Anthropic, |el| {
                     let status = self.claude_auth.map_or_else(
@@ -257,6 +282,20 @@ impl AppView {
             .when_some(self.local_toast.clone(), |el, text| el.child(div().text_sm().child(text)))
             .child(privacy)
             .into_any_element()
+    }
+
+    fn apply_custom_model(&mut self, provider: SummaryProvider, use_api_key: bool, cx: &mut Context<Self>) {
+        let Some(field) = self.summary_model_input.as_ref() else { return };
+        let id = field.read(cx).value().trim().to_owned();
+        if id.is_empty() || !valid_model(provider, use_api_key, &id) {
+            self.local_toast = Some("Enter a valid model ID.".into());
+            cx.notify();
+            return;
+        }
+        self.summary_model_input = None;
+        self.local_toast = None;
+        self.update(|s| s.summaries.model = id);
+        cx.notify();
     }
 
     fn change_key(&mut self, provider: SummaryProvider, save: bool, cx: &mut Context<Self>) {
@@ -400,7 +439,8 @@ impl AppView {
 #[cfg(test)]
 mod tests {
     use super::{
-        Anthropic, Google, ModelCatalog, OpenAi, SummaryModel, SummarySettings, active_provider, available, choose_provider, picker_options, selected_label,
+        ADD_KEY_FOR_MODELS, Anthropic, Google, ModelCatalog, OpenAi, SummaryModel, SummarySettings, active_provider, available, choose_provider,
+        needs_manual_model_input, picker_options, selected_label,
     };
 
     #[test]
@@ -421,6 +461,10 @@ mod tests {
         assert_eq!(selected_label(&[], "", true, true), "Loading models…");
         assert_eq!(selected_label(&[], "", true, false), "Choose a model");
         assert_eq!(selected_label(&[], "saved-id", true, true), "saved-id");
+        assert!(!needs_manual_model_input(true, Some("failed")));
+        assert!(!needs_manual_model_input(false, None));
+        assert!(!needs_manual_model_input(false, Some(ADD_KEY_FOR_MODELS)));
+        assert!(needs_manual_model_input(false, Some("API key lacks permission to list models.")));
 
         catalog.models =
             vec![SummaryModel { id: String::new(), label: "CLI default (Opus 5.5)".into() }, SummaryModel { id: "haiku".into(), label: "Haiku 5.5".into() }];

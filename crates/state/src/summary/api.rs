@@ -68,6 +68,24 @@ fn extract(provider: SummaryProvider, body: &Value) -> Option<&str> {
     }
 }
 
+fn is_supported_openai_model(id: &str) -> bool {
+    let base = id.strip_prefix("ft:").and_then(|rest| rest.split(':').next()).unwrap_or(id);
+    let lower = base.to_ascii_lowercase();
+    let bad_prefix = ["whisper", "tts-", "dall-e", "sora", "babbage-", "davinci-", "curie-", "ada-", "text-", "code-"];
+    let bad_sub = ["embedding", "-tts", "-transcribe", "-audio", "realtime", "-image", "moderation", "-instruct"];
+    !bad_prefix.iter().any(|p| lower.starts_with(p)) && !bad_sub.iter().any(|s| lower.contains(s))
+}
+
+fn is_supported_google_model(id: &str, methods: Option<&[Value]>) -> bool {
+    if !methods.is_some_and(|list| list.iter().any(|m| m.as_str() == Some("generateContent"))) {
+        return false;
+    }
+    let lower = id.to_ascii_lowercase();
+    let bad_prefix = ["imagen-", "veo-", "lyria-", "aqa"];
+    let bad_sub = ["embedding", "-tts", "-image", "-audio", "robotics"];
+    !bad_prefix.iter().any(|p| lower.starts_with(p)) && !bad_sub.iter().any(|s| lower.contains(s))
+}
+
 fn parse_models_page(provider: SummaryProvider, body: &Value) -> Result<(Vec<(i64, SummaryModel)>, Option<String>), &'static str> {
     match provider {
         OpenAi => {
@@ -76,7 +94,7 @@ fn parse_models_page(provider: SummaryProvider, body: &Value) -> Result<(Vec<(i6
                 .iter()
                 .filter_map(|item| {
                     let id = item["id"].as_str()?.trim();
-                    if id.is_empty() {
+                    if id.is_empty() || !is_supported_openai_model(id) {
                         return None;
                     }
                     let created = item["created"].as_i64().unwrap_or(0);
@@ -108,14 +126,9 @@ fn parse_models_page(provider: SummaryProvider, body: &Value) -> Result<(Vec<(i6
             let models = items
                 .iter()
                 .filter_map(|item| {
-                    if let Some(methods) = item["supportedGenerationMethods"].as_array()
-                        && !methods.iter().any(|m| m.as_str() == Some("generateContent"))
-                    {
-                        return None;
-                    }
                     let raw = item["name"].as_str()?.trim();
                     let id = raw.strip_prefix("models/").unwrap_or(raw).trim();
-                    if id.is_empty() {
+                    if id.is_empty() || !is_supported_google_model(id, item["supportedGenerationMethods"].as_array().map(Vec::as_slice)) {
                         return None;
                     }
                     let label = item["displayName"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(id);
@@ -150,7 +163,8 @@ pub(super) async fn list_models(provider: SummaryProvider, key: &str) -> ModelLi
         let response =
             models_request(&client, provider, key, cursor.as_deref())?.send().await.map_err(|_| "Couldn't reach the provider. Check your connection.")?;
         match response.status() {
-            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => return Err("Check your API key in Settings → AI summaries."),
+            StatusCode::UNAUTHORIZED => return Err("Check your API key in Settings → AI summaries."),
+            StatusCode::FORBIDDEN => return Err("API key lacks permission to list models. Enter a model ID below or update key permissions."),
             StatusCode::TOO_MANY_REQUESTS => return Err("Provider rate or quota limit reached. Try again later."),
             status if !status.is_success() => return Err("Couldn't load models from the provider. Check your API key."),
             _ => {}
@@ -220,12 +234,32 @@ mod tests {
 
     #[test]
     fn parses_model_lists_and_pagination_for_every_api_provider() {
-        let (openai, next) =
-            parse_models_page(OpenAi, &json!({"data": [{"id": "gpt-old", "created": 10}, {"id": "ft:gpt-5:org:custom:1", "created": 20}]})).unwrap();
+        let (openai, next) = parse_models_page(
+            OpenAi,
+            &json!({
+                "data": [
+                    {"id": "gpt-old", "created": 10},
+                    {"id": "ft:gpt-5:org:my-audio-helper:1", "created": 20},
+                    {"id": "gpt-image-1.5", "created": 99},
+                    {"id": "sora-2", "created": 98},
+                    {"id": "gpt-4o-mini-tts", "created": 97},
+                    {"id": "gpt-4o-transcribe", "created": 96},
+                    {"id": "gpt-realtime", "created": 95},
+                    {"id": "text-embedding-3-large", "created": 94},
+                    {"id": "omni-moderation-latest", "created": 93},
+                    {"id": "whisper-1", "created": 92},
+                    {"id": "dall-e-3", "created": 91},
+                    {"id": "davinci-002", "created": 90},
+                    {"id": "gpt-3.5-turbo-instruct", "created": 89}
+                ]
+            }),
+        )
+        .unwrap();
         assert!(next.is_none());
         assert_eq!(openai.len(), 2);
+        assert_eq!(openai[0].1.id, "gpt-old");
         assert_eq!(openai[1].0, 20);
-        assert_eq!(openai[1].1.id, "ft:gpt-5:org:custom:1");
+        assert_eq!(openai[1].1.id, "ft:gpt-5:org:my-audio-helper:1");
 
         let (anthropic, next) = parse_models_page(
             Anthropic,
@@ -241,6 +275,10 @@ mod tests {
             &json!({
                 "models": [
                     {"name": "models/gemini-3.8-flash", "displayName": "Gemini 3.8 Flash", "supportedGenerationMethods": ["generateContent"]},
+                    {"name": "models/gemini-2.5-flash-preview-tts", "displayName": "Gemini TTS", "supportedGenerationMethods": ["generateContent"]},
+                    {"name": "models/gemini-2.5-flash-image", "displayName": "Gemini Image", "supportedGenerationMethods": ["generateContent"]},
+                    {"name": "models/gemini-2.5-flash-native-audio-latest", "displayName": "Gemini Audio", "supportedGenerationMethods": ["generateContent"]},
+                    {"name": "models/gemini-no-methods", "displayName": "Missing Methods"},
                     {"name": "models/text-embedding-004", "displayName": "Embedding", "supportedGenerationMethods": ["embedContent"]}
                 ],
                 "nextPageToken": "page2"
