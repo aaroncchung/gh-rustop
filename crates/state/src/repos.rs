@@ -1068,7 +1068,7 @@ impl Engine {
         }
     }
 
-    fn refresh_summary_of(&mut self, id: RepoId) {
+    pub(crate) fn refresh_summary_of(&mut self, id: RepoId) {
         let Some(path) = self.state.repo_entry(id).map(|e| e.record.path.clone()) else { return };
         let runner = self.runner.clone();
         self.spawn(async move { summary_for(&runner, &path).await }, move |e, s| {

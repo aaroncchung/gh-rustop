@@ -234,6 +234,8 @@ pub enum Action {
     /// Pull with `--rebase=merges` (from `pull.rebase=merges`), replayed
     /// after "Stash and continue" (R-34).
     PullRebaseMerges,
+    /// Fast-forwards every listed repo's checked-out branch from its upstream.
+    PullAll,
     Push,
     /// R-30: everything pinned when the confirmation was built.
     ForcePush {

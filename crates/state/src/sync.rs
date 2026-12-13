@@ -1,6 +1,7 @@
 //! Fetch, pull, push, force push and publish (F4).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use gh_rustop_git::backup::BackedUpRef;
 use gh_rustop_git::errors::{GitError, GitErrorKind, SuggestedFix};
@@ -13,7 +14,7 @@ use gh_rustop_store::settings::PullStrategy;
 
 use crate::Action;
 use crate::changes::save_backup;
-use crate::controller::Engine;
+use crate::controller::{Engine, QueueKey};
 use crate::model::*;
 
 fn net_perms(user: bool) -> HelperPermissions {
@@ -32,6 +33,59 @@ async fn configured_pull_rebase(runner: &GitRunner, wd: &Path) -> Result<Option<
         b"true\0" | b"interactive\0" | b"i\0" => Ok(Some(PullMode::Rebase)),
         b"merges\0" | b"m\0" => Ok(Some(PullMode::RebaseMerges)),
         _ => Err(GitError::new(GitErrorKind::InvalidArgument, "Invalid pull.rebase value in Git config. Use true, false, merges, or interactive.")),
+    }
+}
+
+/// How one repo fared in "Pull all repositories".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum PullAllOutcome {
+    Updated,
+    UpToDate,
+    /// Nothing to pull into: detached HEAD or no upstream.
+    Skipped,
+    /// The branch has local commits too, so a fast-forward isn't possible.
+    Diverged,
+}
+
+/// Progress of a running "Pull all repositories".
+#[derive(Debug, Default)]
+pub(crate) struct PullAllTally {
+    pending: usize,
+    updated: usize,
+    up_to_date: usize,
+    skipped: usize,
+    /// "name: reason" for each repo that needs attention.
+    problems: Vec<String>,
+}
+
+/// Repos pulled at once.
+const PULL_ALL_PARALLEL: usize = 4;
+
+/// Fast-forwards the checked-out branch from its upstream; never merges,
+/// rebases or touches another branch.
+async fn pull_ff_only(runner: &GitRunner, wd: &Path, net: &[(String, String)]) -> Result<PullAllOutcome, GitError> {
+    // A listed repo whose `.git` is gone mustn't resolve to a parent repo.
+    let runner = &match wd.parent() {
+        Some(parent) => runner.clone().with_env("GIT_CEILING_DIRECTORIES", parent),
+        None => runner.clone(),
+    };
+    // Autostash could fast-forward, then leave conflicts in a repo nobody is looking at.
+    let net = &[net, &[("merge.autoStash".to_string(), "false".to_string())]].concat();
+    let Some(head_ref) = commit::head_symref(runner, wd).await? else { return Ok(PullAllOutcome::Skipped) };
+    let out = runner.cmd(wd).args(["for-each-ref", "--format=%(upstream:remotename)%00%(upstream:remoteref)"]).arg(&head_ref).run().await?;
+    let upstream = out.stdout_trimmed();
+    let (remote, branch) = upstream.split_once('\0').unwrap_or_default();
+    let Some(branch) = branch.strip_prefix("refs/heads/").filter(|_| !remote.is_empty()) else { return Ok(PullAllOutcome::Skipped) };
+    let before = commit::rev_parse_opt(runner, wd, "HEAD").await?;
+    match ops::pull(runner, wd, remote, branch, PullMode::FastForward, None, net).await {
+        Ok(()) if commit::rev_parse_opt(runner, wd, "HEAD").await? == before => Ok(PullAllOutcome::UpToDate),
+        Ok(()) => Ok(PullAllOutcome::Updated),
+        Err(err) => {
+            // The pull fetched before refusing, so `@{upstream}` is current.
+            let counts = runner.cmd(wd).args(["rev-list", "--left-right", "--count", "HEAD...@{upstream}"]).run().await.map(|o| o.stdout_trimmed());
+            let diverged = counts.is_ok_and(|c| c.split_whitespace().all(|n| n != "0"));
+            if diverged { Ok(PullAllOutcome::Diverged) } else { Err(err) }
+        }
     }
 }
 
@@ -222,6 +276,88 @@ impl Engine {
                 }
             },
         );
+    }
+
+    /// Fast-forwards every listed repo's checked-out branch from its
+    /// upstream, a few at a time, each on its own write queue, then reports
+    /// once. Diverged branches are left for a normal pull.
+    pub fn pull_all(&mut self) {
+        if self.pull_all.is_some() {
+            self.toast("Already pulling all repositories");
+            return;
+        }
+        if self.is_installing_update() {
+            self.toast("An update is being installed; wait for it to finish");
+            return;
+        }
+        let repos: Vec<(RepoId, String, PathBuf)> =
+            self.state.repos.iter().filter(|r| !r.missing).map(|r| (r.record.id, r.record.name.clone(), r.record.path.clone())).collect();
+        let mut jobs: Vec<_> = repos.into_iter().filter_map(|(id, name, path)| Some((self.common_dir_of(id)?, id, name, path))).collect();
+        // The open repo first: each job holds its repo's queue while it waits for a slot.
+        let current = self.state.selected;
+        jobs.sort_by_key(|j| Some(j.1) != current);
+        if jobs.is_empty() {
+            self.toast("No repositories to pull");
+            return;
+        }
+        self.pull_all = Some(PullAllTally { pending: jobs.len(), ..Default::default() });
+        let net = self.network_config();
+        let limit = Arc::new(tokio::sync::Semaphore::new(PULL_ALL_PARALLEL));
+        for (common_dir, id, name, path) in jobs {
+            // No askpass: several repos at once mustn't each pop a prompt.
+            let (runner, guard) = self.helper_runner(net_perms(false));
+            let refresh_runner = self.runner.clone();
+            let (net, limit) = (net.clone(), limit.clone());
+            self.enqueue_write(
+                QueueKey::Repo(common_dir),
+                Some(id),
+                Some("Pulling"),
+                async move {
+                    let _permit = limit.acquire_owned().await;
+                    let r = pull_ff_only(&runner, &path, &net).await;
+                    drop(guard);
+                    commit::refresh_index(&refresh_runner, &path).await;
+                    r
+                },
+                move |e, r| e.pull_all_done(id, name, r),
+            );
+        }
+    }
+
+    fn pull_all_done(&mut self, id: RepoId, name: String, r: Result<PullAllOutcome, GitError>) {
+        match &r {
+            Ok(PullAllOutcome::Skipped) => {}
+            Ok(_) => self.record_fetch(id, true),
+            Err(_) => self.record_fetch(id, false),
+        }
+        if self.is_current(id) {
+            self.refresh_status();
+            self.refresh_refs();
+        } else {
+            self.refresh_summary_of(id);
+        }
+        let Some(t) = self.pull_all.as_mut() else { return };
+        match r {
+            Ok(PullAllOutcome::Updated) => t.updated += 1,
+            Ok(PullAllOutcome::UpToDate) => t.up_to_date += 1,
+            Ok(PullAllOutcome::Skipped) => t.skipped += 1,
+            Ok(PullAllOutcome::Diverged) => t.problems.push(format!("{name}: has local commits too; pull it on its own")),
+            Err(err) => t.problems.push(format!("{name}: {}", err.message.lines().next().unwrap_or("failed"))),
+        }
+        t.pending -= 1;
+        if t.pending > 0 {
+            return;
+        }
+        let Some(t) = self.pull_all.take() else { return };
+        let mut parts = vec![format!("{} updated", t.updated), format!("{} up to date", t.up_to_date)];
+        if t.skipped > 0 {
+            parts.push(format!("{} skipped (no upstream)", t.skipped));
+        }
+        self.toast(format!("Pulled all repositories: {}", parts.join(", ")));
+        if !t.problems.is_empty() {
+            let n = t.problems.len();
+            self.error_text(&format!("Couldn't pull {n} {}", if n == 1 { "repository" } else { "repositories" }), &t.problems.join("\n"), None);
+        }
     }
 
     pub fn push(&mut self) {
@@ -496,5 +632,84 @@ mod tests {
         }
         runner.cmd(wd).args(["config", "--local", "pull.rebase", "typo"]).run().await.unwrap();
         assert_eq!(configured_pull_rebase(&runner, wd).await.unwrap_err().kind, GitErrorKind::InvalidArgument);
+    }
+
+    #[tokio::test]
+    async fn pull_ff_only_fast_forwards_and_leaves_diverged_branches() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = GitRunner::new("git")
+            .with_env("GIT_CONFIG_NOSYSTEM", "1")
+            .with_env("GIT_CONFIG_GLOBAL", dir.path().join("global-config"))
+            .with_env("GIT_AUTHOR_NAME", "t")
+            .with_env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .with_env("GIT_COMMITTER_NAME", "t")
+            .with_env("GIT_COMMITTER_EMAIL", "t@example.com");
+        let git = |wd: &Path, args: &[&str]| {
+            let (runner, wd, args) = (runner.clone(), wd.to_path_buf(), args.iter().map(|a| a.to_string()).collect::<Vec<_>>());
+            async move { runner.cmd(&wd).args(args).run().await.unwrap().stdout_trimmed() }
+        };
+        let (origin, a, b) = (dir.path().join("origin.git"), dir.path().join("a"), dir.path().join("b"));
+        git(dir.path(), &["init", "-q", "--bare", "-b", "main", origin.to_str().unwrap()]).await;
+        git(dir.path(), &["clone", "-q", origin.to_str().unwrap(), a.to_str().unwrap()]).await;
+        git(&a, &["commit", "-q", "--allow-empty", "-m", "one"]).await;
+        git(&a, &["push", "-q", "-u", "origin", "main"]).await;
+        git(dir.path(), &["clone", "-q", origin.to_str().unwrap(), b.to_str().unwrap()]).await;
+        git(&a, &["commit", "-q", "--allow-empty", "-m", "two"]).await;
+        git(&a, &["push", "-q"]).await;
+        assert_eq!(pull_ff_only(&runner, &b, &[]).await.unwrap(), PullAllOutcome::Updated);
+        assert_eq!(pull_ff_only(&runner, &b, &[]).await.unwrap(), PullAllOutcome::UpToDate);
+
+        git(&a, &["commit", "-q", "--allow-empty", "-m", "three"]).await;
+        git(&a, &["push", "-q"]).await;
+        git(&b, &["commit", "-q", "--allow-empty", "-m", "local"]).await;
+        let local = git(&b, &["rev-parse", "HEAD"]).await;
+        assert_eq!(pull_ff_only(&runner, &b, &[]).await.unwrap(), PullAllOutcome::Diverged);
+        assert_eq!(git(&b, &["rev-parse", "HEAD"]).await, local);
+
+        git(&b, &["switch", "-q", "-c", "unpublished"]).await;
+        assert_eq!(pull_ff_only(&runner, &b, &[]).await.unwrap(), PullAllOutcome::Skipped);
+        git(&b, &["switch", "-q", "--detach"]).await;
+        assert_eq!(pull_ff_only(&runner, &b, &[]).await.unwrap(), PullAllOutcome::Skipped);
+    }
+
+    #[tokio::test]
+    async fn pull_ff_only_never_autostashes_or_pulls_a_parent_repo() {
+        let dir = tempfile::tempdir().unwrap();
+        let runner = GitRunner::new("git")
+            .with_env("GIT_CONFIG_NOSYSTEM", "1")
+            .with_env("GIT_CONFIG_GLOBAL", dir.path().join("global-config"))
+            .with_env("GIT_AUTHOR_NAME", "t")
+            .with_env("GIT_AUTHOR_EMAIL", "t@example.com")
+            .with_env("GIT_COMMITTER_NAME", "t")
+            .with_env("GIT_COMMITTER_EMAIL", "t@example.com");
+        let git = |wd: &Path, args: &[&str]| {
+            let (runner, wd, args) = (runner.clone(), wd.to_path_buf(), args.iter().map(|a| a.to_string()).collect::<Vec<_>>());
+            async move { runner.cmd(&wd).args(args).run().await.unwrap().stdout_trimmed() }
+        };
+        let (origin, a, b) = (dir.path().join("origin.git"), dir.path().join("a"), dir.path().join("b"));
+        git(dir.path(), &["init", "-q", "--bare", "-b", "main", origin.to_str().unwrap()]).await;
+        git(dir.path(), &["clone", "-q", origin.to_str().unwrap(), a.to_str().unwrap()]).await;
+        std::fs::write(a.join("f"), "1\n").unwrap();
+        git(&a, &["add", "f"]).await;
+        git(&a, &["commit", "-q", "-m", "one"]).await;
+        git(&a, &["push", "-q", "-u", "origin", "main"]).await;
+        git(dir.path(), &["clone", "-q", origin.to_str().unwrap(), b.to_str().unwrap()]).await;
+        std::fs::write(a.join("f"), "2\n").unwrap();
+        git(&a, &["commit", "-q", "-am", "two"]).await;
+        git(&a, &["push", "-q"]).await;
+        let before = git(&b, &["rev-parse", "HEAD"]).await;
+
+        // A listed nested repo whose `.git` is gone must not pull its parent.
+        let child = b.join("child");
+        std::fs::create_dir(&child).unwrap();
+        assert!(pull_ff_only(&runner, &child, &[]).await.is_err());
+        assert_eq!(git(&b, &["rev-parse", "HEAD"]).await, before);
+
+        // merge.autoStash would fast-forward, then leave conflicts behind.
+        git(&b, &["config", "merge.autoStash", "true"]).await;
+        std::fs::write(b.join("f"), "local\n").unwrap();
+        assert!(pull_ff_only(&runner, &b, &[]).await.is_err());
+        assert_eq!(git(&b, &["rev-parse", "HEAD"]).await, before);
+        assert_eq!(std::fs::read_to_string(b.join("f")).unwrap(), "local\n");
     }
 }

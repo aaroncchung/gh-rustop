@@ -280,6 +280,7 @@ impl Controller {
                 startup_pending: false,
                 deferred_launch: Vec::new(),
                 fetch_schedule: HashMap::new(),
+                pull_all: None,
                 fetch_after_refs: None,
                 update_task: None,
                 update_gen: 0,
@@ -512,6 +513,8 @@ pub(crate) struct Engine {
     pub deferred_launch: Vec<Action>,
     /// Background fetch state per repo (R-95).
     pub(crate) fetch_schedule: HashMap<RepoId, FetchSchedule>,
+    /// The running "Pull all repositories", if any.
+    pub(crate) pull_all: Option<crate::sync::PullAllTally>,
     /// A repo just selected whose scheduled fetch waits for its refs (and so
     /// its remotes) to load (R-95).
     pub fetch_after_refs: Option<RepoId>,
@@ -1086,6 +1089,7 @@ impl Engine {
 
             Fetch => self.fetch(true),
             Pull => self.pull(None),
+            PullAll => self.pull_all(),
             PullWith { rebase, remember } => {
                 if self.discard_stale_prompt() {
                     return;

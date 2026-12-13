@@ -214,6 +214,12 @@ impl AppView {
                     .into_any_element(),
                 btn("rs-clone", "Clone…").on_click(cx.listener(|this, _, window, cx| this.open_modal(Modal::Clone, window, cx))).into_any_element(),
                 btn("rs-new", "New…").on_click(cx.listener(|this, _, window, cx| this.open_modal(Modal::CreateRepo, window, cx))).into_any_element(),
+                btn("rs-pull-all", "Pull all")
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        this.close_modal(window, cx);
+                        this.send(Action::PullAll)
+                    }))
+                    .into_any_element(),
             ],
             Modal::Branches(BranchMode::Switch) => vec![
                 btn("br-new", "New branch…")
