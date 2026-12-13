@@ -5,6 +5,7 @@ mod cli;
 
 pub use cli::{ClaudeAuth, claude_auth};
 
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -18,11 +19,22 @@ use tokio::sync::oneshot;
 use crate::controller::Msg;
 use crate::{AppState, Controller, FileSel, RepoState};
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SummaryModel {
+    /// Stored in settings and passed to the API or CLI (`""` = CLI default).
+    pub id: String,
+    /// Human-readable label shown in the picker.
+    pub label: String,
+}
+
 type Reply = Result<String, &'static str>;
+type ModelListReply = Result<Vec<SummaryModel>, &'static str>;
 const STALE: &str = "Changes or settings changed. Generate again.";
 const INVALID: &str = "No usable summary returned. Check the model and try again.";
 const UNAVAILABLE: &str = "This access method is unavailable in this build. Choose another in Settings → AI summaries.";
 const TIMEOUT: Duration = Duration::from_secs(90);
+pub const ADD_KEY_FOR_MODELS: &str = "Add an API key below to load available models.";
+const LIST_TIMEOUT: Duration = Duration::from_secs(20);
 
 /// Keep the picker and dispatch in sync. Never silently turn a saved
 /// subscription into a billable API request (or vice versa).
@@ -77,6 +89,22 @@ impl Controller {
         rx.await.unwrap_or(Err("Summary request interrupted."))
     }
 
+    pub async fn list_summary_models(&self, provider: SummaryProvider, use_api_key: bool) -> ModelListReply {
+        if !available(provider, use_api_key) {
+            return Err(UNAVAILABLE);
+        }
+        let (tx, rx) = oneshot::channel();
+        let _ = self.tx.send(Msg::Apply(Box::new(move |e| {
+            let use_keychain = e.os_integration;
+            tokio::spawn(async move {
+                let request = list_models(provider, use_api_key, use_keychain);
+                let result = tokio::time::timeout(LIST_TIMEOUT, request).await.unwrap_or(Err("Loading models timed out. Try again."));
+                let _ = tx.send(result);
+            });
+        })));
+        rx.await.unwrap_or(Err("Model list request interrupted."))
+    }
+
     pub async fn set_summary_key(&self, provider: SummaryProvider, key: Option<String>) -> Reply {
         if key.is_some() && !available(provider, true) {
             return Err(UNAVAILABLE);
@@ -104,6 +132,72 @@ impl Controller {
     }
 }
 
+pub fn valid_model(provider: SummaryProvider, use_api_key: bool, model: &str) -> bool {
+    if model.is_empty() {
+        return !use_api_key;
+    }
+    if model.len() > 200 || model.starts_with('-') || model.chars().any(char::is_control) {
+        return false;
+    }
+    if provider == Google && use_api_key {
+        !model.contains("..") && model.chars().all(|c| c.is_ascii_alphanumeric() || "._-".contains(c))
+    } else {
+        model.chars().all(|c| c.is_ascii_alphanumeric() || " ._-():/@[]+".contains(c))
+    }
+}
+
+pub(crate) fn normalize_models(provider: SummaryProvider, use_api_key: bool, raw: Vec<SummaryModel>) -> Vec<SummaryModel> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for m in raw {
+        let id = m.id.trim().to_owned();
+        if !valid_model(provider, use_api_key, &id) || !seen.insert(id.clone()) {
+            continue;
+        }
+        let clean_label = m.label.trim();
+        let label = if clean_label.is_empty() || clean_label.chars().any(char::is_control) {
+            if id.is_empty() { "CLI default".to_owned() } else { id.clone() }
+        } else {
+            redact(clean_label)
+        };
+        out.push(SummaryModel { id, label });
+    }
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for m in &out {
+        *counts.entry(m.label.clone()).or_default() += 1;
+    }
+    for m in &mut out {
+        if counts.get(&m.label).copied().unwrap_or(0) > 1 && !m.id.is_empty() && m.label != m.id {
+            m.label = format!("{} ({})", m.label, m.id);
+        }
+    }
+    out
+}
+
+async fn load_key(provider: SummaryProvider, use_keychain: bool) -> Option<String> {
+    tokio::task::spawn_blocking(move || {
+        let saved = use_keychain.then(|| keychain::load_token(&account(provider))).flatten();
+        saved.or_else(|| std::env::var(key_env(provider)).ok())
+    })
+    .await
+    .ok()
+    .flatten()
+    .map(|k| k.trim().to_owned())
+    .filter(|k| !k.is_empty())
+}
+
+async fn list_models(provider: SummaryProvider, use_api_key: bool, use_keychain: bool) -> ModelListReply {
+    if !available(provider, use_api_key) {
+        return Err(UNAVAILABLE);
+    }
+    if use_api_key {
+        let key = load_key(provider, use_keychain).await.ok_or(ADD_KEY_FOR_MODELS)?;
+        api::list_models(provider, &key).await
+    } else {
+        cli::list_models(provider).await
+    }
+}
+
 async fn generate(runner: &GitRunner, state: &AppState, use_keychain: bool) -> Reply {
     let settings = &state.settings.summaries;
     let provider = settings.provider.ok_or("Choose a provider in Settings → AI summaries.")?;
@@ -111,25 +205,13 @@ async fn generate(runner: &GitRunner, state: &AppState, use_keychain: bool) -> R
         return Err(UNAVAILABLE);
     }
     let model = settings.model.trim();
-    if (model.is_empty() && settings.use_api_key)
-        || model.len() > 100
-        || model.starts_with('-')
-        || !model.chars().all(|c| c.is_ascii_alphanumeric() || " ._-()".contains(c))
-    {
+    if !valid_model(provider, settings.use_api_key, model) {
         return Err("Choose a valid model in Settings → AI summaries.");
     }
     let prompt = prompt(runner, state.repo.as_deref().ok_or(STALE)?).await?;
     let answer = if settings.use_api_key {
-        let key = tokio::task::spawn_blocking(move || {
-            let saved = use_keychain.then(|| keychain::load_token(&account(provider))).flatten();
-            saved.or_else(|| std::env::var(key_env(provider)).ok())
-        })
-        .await
-        .ok()
-        .flatten()
-        .filter(|k| !k.trim().is_empty())
-        .ok_or("Add an API key in Settings → AI summaries.")?;
-        api::generate(provider, model, &prompt, key.trim()).await?
+        let key = load_key(provider, use_keychain).await.ok_or("Add an API key in Settings → AI summaries.")?;
+        api::generate(provider, model, &prompt, &key).await?
     } else {
         cli::generate(provider, model, &prompt).await?
     };
@@ -280,6 +362,39 @@ mod tests {
         assert!(still_current(&start, &state));
         Arc::make_mut(&mut state.repo.as_mut().unwrap().selection).clear();
         assert!(!still_current(&start, &state));
+    }
+
+    #[test]
+    fn validates_and_normalizes_model_lists() {
+        assert!(valid_model(OpenAi, true, "ft:gpt-5:org:custom:1"));
+        assert!(valid_model(Anthropic, false, "opus[1m]"));
+        assert!(valid_model(Anthropic, false, "us.anthropic.claude-sonnet-4-6-20250929-v1:0"));
+        assert!(valid_model(Anthropic, false, "claude-sonnet-4-6@20250929"));
+        assert!(valid_model(Google, false, "Gemini 4 Neon (High)"));
+        assert!(valid_model(Google, true, "gemini-3.8-flash"));
+        assert!(!valid_model(Google, true, "../other"));
+        assert!(!valid_model(Google, true, "gemini/3.8"));
+        assert!(!valid_model(OpenAi, true, ""));
+        assert!(valid_model(OpenAi, false, ""));
+        assert!(!valid_model(OpenAi, false, "--flag"));
+
+        let normalized = normalize_models(
+            Anthropic,
+            true,
+            vec![
+                SummaryModel { id: "claude-sonnet-5".into(), label: "Claude Sonnet 5".into() },
+                SummaryModel { id: "claude-sonnet-5".into(), label: "Duplicate".into() },
+                SummaryModel { id: "claude-sonnet-5-20260501".into(), label: "Claude Sonnet 5".into() },
+                SummaryModel { id: "--bad".into(), label: "Bad".into() },
+            ],
+        );
+        assert_eq!(
+            normalized,
+            vec![
+                SummaryModel { id: "claude-sonnet-5".into(), label: "Claude Sonnet 5 (claude-sonnet-5)".into() },
+                SummaryModel { id: "claude-sonnet-5-20260501".into(), label: "Claude Sonnet 5 (claude-sonnet-5-20260501)".into() },
+            ]
+        );
     }
 
     #[test]

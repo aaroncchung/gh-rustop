@@ -233,6 +233,8 @@ impl AppView {
         let masked = matches!(m, Modal::SignIn);
         self.field_a.update(cx, |s, cx| s.set_masked(masked, window, cx));
         self.summary_key = None;
+        self.summary_model_input = None;
+        self.summary_models.reset();
         self.local_toast = None;
         let mut focus_filter = false;
         let mut focus_a = false;
@@ -1681,7 +1683,11 @@ impl AppView {
                 .hover(|s| s.bg(t.s2))
                 .on_click(cx.listener(move |this, _, _, cx| {
                     this.summary_key = None;
+                    this.summary_model_input = None;
                     this.local_toast = None;
+                    if this.settings_section != i {
+                        this.summary_models.reset();
+                    }
                     this.settings_section = i;
                     cx.notify()
                 }))
