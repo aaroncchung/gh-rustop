@@ -1,8 +1,18 @@
+use std::collections::HashSet;
+
 use gh_rustop_store::settings::SummaryProvider::{self, *};
 use reqwest::{Client, RequestBuilder, StatusCode};
 use serde_json::{Value, json};
 
-use super::{INVALID, Reply};
+use super::{INVALID, ModelListReply, Reply, SummaryModel, normalize_models};
+
+const LIST_INVALID: &str = "Couldn't read the model list from the provider.";
+const NO_MODELS: &str = "No compatible models returned by the provider.";
+const MAX_PAGES: usize = 10;
+
+fn client() -> Result<Client, &'static str> {
+    Client::builder().redirect(reqwest::redirect::Policy::none()).build().map_err(|_| "Couldn't start the API client.")
+}
 
 fn request(client: &Client, provider: SummaryProvider, model: &str, prompt: &str, key: &str) -> RequestBuilder {
     match provider {
@@ -22,6 +32,28 @@ fn request(client: &Client, provider: SummaryProvider, model: &str, prompt: &str
     }
 }
 
+fn models_request(client: &Client, provider: SummaryProvider, key: &str, cursor: Option<&str>) -> Result<RequestBuilder, &'static str> {
+    match provider {
+        OpenAi => Ok(client.get("https://api.openai.com/v1/models").bearer_auth(key)),
+        Anthropic => {
+            let mut params = vec![("limit", "1000")];
+            if let Some(after_id) = cursor {
+                params.push(("after_id", after_id));
+            }
+            let url = reqwest::Url::parse_with_params("https://api.anthropic.com/v1/models", &params).map_err(|_| LIST_INVALID)?;
+            Ok(client.get(url).header("x-api-key", key).header("anthropic-version", "2023-06-01"))
+        }
+        Google => {
+            let mut params = vec![("pageSize", "1000")];
+            if let Some(page_token) = cursor {
+                params.push(("pageToken", page_token));
+            }
+            let url = reqwest::Url::parse_with_params("https://generativelanguage.googleapis.com/v1beta/models", &params).map_err(|_| LIST_INVALID)?;
+            Ok(client.get(url).header("x-goog-api-key", key))
+        }
+    }
+}
+
 fn extract(provider: SummaryProvider, body: &Value) -> Option<&str> {
     match provider {
         OpenAi => body["output"].as_array()?.iter().find(|item| item["type"] == "message")?["content"]
@@ -36,8 +68,68 @@ fn extract(provider: SummaryProvider, body: &Value) -> Option<&str> {
     }
 }
 
+fn parse_models_page(provider: SummaryProvider, body: &Value) -> Result<(Vec<(i64, SummaryModel)>, Option<String>), &'static str> {
+    match provider {
+        OpenAi => {
+            let items = body["data"].as_array().ok_or(LIST_INVALID)?;
+            let models = items
+                .iter()
+                .filter_map(|item| {
+                    let id = item["id"].as_str()?.trim();
+                    if id.is_empty() {
+                        return None;
+                    }
+                    let created = item["created"].as_i64().unwrap_or(0);
+                    Some((created, SummaryModel { id: id.to_owned(), label: id.to_owned() }))
+                })
+                .collect();
+            Ok((models, None))
+        }
+        Anthropic => {
+            let items = body["data"].as_array().ok_or(LIST_INVALID)?;
+            let models = items
+                .iter()
+                .filter_map(|item| {
+                    let id = item["id"].as_str()?.trim();
+                    if id.is_empty() {
+                        return None;
+                    }
+                    let label = item["display_name"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(id);
+                    Some((0, SummaryModel { id: id.to_owned(), label: label.to_owned() }))
+                })
+                .collect();
+            let next = (body["has_more"].as_bool() == Some(true))
+                .then(|| body["last_id"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned))
+                .flatten();
+            Ok((models, next))
+        }
+        Google => {
+            let items = body["models"].as_array().ok_or(LIST_INVALID)?;
+            let models = items
+                .iter()
+                .filter_map(|item| {
+                    if let Some(methods) = item["supportedGenerationMethods"].as_array()
+                        && !methods.iter().any(|m| m.as_str() == Some("generateContent"))
+                    {
+                        return None;
+                    }
+                    let raw = item["name"].as_str()?.trim();
+                    let id = raw.strip_prefix("models/").unwrap_or(raw).trim();
+                    if id.is_empty() {
+                        return None;
+                    }
+                    let label = item["displayName"].as_str().map(str::trim).filter(|s| !s.is_empty()).unwrap_or(id);
+                    Some((0, SummaryModel { id: id.to_owned(), label: label.to_owned() }))
+                })
+                .collect();
+            let next = body["nextPageToken"].as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_owned);
+            Ok((models, next))
+        }
+    }
+}
+
 pub(super) async fn generate(provider: SummaryProvider, model: &str, prompt: &str, key: &str) -> Reply {
-    let client = Client::builder().redirect(reqwest::redirect::Policy::none()).build().map_err(|_| "Couldn't start the API client.")?;
+    let client = client()?;
     let response = request(&client, provider, model, prompt, key).send().await.map_err(|_| "Couldn't reach the provider. Check your connection.")?;
     match response.status() {
         StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => return Err("Check your API key and model access in Settings → AI summaries."),
@@ -47,6 +139,38 @@ pub(super) async fn generate(provider: SummaryProvider, model: &str, prompt: &st
     }
     let body = response.json::<Value>().await.map_err(|_| INVALID)?;
     extract(provider, &body).map(str::to_owned).ok_or(INVALID)
+}
+
+pub(super) async fn list_models(provider: SummaryProvider, key: &str) -> ModelListReply {
+    let client = client()?;
+    let mut cursor: Option<String> = None;
+    let mut seen_cursors = HashSet::new();
+    let mut collected: Vec<(i64, SummaryModel)> = Vec::new();
+    for _ in 0..MAX_PAGES {
+        let response =
+            models_request(&client, provider, key, cursor.as_deref())?.send().await.map_err(|_| "Couldn't reach the provider. Check your connection.")?;
+        match response.status() {
+            StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => return Err("Check your API key in Settings → AI summaries."),
+            StatusCode::TOO_MANY_REQUESTS => return Err("Provider rate or quota limit reached. Try again later."),
+            status if !status.is_success() => return Err("Couldn't load models from the provider. Check your API key."),
+            _ => {}
+        }
+        let body = response.json::<Value>().await.map_err(|_| LIST_INVALID)?;
+        let (page, next) = parse_models_page(provider, &body)?;
+        collected.extend(page);
+        match next {
+            Some(token) if seen_cursors.insert(token.clone()) => cursor = Some(token),
+            _ => break,
+        }
+    }
+    if provider == OpenAi {
+        collected.sort_by(|(ca, a), (cb, b)| cb.cmp(ca).then_with(|| a.id.cmp(&b.id)));
+    }
+    let models = normalize_models(provider, true, collected.into_iter().map(|(_, m)| m).collect());
+    if models.is_empty() {
+        return Err(NO_MODELS);
+    }
+    Ok(models)
 }
 
 #[cfg(test)]
@@ -73,6 +197,59 @@ mod tests {
                 assert_eq!(body["model"], "chosen");
             }
         }
+    }
+
+    #[test]
+    fn model_list_requests_keep_keys_in_headers_and_support_pagination() {
+        let client = Client::new();
+        for (provider, host, path, header, cursor_param) in [
+            (OpenAi, "api.openai.com", "/v1/models", "authorization", None),
+            (Anthropic, "api.anthropic.com", "/v1/models", "x-api-key", Some("after_id=tok")),
+            (Google, "generativelanguage.googleapis.com", "/v1beta/models", "x-goog-api-key", Some("pageToken=tok")),
+        ] {
+            let req = models_request(&client, provider, "placeholder", Some("tok")).unwrap().build().unwrap();
+            assert_eq!(req.url().host_str(), Some(host));
+            assert_eq!(req.url().path(), path);
+            assert!(req.headers().contains_key(header));
+            assert!(!req.url().as_str().contains("placeholder"));
+            if let Some(expected) = cursor_param {
+                assert!(req.url().query().is_some_and(|q| q.contains(expected)));
+            }
+        }
+    }
+
+    #[test]
+    fn parses_model_lists_and_pagination_for_every_api_provider() {
+        let (openai, next) =
+            parse_models_page(OpenAi, &json!({"data": [{"id": "gpt-old", "created": 10}, {"id": "ft:gpt-5:org:custom:1", "created": 20}]})).unwrap();
+        assert!(next.is_none());
+        assert_eq!(openai.len(), 2);
+        assert_eq!(openai[1].0, 20);
+        assert_eq!(openai[1].1.id, "ft:gpt-5:org:custom:1");
+
+        let (anthropic, next) = parse_models_page(
+            Anthropic,
+            &json!({"data": [{"id": "claude-sonnet-5-5", "display_name": "Claude Sonnet 5.5"}, {"id": "claude-haiku-5-5"}], "has_more": true, "last_id": "claude-haiku-5-5"}),
+        )
+        .unwrap();
+        assert_eq!(next.as_deref(), Some("claude-haiku-5-5"));
+        assert_eq!(anthropic[0].1.label, "Claude Sonnet 5.5");
+        assert_eq!(anthropic[1].1.label, "claude-haiku-5-5");
+
+        let (google, next) = parse_models_page(
+            Google,
+            &json!({
+                "models": [
+                    {"name": "models/gemini-3.8-flash", "displayName": "Gemini 3.8 Flash", "supportedGenerationMethods": ["generateContent"]},
+                    {"name": "models/text-embedding-004", "displayName": "Embedding", "supportedGenerationMethods": ["embedContent"]}
+                ],
+                "nextPageToken": "page2"
+            }),
+        )
+        .unwrap();
+        assert_eq!(next.as_deref(), Some("page2"));
+        assert_eq!(google.len(), 1);
+        assert_eq!(google[0].1, SummaryModel { id: "gemini-3.8-flash".into(), label: "Gemini 3.8 Flash".into() });
     }
 
     #[test]
