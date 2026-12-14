@@ -4,7 +4,7 @@ members = ["crates/*", "xtask"]
 default-members = ["crates/app"]
 
 [workspace.package]
-version = "0.2.20"
+version = "0.2.21"
 edition = "2024"
 license = "MIT"
 
@@ -71,19 +71,25 @@ debug = "line-tables-only"
 strip = "debuginfo"
 
 # Fast release-grade profile for iterative agent optimization loops:
-# keeps full -O3 optimization while avoiding slow fat-LTO relinks.
+# keeps full -O3 optimization while avoiding slow fat-LTO relinks and
+# embedded LLVM bitcode bloat in deps/.
 [profile.bench-fast]
 inherits = "release"
-lto = "thin"
+lto = false
 codegen-units = 16
 debug = false
 strip = "debuginfo"
 
+[profile.dev]
+# Drop debuginfo and incremental caches by default to keep target/debug/ small.
+# Override when attaching a debugger: CARGO_PROFILE_DEV_DEBUG=2.
+debug = 0
+incremental = false
+
 [profile.dev.package."*"]
 opt-level = 2
-# Dependencies are optimized, so their debuginfo is of little use in a debugger
-# but more than doubles target/ (clean test build: 11G -> 4.7G). Workspace
-# crates keep full debuginfo.
+# Keep dependency debuginfo off even if workspace debuginfo is re-enabled via
+# CARGO_PROFILE_DEV_DEBUG=2.
 debug = false
 
 [patch.crates-io]

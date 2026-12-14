@@ -27,10 +27,12 @@ cargo xtask eval-merge /tmp/ubuntu.json /tmp/windows.json
 # Check recorded budgets and invariants
 cargo xtask eval-gate /tmp/cand.json
 
-# Legacy aliases
+# Legacy aliases & cleanup
 cargo xtask bench --quick
 cargo xtask fixtures
 cargo xtask bench-table
+cargo xtask prune              # drop .pdb, C .o/.obj, stale hashes & eval intermediates
+cargo xtask prune --all        # also clear debug intermediate dirs, keeping final binaries
 ```
 
 Scenarios: micro `status`, `history`, `diff`, `refs`, `state`; GUI `size`, `startup`, `idle`, `switch`, `focus`, `diff_ui`, `changes_ui`, `busy`, `recovery`, `leak`. `--only recovery` also runs `busy` and `idle`, which it depends on. Interactive scenarios always open every repo so state matches an unfiltered run, but compare a filtered run only with runs that used the same filter (`compare` warns otherwise).
@@ -46,7 +48,7 @@ On Windows, confirm the app renders, gets focus, and can read the cursor in the 
 ## How It Works
 
 - **Zero production overhead:** all startup phase traces, frame timers, and the Bench Control IPC server live behind `--features bench` and are compiled out of normal release binaries.
-- **Fast iteration profile (`bench-fast`):** inherits `release` (`-O3`, `panic = "abort"`) with `lto = "thin"` and `codegen-units = 16` for rapid agent edit→build→eval loops. Final gating builds the app with `--profile release` (`lto = "fat"`). The harness itself is always `bench-fast`, so micro-tier timings always come from `bench-fast`.
+- **Fast iteration profile (`bench-fast`):** inherits `release` (`-O3`, `panic = "abort"`) with `lto = false` and `codegen-units = 16` for rapid agent edit→build→eval loops without LTO bitcode bloat in `deps/`. Final gating builds the app with `--profile release` (`lto = "fat"`). The harness itself is always `bench-fast`, so micro-tier timings always come from `bench-fast`. After building, `cargo xtask eval` automatically prunes intermediate eval build artifacts and keeps only the final binaries (pass `--keep-build-cache` to keep them during a tight edit→eval loop).
 - **Isolated Git config:** the harness sets `GIT_CONFIG_NOSYSTEM=1` and a throwaway `GIT_CONFIG_GLOBAL` (`safe.directory = *`, `core.autocrlf = false`, plus `core.fscache = true` on Windows to match Git for Windows' default system config) for itself, fixture generation and the spawned app, so personal settings (`core.fsmonitor`, hooks, `autocrlf`) can't move the numbers and no `safe.directory` setup is needed.
 - **Fixture stamps:** each generated fixture gets `bench/fixtures/repos/<name>.stamp` once it is complete. A missing or outdated stamp regenerates that fixture.
 - **Isolated execution:** runs with a disposable `GH_RUSTOP_HOME`, `GH_RUSTOP_NO_OS_INTEGRATION=1`, `GH_RUSTOP_RUNTIME_DIR` (Linux, preserving `WAYLAND_DISPLAY` / D-Bus), and a per-run SID/UID-verified `GH_RUSTOP_BENCH_ENDPOINT`.
