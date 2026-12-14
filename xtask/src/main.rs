@@ -2,9 +2,10 @@
 //!
 //! - `eval [--tier micro|gui|full] [--profile bench-fast|release] [--runs N]
 //!         [--repo name=path]... [--out <path.json>] [--save-baseline] [--json]
-//!         [--strict] [--no-build] [--keep-build-cache]`: builds (unless
-//!   `--no-build`), prunes intermediate eval build artifacts (unless
-//!   `--keep-build-cache`), and runs the cross-OS performance & resource eval.
+//!         [--strict] [--no-build] [--prune]`: builds (unless `--no-build`) and
+//!   runs the cross-OS performance & resource eval. Pass `--prune` to drop
+//!   intermediate eval build directories after the run while keeping the final
+//!   binaries.
 //! - `eval-compare <base.json> <cand.json> [--min-pct 3.0] [--max-regression-pct 5.0] [--memory-only] [--json]`:
 //!   statistical baseline-vs-candidate comparison with regression veto.
 //! - `eval-ab --base-app <exe> --cand-app <exe> [--rounds 3] [--only ...]`: interleaved A/B comparison.
@@ -13,9 +14,11 @@
 //! - `bench [--quick] [--repo name=path]...`: legacy alias for `eval --save-baseline`.
 //! - `fixtures`: generates all synthetic benchmark repos.
 //! - `bench-table`: regenerates the table in `bench/README.md`.
-//! - `prune [--all] [--dry-run]` (alias `clean-artifacts`): removes unneeded
-//!   build artifacts (`.pdb`, C `.o`/`.obj`, `incremental/`, stale duplicate
-//!   hashes, and eval intermediate dirs) while keeping final binaries.
+//! - `prune [--all] [--dry-run]` (alias `clean-artifacts`): drops `.pdb`, C
+//!   `.o`/`.obj`, `incremental/`, and stale duplicate hashes from `debug`
+//!   (keeping the warm `debug` cache), and clears `bench-fast`/`release`
+//!   intermediate build caches while keeping final binaries. `--all` clears
+//!   `debug` intermediates too.
 //! - `check-version [<base-ref>]`: fails if code changed since `base-ref`
 //!   (default `origin/main`) without raising `[workspace.package].version`.
 
@@ -156,100 +159,26 @@ fn main() -> ExitCode {
     ExitCode::from(code as u8)
 }
 
-fn newest_mtime(path: &Path) -> Option<SystemTime> {
-    let meta = fs::symlink_metadata(path).ok()?;
-    if meta.is_file() {
-        return meta.modified().ok();
-    }
-    if !meta.is_dir() {
-        return None;
-    }
-    let mut newest: Option<SystemTime> = None;
-    let Ok(rd) = fs::read_dir(path) else { return None };
-    for entry in rd.flatten() {
-        let p = entry.path();
-        if p.file_name().is_some_and(|n| n == "target" || n == ".git") {
-            continue;
-        }
-        if let Some(t) = newest_mtime(&p) {
-            newest = Some(newest.map_or(t, |cur| cur.max(t)));
-        }
-    }
-    newest
-}
-
-/// Returns true when the compiled `gh-rustop-bench` binary exists and is at
-/// least as new as every manifest and source file it depends on.
-fn bench_binary_is_fresh(bin: &Path, root: &Path) -> bool {
-    let Ok(bin_mtime) = fs::metadata(bin).and_then(|m| m.modified()) else {
-        return false;
-    };
-    let inputs = [
-        root.join("Cargo.toml"),
-        root.join("Cargo.lock"),
-        root.join(".cargo").join("config.toml"),
-        root.join("crates").join("bench"),
-        root.join("crates").join("git"),
-        root.join("crates").join("state"),
-        root.join("crates").join("store"),
-        root.join("crates").join("platform"),
-    ];
-    for p in inputs {
-        if let Some(t) = newest_mtime(&p) {
-            if t > bin_mtime {
-                return false;
-            }
-        }
-    }
-    true
-}
-
-fn ensure_bench_binary(dirs: &CargoDirs, root: &Path, no_build: bool, keep_cache: bool) -> Result<PathBuf, i32> {
-    let bench_bin = profile_dir(&dirs.target, "bench-fast").join(exe_name("gh-rustop-bench"));
-    if no_build {
-        if bench_bin.is_file() {
-            return Ok(bench_bin);
-        }
-        eprintln!("error: --no-build passed but {} does not exist", bench_bin.display());
-        return Err(1);
-    }
-    if bench_binary_is_fresh(&bench_bin, root) {
-        return Ok(bench_bin);
-    }
-    let mut build = cargo();
-    build.args(["build", "--profile", "bench-fast", "-p", "gh-rustop-bench"]);
-    let rc = run_code(build);
-    if rc != 0 {
-        return Err(rc);
-    }
-    if !keep_cache {
-        let freed = prune_profile_intermediates(dirs, "bench-fast", true, false);
+fn run_bench_subcmd(subcmd: &str, rest: &[String]) -> i32 {
+    let prune = rest.iter().any(|a| a == "--prune");
+    let forwarded: Vec<String> = rest.iter().filter(|a| a.as_str() != "--prune").cloned().collect();
+    let mut c = cargo();
+    c.args(["run", "--profile", "bench-fast", "-p", "gh-rustop-bench", "--", subcmd]).args(&forwarded);
+    let rc = run_code(c);
+    if prune && rc != 101 {
+        let dirs = cargo_dirs();
+        let freed = prune_profile_intermediates(&dirs, "bench-fast", true, false);
         if freed > 0 {
             eprintln!("pruned {:.1} MB of intermediate bench-fast build artifacts", freed as f64 / (1024.0 * 1024.0));
         }
     }
-    Ok(bench_bin)
-}
-
-fn run_bench_subcmd(subcmd: &str, rest: &[String]) -> i32 {
-    let keep_cache = rest.iter().any(|a| a == "--keep-build-cache");
-    let no_build = rest.iter().any(|a| a == "--no-build");
-    let forwarded: Vec<String> = rest.iter().filter(|a| !matches!(a.as_str(), "--keep-build-cache" | "--no-build")).cloned().collect();
-    let dirs = cargo_dirs();
-    let root = workspace_root();
-    let bench_bin = match ensure_bench_binary(&dirs, &root, no_build, keep_cache) {
-        Ok(b) => b,
-        Err(rc) => return rc,
-    };
-    let mut c = Command::new(bench_bin);
-    c.arg(subcmd).args(&forwarded);
-    run_code(c)
+    rc
 }
 
 fn run_eval(rest: &[String], legacy_bench: bool) -> i32 {
     let quick = rest.iter().any(|a| a == "--quick");
     let no_build = rest.iter().any(|a| a == "--no-build");
-    let keep_cache = rest.iter().any(|a| a == "--keep-build-cache");
+    let prune = rest.iter().any(|a| a == "--prune");
     let explicit_app = rest.iter().any(|a| a == "--app");
     let tier = arg_value(rest, "--tier").unwrap_or_else(|| {
         if quick {
@@ -267,9 +196,8 @@ fn run_eval(rest: &[String], legacy_bench: bool) -> i32 {
         return 2;
     }
 
-    let forwarded: Vec<String> = rest.iter().filter(|a| !matches!(a.as_str(), "--no-build" | "--keep-build-cache")).cloned().collect();
+    let forwarded: Vec<String> = rest.iter().filter(|a| !matches!(a.as_str(), "--no-build" | "--prune")).cloned().collect();
     let dirs = cargo_dirs();
-    let root = workspace_root();
 
     let built_app = tier != "micro" && !no_build && !explicit_app;
     if built_app {
@@ -281,24 +209,12 @@ fn run_eval(rest: &[String], legacy_bench: bool) -> i32 {
         }
     }
 
-    let bench_bin = match ensure_bench_binary(&dirs, &root, no_build, keep_cache) {
-        Ok(b) => b,
-        Err(rc) => return rc,
-    };
-
-    if built_app && !keep_cache {
-        let mut freed = prune_profile_intermediates(&dirs, &profile, true, false);
-        if profile != "bench-fast" {
-            freed += prune_profile_intermediates(&dirs, "bench-fast", true, false);
-        }
-        if freed > 0 {
-            eprintln!("pruned {:.1} MB of intermediate eval build artifacts", freed as f64 / (1024.0 * 1024.0));
-        }
-    }
-
     let app = profile_dir(&dirs.target, &profile).join(exe_name("gh-rustop"));
-    let mut bench = Command::new(bench_bin);
-    bench.arg("run");
+    // The harness is always `bench-fast`: only the app needs the requested
+    // profile, and a fat-LTO harness build would add minutes to every
+    // `full` run. Micro-tier timings therefore always come from `bench-fast`.
+    let mut bench = cargo();
+    bench.args(["run", "--profile", "bench-fast", "-p", "gh-rustop-bench", "--", "run"]);
     if !rest.iter().any(|a| a == "--tier") {
         bench.args(["--tier", &tier]);
     }
@@ -312,7 +228,18 @@ fn run_eval(rest: &[String], legacy_bench: bool) -> i32 {
         bench.arg("--save-baseline");
     }
     bench.args(&forwarded);
-    run_code(bench)
+    let rc = run_code(bench);
+
+    if prune && rc != 101 {
+        let mut freed = prune_profile_intermediates(&dirs, "bench-fast", true, false);
+        if built_app && profile != "bench-fast" {
+            freed += prune_profile_intermediates(&dirs, &profile, true, false);
+        }
+        if freed > 0 {
+            eprintln!("pruned {:.1} MB of intermediate eval build artifacts", freed as f64 / (1024.0 * 1024.0));
+        }
+    }
+    rc
 }
 
 fn dir_size(path: &Path) -> u64 {
@@ -649,7 +576,7 @@ fn check_version(base: &str) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{CargoDirs, bench_binary_is_fresh, parse_json_string_field, prune_debug_profile, prune_profile_intermediates, ships, workspace_version};
+    use super::{CargoDirs, parse_json_string_field, prune_debug_profile, prune_profile_intermediates, ships, workspace_version};
     use std::fs;
     use std::path::PathBuf;
     use std::time::{Duration, SystemTime};
@@ -755,22 +682,6 @@ mod tests {
         assert!(!old_unit.exists());
         assert!(new_unit.join("out").join("libgh_rustop_state.rlib").is_file());
 
-        let _ = fs::remove_dir_all(&root);
-    }
-
-    #[test]
-    fn bench_freshness_tracks_source_mtimes() {
-        let root = unique_temp_dir("freshness");
-        fs::create_dir_all(root.join("crates").join("bench").join("src")).unwrap();
-        let src = root.join("crates").join("bench").join("src").join("main.rs");
-        fs::write(&src, "fn main() {}").unwrap();
-        std::thread::sleep(Duration::from_millis(20));
-        let bin = root.join("gh-rustop-bench.exe");
-        fs::write(&bin, b"exe").unwrap();
-        assert!(bench_binary_is_fresh(&bin, &root));
-        std::thread::sleep(Duration::from_millis(20));
-        fs::write(&src, "fn main() { println!(\"changed\"); }").unwrap();
-        assert!(!bench_binary_is_fresh(&bin, &root));
         let _ = fs::remove_dir_all(&root);
     }
 }

@@ -1,7 +1,2 @@
 [alias]
 xtask = "run --quiet --package xtask --"
-
-[build]
-# Skip writing standalone .rmeta files next to .rlib during build/test
-# (~750 MB saved in target/debug/ with no effect on warm rebuilds).
-pipelining = false
