@@ -133,7 +133,7 @@ impl AppView {
         let s = self.state.settings.summaries.clone();
         let p = self.palette(cx);
         let active = active_provider(&s);
-        let intro = "Generate summary sends checked filenames and changes to the provider. Exclude secrets, personal data and confidential code.";
+        let intro = "Generate message sends checked filenames and changes to the provider. Exclude secrets, personal data and confidential code.";
         let privacy = v_flex().w_full().pt_2().gap_1().text_sm().child(div().font_weight(FontWeight::SEMIBOLD).child("AI summary privacy policy")).children(
             include_str!("../../../docs/ai-summary-privacy.txt").lines().filter(|line| !line.is_empty()).map(|line| div().text_color(p.muted).child(line)),
         );
@@ -242,7 +242,7 @@ impl AppView {
                 .child(div().text_sm().text_color(p.muted).child(format!("{help} The CLI must be on PATH.")))
                 .when(provider == Anthropic, |el| {
                     let status = self.claude_auth.map_or_else(
-                        || "Credentials checked when you click Generate summary.".to_string(),
+                        || "Credentials checked when you click Generate message.".to_string(),
                         |auth| format!("Last sign-in check · {}", auth_label(auth)),
                     );
                     el.child(div().text_sm().child(status))
@@ -356,7 +356,7 @@ impl AppView {
             h_flex().w_full().justify_between().child(Button::new("summary-settings").ghost().xsmall().label(provider).on_click(cx.listener(open))).child(
                 Button::new("generate-summary")
                     .xsmall()
-                    .label(if self.generating { "Generating…" } else { "Generate summary" })
+                    .label(if self.generating { "Generating…" } else { "Generate message" })
                     .disabled(!enabled || self.generating)
                     .on_click(cx.listener(move |v, event, w, cx| {
                         if active_provider(&v.state.settings.summaries).is_none() {
@@ -378,7 +378,7 @@ impl AppView {
                     div()
                         .text_size(self.metrics().caption)
                         .text_color(self.palette(cx).muted)
-                        .child("AI can be wrong. Check the summary against the diff before committing."),
+                        .child("AI can be wrong. Check the summary and description against the diff before committing."),
                 )
             })
     }
@@ -386,6 +386,7 @@ impl AppView {
     fn generate_summary(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let start = self.state.clone();
         let before = self.summary.read(cx).value();
+        let before_desc = self.description.read(cx).value();
         let amend = self.amend;
         let ctrl = self.ctrl.clone();
         self.generating = true;
@@ -396,7 +397,10 @@ impl AppView {
             if settings.provider == Some(Anthropic) && !settings.use_api_key {
                 let status = ctrl.runtime().spawn(claude_auth()).await.unwrap_or(Err("Claude Code sign-in check interrupted."));
                 let proceed = this.update_in(cx, |v, _, cx| {
-                    let current = v.summary.read(cx).value() == before && v.amend == amend && still_current(&start, &v.state);
+                    let current = v.summary.read(cx).value() == before
+                        && v.description.read(cx).value() == before_desc
+                        && v.amend == amend
+                        && still_current(&start, &v.state);
                     if current {
                         let previous = v.claude_auth;
                         v.claude_auth = status.ok();
@@ -405,7 +409,7 @@ impl AppView {
                                 cx.notify();
                                 return true;
                             }
-                            Ok(_) => v.summary_error = Some("Claude Code may incur charges. Click Generate summary again to use the method shown."),
+                            Ok(_) => v.summary_error = Some("Claude Code may incur charges. Click Generate message again to use the method shown."),
                             Err(msg) => v.summary_error = Some(msg),
                         }
                     }
@@ -420,12 +424,18 @@ impl AppView {
             let result = ctrl.generate_summary(start.clone()).await;
             let _ = this.update_in(cx, |v, window, cx| {
                 v.generating = false;
-                if v.summary.read(cx).value() == before && v.amend == amend && still_current(&start, &v.state) && still_current(&start, &ctrl.snapshot()) {
+                if v.summary.read(cx).value() == before
+                    && v.description.read(cx).value() == before_desc
+                    && v.amend == amend
+                    && still_current(&start, &v.state)
+                    && still_current(&start, &ctrl.snapshot())
+                {
                     match result {
-                        Ok(subject) => v.summary.update(cx, |input, cx| {
-                            // Use a normal edit so Undo restores the previous draft.
-                            input.replace_text_in_range(Some(0..before.encode_utf16().count()), &subject, window, cx);
-                        }),
+                        Ok((subject, body)) => {
+                            // Use normal edits so Undo restores the previous draft.
+                            v.summary.update(cx, |input, cx| input.replace_text_in_range(Some(0..before.encode_utf16().count()), &subject, window, cx));
+                            v.description.update(cx, |input, cx| input.replace_text_in_range(Some(0..before_desc.encode_utf16().count()), &body, window, cx));
+                        }
                         Err(msg) => v.summary_error = Some(msg),
                     }
                 }

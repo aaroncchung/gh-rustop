@@ -24,7 +24,7 @@ fn request(client: &Client, provider: SummaryProvider, model: &str, prompt: &str
             .post("https://api.anthropic.com/v1/messages")
             .header("x-api-key", key)
             .header("anthropic-version", "2023-06-01")
-            .json(&json!({"model":model, "messages":[{"role":"user","content":prompt}], "max_tokens":256})),
+            .json(&json!({"model":model, "messages":[{"role":"user","content":prompt}], "max_tokens":1024})),
         Google => client
             .post(format!("https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent"))
             .header("x-goog-api-key", key)

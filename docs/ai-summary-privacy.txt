@@ -1,4 +1,4 @@
-AI summaries are off by default. Only clicking Generate summary requests a draft. Check every claim against the diff because AI can omit or misstate changes.
+AI summaries are off by default. Only clicking Generate message requests a draft. Check every claim against the diff because AI can omit or misstate changes.
 
 gh-rustop sends filenames, including old names, change types and checked additions and deletions. Large changes may be shortened. Filtering cannot catch every secret. Only send material you have permission to share.
 
@@ -6,4 +6,4 @@ API requests go directly to the selected provider. CLI requests use the installe
 
 The provider's terms and account settings govern storage, review and training. Google may use Antigravity interactions for product improvement and human review. Do not send sensitive, confidential or personal data to unpaid Gemini API services.
 
-gh-rustop stores the provider, access method and model in local settings. Saved API keys go in the system keychain. Removing a saved key leaves environment variables unchanged. The editable summary is saved locally with the commit draft. Committing includes it in Git history, which others may see when you push.
+gh-rustop stores the provider, access method and model in local settings. Saved API keys go in the system keychain. Removing a saved key leaves environment variables unchanged. The editable summary and description are saved locally with the commit draft. Committing includes them in Git history, which others may see when you push.
