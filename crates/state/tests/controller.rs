@@ -3504,7 +3504,8 @@ fn stash_selected_lines_and_restore_beside_other_edits() {
     e.ctrl.send(Action::SetLinesSelected { path: "a.txt".into(), lines: keep, on: false, fingerprint: diff_lines_fingerprint(&text) });
     e.wait("lines picked", |s| matches!(s.repo.as_ref().unwrap().file_sel("a.txt"), FileSel::Lines { .. }));
 
-    e.ctrl.send(Action::StashSelected { path: Some("a.txt".into()), name: String::new() });
+    let picks = e.ctrl.snapshot().repo.as_ref().unwrap().stash_picks(Some("a.txt"));
+    e.ctrl.send(Action::StashSelected { picks, name: String::new() });
     e.wait("stashed", |s| s.repo.as_ref().is_some_and(|r| r.stashes.len() == 1 && r.busy.is_none()));
     e.idle();
     assert_eq!((e.read("a.txt"), e.read("new.txt")), ("one\nTWO\nthree\n".into(), "new\n".into()));
@@ -3531,7 +3532,9 @@ fn stash_selected_backs_up_staged_content() {
     e.write("b.txt", "b\n");
     e.refresh();
     e.ctrl.send(Action::SetFileChecked { path: "b.txt".into(), checked: false });
-    e.ctrl.send(Action::StashSelected { path: None, name: " my name ".into() });
+    e.wait("unticked", |s| s.repo.as_ref().unwrap().stash_picks(None).len() == 1);
+    let picks = e.ctrl.snapshot().repo.as_ref().unwrap().stash_picks(None);
+    e.ctrl.send(Action::StashSelected { picks, name: " my name ".into() });
     e.wait("stashed", |s| s.repo.as_ref().is_some_and(|r| r.stashes.len() == 1 && r.busy.is_none()));
     e.idle();
     assert_eq!(e.git(&["stash", "list", "--format=%gs"]).trim(), "On main: my name");
@@ -3541,6 +3544,22 @@ fn stash_selected_backs_up_staged_content() {
     e.ctrl.send(Action::LoadDiscards);
     e.wait("staged content backed up", |s| s.recover.len() == 1);
     assert_eq!(std::fs::read_to_string(e.ctrl.snapshot().recover[0].folder.join("a.txt")).unwrap(), "staged\n");
+}
+
+#[test]
+fn stashing_a_rename_keeps_a_new_file_at_the_old_path() {
+    let e = setup(Settings::default());
+    e.open();
+    e.git(&["mv", "a.txt", "b.txt"]);
+    e.write("a.txt", "brand new\n");
+    e.refresh();
+    let mut picks = e.ctrl.snapshot().repo.as_ref().unwrap().stash_picks(None);
+    assert_eq!(picks.len(), 2);
+    picks.retain(|(f, _)| f.path == "b.txt");
+    e.ctrl.send(Action::StashSelected { picks, name: String::new() });
+    e.wait("refused", |s| s.errors.iter().any(|x| x.message.contains("renamed from 'a.txt'")));
+    assert_eq!(e.read("a.txt"), "brand new\n");
+    assert_eq!(e.git(&["stash", "list"]), "");
 }
 
 #[test]

@@ -163,7 +163,8 @@ pub async fn contents(runner: &GitRunner, wd: &Path, oid: &str) -> Result<StashC
 
 #[derive(Debug)]
 pub enum RestorePlan {
-    /// The stash and the files as they are now change the same lines.
+    /// The stash and the files as they are now change the same lines, or
+    /// something is in the way of a file.
     Clash,
     /// `patch` (for [`apply`]) puts the stash's changes into the working
     /// tree, touching only `paths`. Empty when they're all there already.
@@ -185,6 +186,9 @@ pub async fn plan_restore(runner: &GitRunner, paths: &RepoPaths, entries: &[RawE
     let (mut base, mut removed, mut stashed) = (Vec::new(), Vec::new(), Vec::new());
     let mut present: Vec<&str> = Vec::new();
     for e in &entries {
+        if e.status != RawStatus::Deleted && blocked(wd, &e.new_path) {
+            return Ok(RestorePlan::Clash);
+        }
         let in_base = !matches!(e.status, RawStatus::Added | RawStatus::Copied);
         if in_base {
             push_index_info(&mut base, e.old_mode, &e.old_oid, &e.old_path);
@@ -239,7 +243,19 @@ pub async fn plan_restore(runner: &GitRunner, paths: &RepoPaths, entries: &[RawE
         .await?
         .stdout;
     let (raw, patch_start) = parse_raw(&out);
+    // Where case is ignored, `Name` can't be added while `name` is there.
+    if raw.iter().any(|e| e.status == RawStatus::Added && std::fs::symlink_metadata(wd.join(&e.new_path)).is_ok()) {
+        return Ok(RestorePlan::Clash);
+    }
     Ok(RestorePlan::Merged { patch: out[patch_start..].to_vec(), paths: raw.into_iter().map(|e| e.new_path).collect() })
+}
+
+/// Whether a folder is at `path`, or a file or link at one of its parents.
+/// `git apply` on Windows reports success there without writing the file.
+fn blocked(wd: &Path, path: &str) -> bool {
+    let path = wd.join(path);
+    let is_dir = |p: &Path| std::fs::symlink_metadata(p).ok().map(|m| m.is_dir());
+    is_dir(&path) == Some(true) || path.ancestors().skip(1).take_while(|a| *a != wd).any(|a| is_dir(a) == Some(false))
 }
 
 /// Applies a [`RestorePlan::Merged`] patch to the working tree. Git checks

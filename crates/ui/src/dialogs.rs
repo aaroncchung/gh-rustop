@@ -87,10 +87,9 @@ pub enum Modal {
         oid: String,
         label: String,
     },
-    /// Names a stash of what's ticked (in `path` only, when given).
+    /// Names a stash of what was ticked when the dialog opened.
     StashSelected {
-        path: Option<String>,
-        default_name: String,
+        picks: StashPicks,
     },
     ConfirmTrustFolder {
         path: PathBuf,
@@ -449,9 +448,9 @@ impl AppView {
         let picks = r.stash_picks(path.as_deref());
         if picks.is_empty() {
             // The controller says there's nothing to stash.
-            self.send(Action::StashSelected { path, name: String::new() });
+            self.send(Action::StashSelected { picks, name: String::new() });
         } else {
-            self.open_modal(Modal::StashSelected { path, default_name: default_stash_name(&picks) }, window, cx);
+            self.open_modal(Modal::StashSelected { picks }, window, cx);
         }
     }
 
@@ -771,7 +770,7 @@ impl AppView {
             Modal::ConfirmDiscard { paths } => self.send_modal_repo_action(Action::DiscardFiles(paths)),
             Modal::ConfirmDiscardLines { path, lines, fingerprint } => self.send_modal_repo_action(Action::DiscardSelectedLines { path, lines, fingerprint }),
             Modal::ConfirmDropStash { oid, .. } => self.send_modal_repo_action(Action::StashDrop(oid)),
-            Modal::StashSelected { path, .. } => self.send_modal_repo_action(Action::StashSelected { path, name: a }),
+            Modal::StashSelected { picks } => self.send_modal_repo_action(Action::StashSelected { picks, name: a }),
             Modal::ConfirmTrustFolder { path, banner_id } => {
                 self.send(Action::TrustFolder(path));
                 self.send(Action::DismissError(banner_id));
@@ -1170,12 +1169,12 @@ impl AppView {
                 self.footer(Some(self.ok_button("ok", "Drop", cx).danger()), cx),
                 false,
             ),
-            Modal::StashSelected { default_name, .. } => (
+            Modal::StashSelected { picks } => (
                 "Stash selected changes".into(),
                 v_flex()
                     .gap_2()
                     .child(self.labeled("Name (optional)", &self.field_a))
-                    .child(note(format!("Without a name it's called \"{default_name}\". Everything you didn't select stays as it is.")))
+                    .child(note(format!("Without a name it's called \"{}\". Everything you didn't select stays as it is.", default_stash_name(&picks))))
                     .into_any_element(),
                 self.footer(Some(self.ok_button("ok", "Stash", cx)), cx),
                 false,
@@ -1642,7 +1641,7 @@ impl AppView {
             // Restoring merges into uncommitted edits, so it only asks on a clash.
             Prompt::StashBeforeOperation { then, .. } if matches!(**then, Action::StashApply { .. }) => (
                 "The stash clashes with your changes".into(),
-                note("Both change the same lines. Stash your current changes first? They're kept as a stash on this branch and can be restored afterwards.".into())
+                note("Both change the same lines or files. Stash your current changes first? They're kept as a stash on this branch and can be restored afterwards.".into())
                     .into_any_element(),
                 row(vec![cancel.into_any_element(), ok("Stash and continue", cx).into_any_element()]),
             ),
@@ -2491,7 +2490,7 @@ mod tests {
             Modal::ConfirmDiscardLines { path: "a".into(), lines: vec![1], fingerprint: 7 },
             Modal::CreateBranch { start: None },
             Modal::ConfirmDropStash { oid: "o".into(), label: "l".into() },
-            Modal::StashSelected { path: None, default_name: "d".into() },
+            Modal::StashSelected { picks: Vec::new() },
             Modal::ConfirmReset { oid: "o".into() },
             Modal::ConfirmAbort,
             Modal::Backups,

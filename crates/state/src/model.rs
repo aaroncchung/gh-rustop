@@ -44,7 +44,7 @@ impl RepoEntry {
 }
 
 /// What's checked for one file (§5.5, F2).
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, PartialEq)]
 pub enum FileSel {
     All,
     None,

@@ -20,20 +20,19 @@ use crate::history::read_file_diff;
 use crate::model::*;
 
 impl Engine {
-    /// Stashes the ticked files and lines, of `path` only when given.
-    pub fn stash_selected(&mut self, path: Option<String>, name: String) {
+    /// Stashes `picks` ([`RepoState::stash_picks`] when the user chose to).
+    pub fn stash_selected(&mut self, picks: StashPicks, name: String) {
         let Some(r) = self.repo() else { return };
         if r.conflicts.is_some() {
             self.error_text("Couldn't stash", "Resolve the conflicts first.", None);
             return;
         }
-        let picks = r.stash_picks(path.as_deref());
         if picks.is_empty() {
             self.toast("Nothing is selected to stash");
             return;
         }
         // Everything: `git stash` itself does that, in one step.
-        let everything = picks.len() == r.status.files.len() && picks.iter().all(|(_, s)| matches!(s, FileSel::All));
+        let everything = picks.len() == r.status.files.len() && picks.iter().all(|(f, s)| matches!(s, FileSel::All) && !f.submodule);
         let name = if name.trim().is_empty() { default_stash_name(&picks) } else { name.trim().to_string() };
         let paths: Vec<String> = picks.iter().map(|(f, _)| f.path.clone()).collect();
         let dest = self.dirs.discarded();
@@ -42,7 +41,8 @@ impl Engine {
             HelperPermissions::default(),
             move |ctx| async move {
                 if everything {
-                    return ops::stash_push(&ctx.runner, ctx.wd(), &name).await.map(|_| name);
+                    let stashed = ops::stash_push(&ctx.runner, ctx.wd(), &name).await?;
+                    return stashed.map(|_| name).ok_or_else(|| GitError::other("There was nothing left to stash."));
                 }
                 let picks = picks.into_iter().map(|(f, s)| (f, selection(s))).collect::<Vec<_>>();
                 stash_picks(&ctx, &picks, &name, &dest).await?;
@@ -150,7 +150,7 @@ impl Engine {
                 let Some(v) = e.stash_view_mut(&oid).filter(|v| v.selected_file == Some(i)) else { return };
                 match res {
                     Ok(d) => v.diff = Some(d),
-                    Err(err) => v.error = Some(gh_rustop_platform::redact::redact(&err.message)),
+                    Err(err) => e.error("Couldn't load the diff", &err),
                 }
             },
         ));
@@ -170,6 +170,13 @@ fn selection(s: FileSel) -> Selection {
 async fn stash_picks(ctx: &OpCtx, picks: &[(FileChange, Selection)], name: &str, dest: &Path) -> Result<(), GitError> {
     let whole: Vec<FileChange> = picks.iter().filter(|(_, s)| matches!(s, Selection::All)).map(|(f, _)| f.clone()).collect();
     ops::check_discard_files(ctx.wd(), &whole, true)?;
+    // Taking a rename out puts its old file back, over any new file there.
+    for f in whole.iter().filter(|f| f.kind == ChangeKind::Renamed) {
+        let Some(old) = f.old_path.as_ref().filter(|old| !old.eq_ignore_ascii_case(&f.path)) else { continue };
+        if std::fs::symlink_metadata(ctx.wd().join(old)).is_ok() && !whole.iter().any(|w| w.path == *old) {
+            return Err(GitError::other(format!("'{}' was renamed from '{old}', which is a new file now. Stash both, or move one first.", f.path)));
+        }
+    }
     let built = stash::build(&ctx.runner, &ctx.paths, picks, name).await?;
     let partial: Vec<String> = picks.iter().filter(|(_, s)| !matches!(s, Selection::All)).map(|(f, _)| f.path.clone()).collect();
     let staged = staged_only_contents(ctx, &whole).await?;
