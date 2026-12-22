@@ -5,6 +5,7 @@
 
 use gh_rustop_state::Action;
 use gh_rustop_state::git::ObjectId;
+use gh_rustop_state::git::diff::{RawEntry, RawStatus};
 use gh_rustop_state::git::history::PAGE_SIZE;
 use gh_rustop_state::git::refs::RefLabelKind;
 use gpui::prelude::FluentBuilder;
@@ -421,21 +422,9 @@ impl AppView {
                     .filter_map(|i| {
                         let f = files.get(i)?;
                         let path = if f.new_path.is_empty() { f.old_path.clone() } else { f.new_path.clone() };
-                        let (letter, color) = match f.status {
-                            gh_rustop_state::git::diff::RawStatus::Added => ("A", p.ok),
-                            gh_rustop_state::git::diff::RawStatus::Deleted => ("D", p.bad),
-                            gh_rustop_state::git::diff::RawStatus::Renamed => ("R", p.accent),
-                            gh_rustop_state::git::diff::RawStatus::Copied => ("C", p.accent),
-                            _ => ("M", p.warn),
-                        };
                         Some(
-                            kit::list_row(("commit-file", i), sel == Some(i), p, m)
-                                .h(row_h)
-                                .px_3()
+                            raw_file_row(("commit-file", i), f, sel == Some(i), p, m)
                                 .on_click(cx.listener(move |this, _, _, _| this.send(Action::SelectCommitFile(i))))
-                                .child(div().flex_none().max_w(px(260.)).truncate().child(util::file_name(&path).to_string()))
-                                .child(div().flex_1().min_w_0().truncate().text_size(m.small).text_color(p.faint).child(util::dir_name(&path).to_string()))
-                                .child(kit::status_badge(letter, color, m))
                                 .context_menu(this.file_history_menu(revision, path, cx))
                                 .into_any_element(),
                         )
@@ -462,6 +451,24 @@ impl AppView {
             )
             .into_any_element()
     }
+}
+
+/// A row for one file a commit or stash changed.
+pub(crate) fn raw_file_row(id: impl Into<ElementId>, f: &RawEntry, selected: bool, p: kit::Palette, m: kit::Metrics) -> Stateful<Div> {
+    let path = if f.new_path.is_empty() { &f.old_path } else { &f.new_path };
+    let (letter, color) = match f.status {
+        RawStatus::Added => ("A", p.ok),
+        RawStatus::Deleted => ("D", p.bad),
+        RawStatus::Renamed => ("R", p.accent),
+        RawStatus::Copied => ("C", p.accent),
+        _ => ("M", p.warn),
+    };
+    kit::list_row(id, selected, p, m)
+        .h(m.row)
+        .px_3()
+        .child(div().flex_none().max_w(px(260.)).truncate().child(util::file_name(path).to_string()))
+        .child(div().flex_1().min_w_0().truncate().text_size(m.small).text_color(p.faint).child(util::dir_name(path).to_string()))
+        .child(kit::status_badge(letter, color, m))
 }
 
 /// The commit menu's actions: branch, tag, check out, cherry-pick, revert,

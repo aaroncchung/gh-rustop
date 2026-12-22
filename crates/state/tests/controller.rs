@@ -3488,3 +3488,141 @@ fn filtered_graph_does_not_rebuild_on_unchanged_refs_refresh() {
     assert!(!g.stale, "filtered graph must not be marked stale by filtered-out tags");
     assert_eq!(g.generation, gen_before, "filtered graph should not have rebuilt");
 }
+
+#[test]
+fn stash_selected_lines_and_restore_beside_other_edits() {
+    let e = setup(Settings::default());
+    e.open();
+    e.write("a.txt", "ONE\nTWO\nthree\n");
+    e.write("new.txt", "new\n");
+    e.refresh();
+    e.ctrl.send(Action::SelectFile(Some("a.txt".into())));
+    e.wait("diff loaded", |s| s.repo.as_ref().and_then(|r| r.diff.as_ref()).is_some());
+    let s = e.ctrl.snapshot();
+    let text = s.repo.as_ref().unwrap().diff.as_ref().unwrap().diff.text().unwrap().clone();
+    let keep: Vec<usize> = (0..text.lines.len()).filter(|&i| text.is_change(i) && text.line_str(i).eq_ignore_ascii_case("two")).collect();
+    e.ctrl.send(Action::SetLinesSelected { path: "a.txt".into(), lines: keep, on: false, fingerprint: diff_lines_fingerprint(&text) });
+    e.wait("lines picked", |s| matches!(s.repo.as_ref().unwrap().file_sel("a.txt"), FileSel::Lines { .. }));
+
+    let picks = e.ctrl.snapshot().repo.as_ref().unwrap().stash_picks(Some("a.txt"));
+    e.ctrl.send(Action::StashSelected { picks, name: String::new() });
+    e.wait("stashed", |s| s.repo.as_ref().is_some_and(|r| r.stashes.len() == 1 && r.busy.is_none()));
+    e.idle();
+    assert_eq!((e.read("a.txt"), e.read("new.txt")), ("one\nTWO\nthree\n".into(), "new\n".into()));
+    let s = e.ctrl.snapshot();
+    let r = s.repo.as_ref().unwrap();
+    assert_eq!(r.stashes[0].title(), "2 lines in a.txt");
+    assert!(r.branch_stash().is_none(), "a picked stash never replaces the branch's own");
+    assert_eq!(r.branch_stashes().count(), 1);
+
+    e.ctrl.send(Action::StashApply { oid: r.stashes[0].oid.clone(), pop: true });
+    e.wait("restored", |s| s.repo.as_ref().is_some_and(|r| r.stashes.is_empty() && r.busy.is_none()));
+    e.idle();
+    assert_eq!((e.read("a.txt"), e.read("new.txt")), ("ONE\nTWO\nthree\n".into(), "new\n".into()));
+    assert!(e.ctrl.snapshot().prompt.is_none());
+}
+
+#[test]
+fn stash_selected_backs_up_staged_content() {
+    let e = setup(Settings::default());
+    e.open();
+    e.write("a.txt", "staged\n");
+    e.git(&["add", "a.txt"]);
+    e.write("a.txt", "working\n");
+    e.write("b.txt", "b\n");
+    e.refresh();
+    e.ctrl.send(Action::SetFileChecked { path: "b.txt".into(), checked: false });
+    e.wait("unticked", |s| s.repo.as_ref().unwrap().stash_picks(None).len() == 1);
+    let picks = e.ctrl.snapshot().repo.as_ref().unwrap().stash_picks(None);
+    e.ctrl.send(Action::StashSelected { picks, name: " my name ".into() });
+    e.wait("stashed", |s| s.repo.as_ref().is_some_and(|r| r.stashes.len() == 1 && r.busy.is_none()));
+    e.idle();
+    assert_eq!(e.git(&["stash", "list", "--format=%gs"]).trim(), "On main: my name");
+    assert_eq!(e.git(&["status", "--porcelain"]).trim(), "?? b.txt");
+    assert_eq!(e.git(&["show", "stash@{0}:a.txt"]), "working\n");
+    // The stash holds the working copy; the staged one is in the backups.
+    e.ctrl.send(Action::LoadDiscards);
+    e.wait("staged content backed up", |s| s.recover.len() == 1);
+    assert_eq!(std::fs::read_to_string(e.ctrl.snapshot().recover[0].folder.join("a.txt")).unwrap(), "staged\n");
+}
+
+#[test]
+fn stashing_a_rename_keeps_a_new_file_at_the_old_path() {
+    let e = setup(Settings::default());
+    e.open();
+    // On Linux a name that differs only in case is another file too.
+    let renamed = if cfg!(windows) { "b.txt" } else { "A.txt" };
+    e.git(&["mv", "a.txt", renamed]);
+    e.write("a.txt", "brand new\n");
+    e.refresh();
+    let mut picks = e.ctrl.snapshot().repo.as_ref().unwrap().stash_picks(None);
+    assert_eq!(picks.len(), 2);
+    picks.retain(|(f, _)| f.path == renamed);
+    e.ctrl.send(Action::StashSelected { picks, name: String::new() });
+    e.wait("refused", |s| s.errors.iter().any(|x| x.message.contains("renamed from 'a.txt'")));
+    assert_eq!(e.read("a.txt"), "brand new\n");
+    assert_eq!(e.git(&["stash", "list"]), "");
+}
+
+#[test]
+fn stash_selected_never_takes_a_file_that_was_not_picked() {
+    let e = setup(Settings::default());
+    e.open();
+    e.write("a.txt", "picked\n");
+    e.write("b.txt", "not picked\n");
+    e.refresh();
+    let picks = e.ctrl.snapshot().repo.as_ref().unwrap().stash_picks(Some("a.txt"));
+    // Only b.txt is left by the time the name dialog is confirmed.
+    e.git(&["checkout", "--", "a.txt"]);
+    e.refresh();
+    e.ctrl.send(Action::StashSelected { picks, name: String::new() });
+    e.wait("refused", |s| s.errors.iter().any(|x| x.title == "Couldn't stash the changes"));
+    assert_eq!(e.read("b.txt"), "not picked\n");
+    assert_eq!(e.git(&["stash", "list"]), "");
+}
+
+#[test]
+fn clashing_restore_offers_to_stash_first() {
+    let e = setup(Settings::default());
+    e.open();
+    e.write("a.txt", "stashed\n");
+    e.refresh();
+    e.ctrl.send(Action::StashAll);
+    e.wait("stashed", |s| s.repo.as_ref().is_some_and(|r| r.stashes.len() == 1 && r.busy.is_none()));
+    e.write("a.txt", "edited since\n");
+    e.refresh();
+    e.ctrl.send(Action::RestoreBranchStash);
+    e.wait("stash offered", |s| matches!(s.prompt, Some(Prompt::StashBeforeOperation { .. })));
+    assert_eq!(e.read("a.txt"), "edited since\n");
+    e.ctrl.send(Action::ConfirmPrompt { dont_ask_again: false });
+    e.wait("restored", |s| s.repo.as_ref().is_some_and(|r| r.busy.is_none()) && e.read("a.txt") == "stashed\n");
+    e.idle();
+    let list = e.git(&["stash", "list", "--format=%H"]);
+    assert_eq!(list.lines().count(), 1);
+    assert_eq!(e.git(&["show", "stash@{0}:a.txt"]), "edited since\n");
+}
+
+#[test]
+fn open_stash_shows_its_files_and_diffs() {
+    let e = setup(Settings::default());
+    e.open();
+    e.write("a.txt", "one\nstashed\nthree\n");
+    e.write("u.txt", "untracked\n");
+    e.refresh();
+    e.ctrl.send(Action::StashAll);
+    e.wait("stashed", |s| s.repo.as_ref().is_some_and(|r| r.stashes.len() == 1 && r.busy.is_none()));
+    let oid = e.ctrl.snapshot().repo.as_ref().unwrap().stashes[0].oid.clone();
+    let added = |s: &AppState, file: usize| {
+        let v = s.repo.as_ref()?.stash_view.as_ref().filter(|v| v.selected_file == Some(file))?;
+        let t = v.diff.as_ref()?.diff.text()?.clone();
+        Some((0..t.lines.len()).filter(|&i| t.lines[i].kind == git::diff::LineKind::Add).map(|i| t.line_str(i).into_owned()).collect::<Vec<_>>())
+    };
+    e.ctrl.send(Action::OpenStash(Some(oid)));
+    e.wait("first diff", |s| added(s, 0) == Some(vec!["stashed".into()]));
+    e.ctrl.send(Action::SelectStashFile(1));
+    e.wait("untracked diff", |s| added(s, 1) == Some(vec!["untracked".into()]));
+    e.ctrl.send(Action::OpenStash(None));
+    e.wait("freed", |s| s.repo.as_ref().unwrap().stash_view.is_none());
+    e.ctrl.send(Action::OpenStash(Some("0".repeat(40))));
+    e.wait("missing stash", |s| s.repo.as_ref().unwrap().stash_view.as_ref().is_some_and(|v| v.error.is_some()));
+}

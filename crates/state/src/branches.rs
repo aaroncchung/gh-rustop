@@ -17,10 +17,6 @@ use crate::model::*;
 const STASH_UNTRACKED_KEY: &str = "stash_untracked";
 
 impl Engine {
-    fn has_changes(&self) -> bool {
-        self.repo().map(|r| r.status.files.iter().any(|f| f.kind != gh_rustop_git::status::ChangeKind::IndexOnly)).unwrap_or(false)
-    }
-
     /// Switches branch, asking about uncommitted changes (F4).
     pub fn switch_to(&mut self, target: SwitchTarget, bring: Option<bool>) -> CheckoutStart {
         let Some(r) = self.repo() else { return CheckoutStart::Refused };
@@ -54,7 +50,7 @@ impl Engine {
                 return CheckoutStart::AlreadyOn;
             }
         }
-        let dirty = self.has_changes();
+        let dirty = r.has_local_edits();
         let bring = match (dirty, bring) {
             (false, _) => true,
             (true, Some(b)) => b,
@@ -395,6 +391,9 @@ impl Engine {
     // ------------------------------------------------------------- stash
 
     pub fn stash_apply(&mut self, oid: String, pop: bool) {
+        if !self.confirmed && self.repo().is_some_and(|r| r.conflicts.is_none() && r.has_local_edits()) {
+            return self.stash_apply_over_changes(oid, pop);
+        }
         if !self.confirmed && !self.require_clean("Restore stash", Action::StashApply { oid: oid.clone(), pop }) {
             return;
         }

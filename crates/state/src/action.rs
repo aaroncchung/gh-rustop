@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use gh_rustop_git::ObjectId;
 use gh_rustop_store::RepoId;
 
-use crate::model::{SwitchTarget, Tab};
+use crate::model::{StashPicks, SwitchTarget, Tab};
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Action {
@@ -254,6 +254,14 @@ pub enum Action {
     PublishBranch,
 
     // ---------------------------------------------------------- stash
+    /// Stash these files and lines. An empty name gets a default one.
+    StashSelected {
+        picks: StashPicks,
+        name: String,
+    },
+    /// Load what a stash holds, or free it (None).
+    OpenStash(Option<String>),
+    SelectStashFile(usize),
     StashApply {
         oid: String,
         pop: bool,

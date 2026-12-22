@@ -310,7 +310,7 @@ pub async fn commit_files(runner: &GitRunner, workdir: &Path, commit: &str, pare
     };
     let out = runner
         .cmd(workdir)
-        .args(["diff", "--no-ext-diff", "--raw", "-z", "-M", "--full-index", "--no-relative", "--ignore-submodules=none", &base, commit])
+        .args(["diff", "--no-ext-diff", "--raw", "-z", "-M", "--no-abbrev", "--no-relative", "--ignore-submodules=none", &base, commit])
         .run()
         .await?;
     Ok(parse_raw(&out.stdout).0)

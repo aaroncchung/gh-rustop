@@ -1173,7 +1173,7 @@ fn discard_worktree_backup_paths(files: &[FileChange]) -> Vec<String> {
     out
 }
 
-async fn backup_files(ctx: &OpCtx, root: &Path, files: &[String], index_paths: &[String]) -> Result<(), GitError> {
+pub(crate) async fn backup_files(ctx: &OpCtx, root: &Path, files: &[String], index_paths: &[String]) -> Result<(), GitError> {
     let repo_folder = root.join(ctx.repo_id.to_string());
     let id = backup::new_backup_id(chrono::Utc::now());
     let folder = repo_folder.join(&id);

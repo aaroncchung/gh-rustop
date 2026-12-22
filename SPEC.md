@@ -420,12 +420,14 @@ Each feature has acceptance criteria (AC). A feature is done when its ACs pass o
 - **Stash:**
   - a stash list per repo: view the diff, apply, pop, drop (confirmed, and backed up, §9.3)
   - "Stash all changes" from the Changes tab
+  - "Stash selected changes" stashes just the ticked files and lines, with an optional name. It's an ordinary stash whose base commit is HEAD plus the lines that weren't picked, so it holds only the picked lines and plain `git stash pop` still reads it.
+  - applying or popping with uncommitted changes merges the stash's files into them without touching the index. If the same lines clash, nothing changes and gh-rustop offers to stash the current changes first.
   - untracked files are included (`-u`)
 - **AC:** switching branches with changes never loses them, including when the stash conflicts on restore (that leads into F5). A stash that conflicts stays in the stash list until the conflicts are resolved.
 
 ### F5. Conflicts, merge, rebase and cherry-pick
 
-- **Starting an operation:** gh-rustop starts a merge, rebase, cherry-pick, revert or stash apply/pop only when there are no uncommitted changes, and offers to stash them first. That is what lets Abort return exactly to the starting state.
+- **Starting an operation:** gh-rustop starts a merge, rebase, cherry-pick or revert only when there are no uncommitted changes, and offers to stash them first. A stash apply/pop does the same only when it clashes with those changes (F4). That is what lets Abort return exactly to the starting state.
   - Every rebase gh-rustop starts (F3's "Rebase current onto", pull with rebase, F6) runs with `--no-update-refs` (`-c rebase.updateRefs=false` for `git pull --rebase`) and makes a backup first (§9.3).
 - **Detecting state:** read `MERGE_HEAD`, `rebase-merge/`, `rebase-apply/`, `CHERRY_PICK_HEAD`, `REVERT_HEAD`, plus unmerged entries in status. This works whether the operation was started in gh-rustop or outside it.
   - Two conflicted states leave no state file: a squash merge (`git merge --squash` writes only `SQUASH_MSG`) and an applied stash. When gh-rustop starts one of these, it saves the operation (kind, starting HEAD, stash OID) in the database, so it knows what's in progress after a restart.

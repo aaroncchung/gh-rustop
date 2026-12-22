@@ -20,12 +20,12 @@ const MAX_LINES: usize = 8_000;
 
 pub type LineStyles = Vec<(Range<usize>, HighlightStyle)>;
 
-/// Highlights for the Changes diff and the History diff, one slot each, so
+/// Highlights for the Changes, History and Stashes diffs, one slot each, so
 /// showing a commit's file never evicts the working-tree diff's colours and
 /// the two never take turns re-highlighting each other (R-122).
 #[derive(Default)]
 pub struct SyntaxCache {
-    slots: [Slot; 2],
+    slots: [Slot; 3],
 }
 
 #[derive(Default)]
@@ -77,6 +77,7 @@ fn slot_index(src: DiffSource) -> usize {
     match src {
         DiffSource::Changes => 0,
         DiffSource::History => 1,
+        DiffSource::Stash => 2,
     }
 }
 

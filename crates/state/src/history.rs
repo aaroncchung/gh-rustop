@@ -375,22 +375,10 @@ impl Engine {
         let commit = commit_oid.clone();
         let parent = d.info.parents.first().cloned();
         let runner = self.runner.clone();
-        let ignore_whitespace = self.state.settings.diffs.hide_whitespace;
-        let opts = DiffOptions { ignore_whitespace, context: 3, force_large: self.state.settings.diffs.large_diff_lines == 0 };
-        let large = self.state.settings.diffs.large_diff_lines as usize;
+        let diffs = self.state.settings.diffs.clone();
         let diff_gen = self.begin_history_diff_read();
-        self.history_diff_task = Some(self.spawn(
-            async move {
-                let old = (entry.old_path != entry.new_path).then_some(entry.old_path.as_str());
-                let mut fd = diff::commit_file_diff(&runner, &wd, &commit, parent.as_deref(), &entry.new_path, old, opts).await?;
-                if let diff::DiffContent::Text(t) = &fd.content {
-                    if !opts.force_large && t.lines.len() > large {
-                        fd.content = diff::DiffContent::TooLarge { bytes: t.buf.len(), lines: t.lines.len() };
-                    }
-                }
-                Ok::<_, GitError>((entry, fd))
-            },
-            move |e, r| {
+        self.history_diff_task =
+            Some(self.spawn(async move { read_file_diff(&runner, &wd, &commit, parent.as_deref(), &entry, &diffs).await }, move |e, r| {
                 if e.history_diff_gen != diff_gen {
                     return;
                 }
@@ -399,21 +387,10 @@ impl Engine {
                     return;
                 }
                 match r {
-                    Ok((entry, fd)) => {
-                        d.diff = Some(LoadedDiff {
-                            path: entry.new_path.clone(),
-                            old_path: (entry.old_path != entry.new_path).then(|| entry.old_path.clone()),
-                            diff: Arc::new(fd),
-                            fingerprint: 0,
-                            images: None,
-                            index_only: false,
-                            ignore_whitespace,
-                        })
-                    }
+                    Ok(diff) => d.diff = Some(diff),
                     Err(err) => tracing::warn!(error = %err.message, "commit diff failed"),
                 }
-            },
-        ));
+            }));
     }
 
     // --------------------------------------------------------- commit actions
@@ -473,8 +450,7 @@ impl Engine {
     /// F5: operations start only on a clean tree; otherwise offer to stash.
     pub fn require_clean(&mut self, label: &str, then: Action) -> bool {
         let Some(r) = self.repo() else { return true };
-        let dirty = r.status.files.iter().any(|f| f.kind != gh_rustop_git::status::ChangeKind::IndexOnly);
-        if dirty {
+        if r.has_local_edits() {
             let pushed_confirmed = self.pushed_confirmed;
             self.set_prompt(Prompt::StashBeforeOperation { label: label.to_string(), then: Box::new(then), pushed_confirmed }, Some(r.id));
             return false;
@@ -767,4 +743,33 @@ async fn oldest_of(ctx: &OpCtx, oids: &[String]) -> Result<String, GitError> {
     .await
     .map_err(other)??;
     found.map(|o| o.to_string()).ok_or_else(not_on_branch)
+}
+
+/// One file's diff in a commit (or a stash), read-only.
+pub(crate) async fn read_file_diff(
+    runner: &gh_rustop_git::GitRunner,
+    wd: &std::path::Path,
+    commit: &str,
+    parent: Option<&str>,
+    entry: &diff::RawEntry,
+    settings: &gh_rustop_store::settings::DiffSettings,
+) -> Result<LoadedDiff, GitError> {
+    let large = settings.large_diff_lines as usize;
+    let opts = DiffOptions { ignore_whitespace: settings.hide_whitespace, context: 3, force_large: large == 0 };
+    let old_path = (entry.old_path != entry.new_path).then(|| entry.old_path.clone());
+    let mut fd = diff::commit_file_diff(runner, wd, commit, parent, &entry.new_path, old_path.as_deref(), opts).await?;
+    if let diff::DiffContent::Text(t) = &fd.content {
+        if !opts.force_large && t.lines.len() > large {
+            fd.content = diff::DiffContent::TooLarge { bytes: t.buf.len(), lines: t.lines.len() };
+        }
+    }
+    Ok(LoadedDiff {
+        path: entry.new_path.clone(),
+        old_path,
+        diff: Arc::new(fd),
+        fingerprint: 0,
+        images: None,
+        index_only: false,
+        ignore_whitespace: opts.ignore_whitespace,
+    })
 }

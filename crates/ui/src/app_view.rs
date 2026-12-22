@@ -67,6 +67,8 @@ pub struct AppView {
     pub selected_pr: Option<u64>,
     pub selected_branch: Option<String>,
     pub selected_stash: Option<String>,
+    /// The stash last asked for with `OpenStash`.
+    pub(crate) opened_stash: Option<String>,
     pub(crate) branch_rows_cache: Option<crate::branches::BranchRowsCache>,
     pub(crate) picker_cache: Option<crate::picker::PickerCache>,
     pub picker_scroll: UniformListScrollHandle,
@@ -279,6 +281,7 @@ impl AppView {
             selected_pr: None,
             selected_branch: None,
             selected_stash: None,
+            opened_stash: None,
             branch_rows_cache: None,
             picker_cache: None,
             picker_scroll: UniformListScrollHandle::new(),
@@ -363,6 +366,7 @@ impl AppView {
             self.selected_pr = None;
             self.selected_branch = None;
             self.selected_stash = None;
+            self.opened_stash = None;
             self.graph_jump = None;
             self.collapsed.clear();
             self.collapse_gen += 1;
@@ -489,19 +493,15 @@ impl AppView {
             }
             // Keep the diff's syntax colours current, freeing slots when diffs close.
             let changes_diff = r.diff.clone();
-            let history_diff = r.history.as_ref().and_then(|h| h.detail.as_ref()).and_then(|d| d.diff.clone());
-            if let Some(d) = changes_diff.as_ref() {
-                self.syntax.request(crate::diff::DiffSource::Changes, &d.path, &d.diff, cx);
-            } else {
-                self.syntax.clear_slot(crate::diff::DiffSource::Changes);
+            let mut diff_still_live = false;
+            for src in [crate::diff::DiffSource::Changes, crate::diff::DiffSource::History, crate::diff::DiffSource::Stash] {
+                if let Some(d) = self.diff_for(src) {
+                    self.syntax.request(src, &d.path, &d.diff, cx);
+                    diff_still_live |= self.diff_cache.is_for(&d.diff);
+                } else {
+                    self.syntax.clear_slot(src);
+                }
             }
-            if let Some(d) = history_diff.as_ref() {
-                self.syntax.request(crate::diff::DiffSource::History, &d.path, &d.diff, cx);
-            } else {
-                self.syntax.clear_slot(crate::diff::DiffSource::History);
-            }
-            let diff_still_live = changes_diff.as_ref().is_some_and(|d| self.diff_cache.is_for(&d.diff))
-                || history_diff.as_ref().is_some_and(|d| self.diff_cache.is_for(&d.diff));
             if !diff_still_live {
                 self.diff_cache.clear();
             }
@@ -512,6 +512,7 @@ impl AppView {
             self.draft_key = None;
         }
         self.auto_select_file();
+        self.sync_open_stash();
         self.sync_tabs();
         self.schedule_busy_spinner(cx);
         self.sync_diff_state(window, cx);
