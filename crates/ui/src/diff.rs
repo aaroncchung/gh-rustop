@@ -15,6 +15,7 @@ use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
 use gpui_component::{ActiveTheme, Disableable, Selectable, Sizable, h_flex, v_flex};
 
 use crate::app_view::{AppView, on_menu};
+use crate::diff_row::{DiffCell, DiffRow, Gutter, Highlights};
 use crate::keymap::{CTX_DIFF, DiffNextLine, DiffPrevLine, DiffToggleHunk, DiffToggleLine, FocusFileList};
 use crate::kit::{self, Ico};
 use crate::util;
@@ -827,25 +828,22 @@ impl AppView {
     }
 
     /// Text of one diff line with syntax + word highlights.
-    fn line_text(&self, ld: &LoadedDiff, text: &DiffText, i: usize, cx: &App) -> StyledText {
+    fn line_text(&self, ld: &LoadedDiff, text: &DiffText, i: usize, cx: &App) -> (SharedString, Highlights) {
         let raw = text.line_str(i);
         let tab = self.state.settings.diffs.tab_width.max(1) as usize;
         let (s, map) = expand_tabs(&raw, tab);
         let kind = text.lines[i].kind;
         let s_len = s.len();
-        let mut syn: Vec<(std::ops::Range<usize>, HighlightStyle)> = Vec::new();
+        let mut syn = Highlights::new();
         if let Some(lines) = self.syntax.get(&ld.path, &ld.diff) {
-            if let Some(runs) = lines.get(&i) {
-                syn.reserve(runs.len());
-                for (r, st) in runs {
-                    let mr = remap(r, &map);
-                    if mr.end <= s_len && s.is_char_boundary(mr.start) && s.is_char_boundary(mr.end) {
-                        syn.push((mr, *st));
-                    }
+            for (r, st) in lines.line(i) {
+                let mr = remap(&r, &map);
+                if mr.end <= s_len && s.is_char_boundary(mr.start) && s.is_char_boundary(mr.end) {
+                    syn.push((mr, st));
                 }
             }
         }
-        let mut words: Vec<(std::ops::Range<usize>, HighlightStyle)> = Vec::new();
+        let mut words = Highlights::new();
         if matches!(kind, LineKind::Add | LineKind::Delete) && self.diff_cache.is_for(&ld.diff) {
             // Computed once per line by `ensure_words` (R-117).
             if let Some(ranges) = self.diff_cache.words.get(&i) {
@@ -862,17 +860,12 @@ impl AppView {
                 }
             }
         }
-        let text_shared = SharedString::from(s.into_owned());
-        if words.is_empty() && syn.is_empty() {
-            StyledText::new(text_shared)
-        } else if words.is_empty() {
-            StyledText::new(text_shared).with_highlights(syn)
-        } else if syn.is_empty() {
-            StyledText::new(text_shared).with_highlights(words)
-        } else {
-            let highlights: Vec<_> = combine_highlights(syn, words).collect();
-            StyledText::new(text_shared).with_highlights(highlights)
-        }
+        let highlights = match (syn.is_empty(), words.is_empty()) {
+            (_, true) => syn,
+            (true, false) => words,
+            (false, false) => combine_highlights(syn, words).collect(),
+        };
+        (SharedString::from(s.into_owned()), highlights)
     }
 
     fn line_bg(&self, kind: LineKind, cx: &App) -> Option<Hsla> {
@@ -888,18 +881,9 @@ impl AppView {
     /// The line-number gutter. In the Changes diff a picked line gets a
     /// 3 px accent bar at its left edge; clicking or dragging over changed
     /// lines picks them.
-    fn render_gutter(
-        &self,
-        text: &DiffText,
-        i: usize,
-        at: DragPoint,
-        sel: Option<&[bool]>,
-        numbers: impl IntoIterator<Item = Div>,
-        cx: &mut Context<Self>,
-    ) -> AnyElement {
+    fn gutter(&self, text: &DiffText, i: usize, at: DragPoint, sel: Option<&[bool]>, numbers: Vec<Option<u32>>, cx: &App) -> Gutter {
         let p = self.palette(cx);
-        let gutter = h_flex().id(("gutter", i)).h_full().flex_none();
-        let Some(sel) = sel else { return gutter.child(div().w(px(3.)).h_full()).children(numbers).into_any_element() };
+        let Some(sel) = sel else { return Gutter { numbers, ..Default::default() } };
         let l = &text.lines[i];
         // A drag only shows on the diff and layout it started on (R-46).
         let drag = self.diff_drag.as_ref().filter(|d| d.split == self.diff_split && self.is_changes_diff(&d.path, &d.diff));
@@ -915,32 +899,13 @@ impl AppView {
             }
             LineKind::Context => false,
         };
-        let clickable = l.kind != LineKind::Context;
-        let is_cursor = self.diff_cursor_line() == Some(i);
-        gutter
-            .when(is_cursor, |el| el.bg(p.accent.opacity(0.22)))
-            .child(div().w(px(3.)).h_full().flex_none().when(selected, |el| el.bg(p.accent)))
-            .children(numbers)
-            .when(clickable, |el| {
-                el.cursor_pointer()
-                    .when(!is_cursor, |el| el.hover(|s| s.bg(p.s3.opacity(0.6))))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |this, _, _, cx| {
-                            this.start_drag(i, at, cx);
-                        }),
-                    )
-                    .on_mouse_move(cx.listener(move |this, ev: &MouseMoveEvent, _, cx| {
-                        if ev.pressed_button != Some(MouseButton::Left) {
-                            return;
-                        }
-                        if let Some(d) = this.diff_drag.as_mut().filter(|d| d.last != at) {
-                            d.last = at;
-                            cx.notify();
-                        }
-                    }))
-            })
-            .into_any_element()
+        Gutter {
+            numbers,
+            bar: selected.then_some(p.accent),
+            bg: (self.diff_cursor_line() == Some(i)).then(|| p.accent.opacity(0.22)),
+            hover_bg: Some(p.s3.opacity(0.6)),
+            pick: (l.kind != LineKind::Context).then_some((i, at)),
+        }
     }
 
     /// True while `path`/`diff` is the Changes diff on screen.
@@ -948,7 +913,7 @@ impl AppView {
         self.diff_for(DiffSource::Changes).is_some_and(|ld| ld.path == path && Arc::ptr_eq(&ld.diff, diff))
     }
 
-    fn start_drag(&mut self, i: usize, at: DragPoint, cx: &mut Context<Self>) {
+    pub(crate) fn start_drag(&mut self, i: usize, at: DragPoint, cx: &mut Context<Self>) {
         let Some((ld, text)) = self.changes_text() else { return };
         let Some(sel) = self.line_selection(&ld, &text) else { return };
         let l = &text.lines[i];
@@ -960,6 +925,14 @@ impl AppView {
         self.diff_cursor = Some(DiffCursor { path: ld.path.clone(), diff: ld.diff.clone(), line: i });
         self.diff_drag = Some(DiffDrag { path: ld.path.clone(), diff: ld.diff.clone(), split: self.diff_split, anchor: at, last: at, on });
         cx.notify();
+    }
+
+    /// The mouse moved over another gutter with the button down.
+    pub(crate) fn drag_to(&mut self, at: DragPoint, cx: &mut Context<Self>) {
+        if let Some(d) = self.diff_drag.as_mut().filter(|d| d.last != at) {
+            d.last = at;
+            cx.notify();
+        }
     }
 
     pub fn finish_drag(&mut self, cx: &mut Context<Self>) {
@@ -979,34 +952,31 @@ impl AppView {
         }
     }
 
-    fn line_no(n: Option<u32>, cx: &App) -> Div {
-        div().w(px(44.)).flex_none().pr_2().text_right().text_color(crate::kit::palette(cx).faint).child(n.map(|n| n.to_string()).unwrap_or_default())
+    fn diff_row(&self, cells: Vec<Option<DiffCell>>, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.palette(cx);
+        let (view, height) = (cx.weak_entity(), self.metrics().diff_row);
+        DiffRow { view, height, cells, faint: p.faint, muted: p.muted, blank: p.s2.opacity(0.4), divider: p.border }.into_any_element()
     }
 
     fn render_unified_row(&self, ld: &LoadedDiff, text: &DiffText, i: usize, sel: Option<&[bool]>, cx: &mut Context<Self>) -> AnyElement {
         let l = text.lines[i];
-        let bg = self.line_bg(l.kind, cx);
-        let marker = match l.kind {
-            LineKind::Add => "+",
-            LineKind::Delete => "-",
-            _ => " ",
+        let header = l.kind == LineKind::HunkHeader;
+        let (line, highlights) = if header { (text.line_str(i).to_string().into(), Vec::new()) } else { self.line_text(ld, text, i, cx) };
+        let cell = DiffCell {
+            bg: self.line_bg(l.kind, cx),
+            gutter: self.gutter(text, i, DragPoint { pos: i, side: Side::Unified }, sel, vec![l.old_no, l.new_no], cx),
+            indent: px(14.),
+            marker: match l.kind {
+                LineKind::Add => "+",
+                LineKind::Delete => "-",
+                _ => "",
+            },
+            text: line,
+            highlights,
+            text_color: header.then(|| self.palette(cx).muted),
+            note: if l.no_newline { "⏎̸ no newline at end" } else { "" },
         };
-        let content: AnyElement = if l.kind == LineKind::HunkHeader {
-            div().text_color(crate::kit::palette(cx).muted).child(text.line_str(i).to_string()).into_any_element()
-        } else {
-            self.line_text(ld, text, i, cx).into_any_element()
-        };
-        h_flex()
-            .id(("diff-row", i))
-            .h(self.metrics().diff_row)
-            .w_full()
-            .whitespace_nowrap()
-            .when_some(bg, |el, bg| el.bg(bg))
-            .child(self.render_gutter(text, i, DragPoint { pos: i, side: Side::Unified }, sel, [Self::line_no(l.old_no, cx), Self::line_no(l.new_no, cx)], cx))
-            .child(div().w(px(14.)).flex_none().pl_1().text_color(crate::kit::palette(cx).faint).child(marker))
-            .child(content)
-            .when(l.no_newline, |el| el.child(div().pl_2().text_color(crate::kit::palette(cx).muted).child("⏎̸ no newline at end")))
-            .into_any_element()
+        self.diff_row(vec![Some(cell)], cx)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1021,51 +991,35 @@ impl AppView {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         // Hunk header spans both columns.
-        if let (Some(h), None) = (a, b) {
-            if text.lines[h].kind == LineKind::HunkHeader {
-                return h_flex()
-                    .id(("split-row", ix))
-                    .h(self.metrics().diff_row)
-                    .w_full()
-                    .bg(util::diff_colors(cx).hunk_bg)
-                    .child(self.render_gutter(text, h, DragPoint { pos: ix, side: Side::Old }, sel, [Self::line_no(None, cx)], cx))
-                    .child(div().pl_2().text_color(crate::kit::palette(cx).muted).child(text.line_str(h).to_string()))
-                    .into_any_element();
-            }
+        if let (Some(h), None) = (a, b)
+            && text.lines[h].kind == LineKind::HunkHeader
+        {
+            let cell = DiffCell {
+                bg: self.line_bg(LineKind::HunkHeader, cx),
+                gutter: self.gutter(text, h, DragPoint { pos: ix, side: Side::Old }, sel, vec![None], cx),
+                indent: px(8.),
+                text: text.line_str(h).to_string().into(),
+                text_color: Some(self.palette(cx).muted),
+                ..Default::default()
+            };
+            return self.diff_row(vec![Some(cell)], cx);
         }
-        let side = |this: &Self, i: Option<usize>, new_side: bool, cx: &mut Context<Self>| -> AnyElement {
-            match i {
-                None => div().flex_1().h_full().bg(crate::kit::palette(cx).s2.opacity(0.4)).into_any_element(),
-                Some(i) => {
-                    let l = text.lines[i];
-                    let bg = if l.kind == LineKind::Context { None } else { this.line_bg(l.kind, cx) };
-                    let no = if new_side { l.new_no } else { l.old_no };
-                    h_flex()
-                        .flex_1()
-                        .min_w_0()
-                        .h_full()
-                        .overflow_hidden()
-                        .when_some(bg, |el, bg| el.bg(bg))
-                        .child({
-                            let at = DragPoint { pos: ix, side: if new_side { Side::New } else { Side::Old } };
-                            this.render_gutter(text, i, at, if l.kind == LineKind::Context { None } else { sel }, [Self::line_no(no, cx)], cx)
-                        })
-                        .child(this.line_text(ld, text, i, cx))
-                        .into_any_element()
-                }
+        let cell = |i: usize, side: Side| {
+            let l = text.lines[i];
+            let no = if side == Side::New { l.new_no } else { l.old_no };
+            let sel = sel.filter(|_| l.kind != LineKind::Context);
+            let (line, highlights) = self.line_text(ld, text, i, cx);
+            DiffCell {
+                bg: self.line_bg(l.kind, cx),
+                gutter: self.gutter(text, i, DragPoint { pos: ix, side }, sel, vec![no], cx),
+                text: line,
+                highlights,
+                ..Default::default()
             }
         };
-        let left = side(self, a.filter(|i| text.lines[*i].kind != LineKind::Add), false, cx);
-        let right = side(self, b.filter(|i| text.lines[*i].kind != LineKind::Delete), true, cx);
-        h_flex()
-            .id(("split-row", ix))
-            .h(self.metrics().diff_row)
-            .w_full()
-            .whitespace_nowrap()
-            .child(left)
-            .child(div().w(px(1.)).h_full().bg(crate::kit::palette(cx).border))
-            .child(right)
-            .into_any_element()
+        let left = a.filter(|i| text.lines[*i].kind != LineKind::Add).map(|i| cell(i, Side::Old));
+        let right = b.filter(|i| text.lines[*i].kind != LineKind::Delete).map(|i| cell(i, Side::New));
+        self.diff_row(vec![left, right], cx)
     }
 }
 

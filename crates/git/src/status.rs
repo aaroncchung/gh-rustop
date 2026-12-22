@@ -103,6 +103,7 @@ impl WorkingStatus {
 pub async fn status(runner: &GitRunner, workdir: &Path) -> Result<WorkingStatus, GitError> {
     let out = runner
         .cmd(workdir)
+        .light()
         .env("GIT_OPTIONAL_LOCKS", "0")
         .args(["status", "--porcelain=v2", "-z", "--branch", "--untracked-files=all", "--ignore-submodules=none"])
         .run()

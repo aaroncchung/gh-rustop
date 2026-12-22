@@ -18,6 +18,7 @@ use gpui_component::{Root, TitleBar, h_flex, v_flex};
 use crate::Forwarded;
 use crate::dialogs::Modal;
 use crate::keymap::*;
+use crate::pane::Panes;
 use crate::shell::Panel;
 use crate::syntax::SyntaxCache;
 
@@ -46,6 +47,7 @@ pub struct AppView {
     pub(crate) modal_repo: Option<gh_rustop_state::store::RepoId>,
     pub modal_index: usize,
     pub sidebar_open: bool,
+    pub(crate) panes: Panes,
     pub amend: bool,
     pub co_authors: Vec<(String, String)>,
     pub diff_split: bool,
@@ -102,6 +104,9 @@ pub struct AppView {
     restore_nonce: u64,
     last_window_title: String,
     last_window_active: bool,
+    /// Gives unused memory back once startup has settled, and again once the
+    /// app has been in the background for a while.
+    memory_release: Option<Task<()>>,
     pub syntax: SyntaxCache,
     pub diff_cache: crate::diff::DiffCache,
     /// Multi-line message editor for reword/squash/editor prompts.
@@ -129,6 +134,19 @@ pub struct AppView {
     _subs: Vec<Subscription>,
 }
 
+/// How long after opening, or after going to the background, memory the app
+/// isn't using is given back.
+const STARTED_UP: Duration = Duration::from_secs(5);
+const IN_BACKGROUND: Duration = Duration::from_secs(10);
+
+fn release_memory_after(delay: Duration, cx: &App) -> Task<()> {
+    let executor = cx.background_executor().clone();
+    cx.background_spawn(async move {
+        executor.timer(delay).await;
+        gh_rustop_state::platform::memory::release_unused();
+    })
+}
+
 impl AppView {
     pub fn new(
         ctrl: Controller,
@@ -154,16 +172,17 @@ impl AppView {
         let body = cx.new(|cx| InputState::new(window, cx).multi_line(true).auto_grow(4, 14));
 
         let mut subs = Vec::new();
+        subs.push(cx.observe_self(|this, cx| this.panes.notify(cx)));
         subs.push(cx.subscribe_in(&branch_filter, window, |_, _, ev: &InputEvent, _, cx| {
             if let InputEvent::Change = ev {
                 cx.notify();
             }
         }));
         subs.push(cx.subscribe_in(&modal_filter, window, |this: &mut Self, _, ev: &InputEvent, window, cx| match ev {
+            // The input redraws itself, and the dialog around it, on a change.
             InputEvent::Change => {
                 this.modal_index = 0;
                 this.picker_scroll.scroll_to_item(0, ScrollStrategy::Top);
-                cx.notify();
             }
             InputEvent::PressEnter { .. } => this.modal_confirm(window, cx),
             _ => {}
@@ -186,15 +205,16 @@ impl AppView {
                 if let InputEvent::Change = ev {
                     this.summary_error = None;
                     this.schedule_draft_save(cx);
-                    cx.notify();
+                    App::notify(cx, this.panes.commit.entity_id());
                 }
             }));
         }
-        subs.push(cx.observe_window_activation(window, |this: &mut Self, window, _| {
+        subs.push(cx.observe_window_activation(window, |this: &mut Self, window, cx| {
             let active = window.is_window_active();
             if active != this.last_window_active {
                 this.last_window_active = active;
                 this.ctrl.send(Action::WindowFocus(active));
+                this.memory_release = (!active).then(|| release_memory_after(IN_BACKGROUND, cx));
             }
         }));
         subs.push(cx.observe_window_appearance(window, |this: &mut Self, window, cx| {
@@ -266,6 +286,7 @@ impl AppView {
             modal_repo: None,
             modal_index: 0,
             sidebar_open: true,
+            panes: Panes::new(cx),
             amend: false,
             co_authors: Vec::new(),
             diff_split,
@@ -306,6 +327,7 @@ impl AppView {
             restore_nonce: 0,
             last_window_title: String::new(),
             last_window_active: true,
+            memory_release: Some(release_memory_after(STARTED_UP, cx)),
             syntax: SyntaxCache::default(),
             diff_cache: Default::default(),
             body,
@@ -895,6 +917,7 @@ impl Render for AppView {
             self.focus.focus(window);
         }
         let p = self.palette(cx);
+        let m = self.metrics();
         let main: AnyElement = if !self.state.ready {
             div().size_full().into_any_element()
         } else if !has_repo {
@@ -958,7 +981,7 @@ impl Render for AppView {
                     }
                 }
             }))
-            .child(TitleBar::new().child(self.render_title_bar(window, cx)))
+            .child(TitleBar::new().child(Panes::cached(&self.panes.title, StyleRefinement::default().size_full())))
             .child(self.render_notices(cx))
             // Track focus on the body rather than `#app` so mouse-down events in
             // `TitleBar` don't call `window.prevent_default()` and block Windows
@@ -969,10 +992,10 @@ impl Render for AppView {
                     .min_h_0()
                     .w_full()
                     .track_focus(&self.focus)
-                    .child(self.render_rail(cx))
+                    .child(Panes::cached(&self.panes.rail, StyleRefinement::default().flex_none().w(m.rail_w).h_full()))
                     .child(v_flex().flex_1().min_w_0().h_full().child(main)),
             )
-            .child(self.render_status_bar(window, cx))
+            .child(Panes::cached(&self.panes.status, StyleRefinement::default().flex_none().w_full().h(m.status_bar)))
             .child(self.render_toasts(cx))
             .children(modal)
             .children(Root::render_dialog_layer(window, cx))

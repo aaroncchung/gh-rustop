@@ -410,7 +410,6 @@ impl AppView {
                 )
             })
             .children(self.render_undo_bar(cx))
-            .child(self.render_commit_box(window, cx))
             .into_any_element()
     }
 
@@ -644,7 +643,8 @@ impl AppView {
 
     // --------------------------------------------------------- commit box
 
-    fn render_commit_box(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+    /// The Changes panel's lower part, in a pane of its own.
+    pub(crate) fn render_commit_box(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let summary_counts = self.check_summary();
         let Some(r) = self.repo() else { return div().into_any_element() };
         let p = self.palette(cx);

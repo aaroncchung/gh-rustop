@@ -18,7 +18,41 @@ use crate::diff::DiffSource;
 /// Diffs bigger than this aren't highlighted (keeps P-targets).
 const MAX_LINES: usize = 8_000;
 
-pub type LineStyles = Vec<(Range<usize>, HighlightStyle)>;
+type LineStyles = Vec<(Range<usize>, HighlightStyle)>;
+
+/// A diff's colours. Each run points into the few styles a theme has: a whole
+/// style per run took 500 bytes per line.
+#[derive(Default)]
+pub struct Colours {
+    styles: Vec<HighlightStyle>,
+    /// Diff line index → highlight runs within that line's text.
+    lines: HashMap<usize, Box<[(Range<u32>, u16)]>>,
+}
+
+impl Colours {
+    fn new(lines: HashMap<usize, LineStyles>) -> Self {
+        let mut styles: Vec<HighlightStyle> = Vec::new();
+        let mut index = |style: HighlightStyle| {
+            styles.iter().position(|s| *s == style).unwrap_or_else(|| {
+                styles.push(style);
+                styles.len() - 1
+            }) as u16
+        };
+        let mut compact = |runs: LineStyles| runs.into_iter().map(|(r, style)| (r.start as u32..r.end as u32, index(style))).collect();
+        let lines = lines.into_iter().map(|(i, line)| (i, compact(line))).collect();
+        Self { styles, lines }
+    }
+
+    pub fn line(&self, i: usize) -> impl Iterator<Item = (Range<usize>, HighlightStyle)> {
+        self.lines.get(&i).into_iter().flatten().map(|(r, style)| (r.start as usize..r.end as usize, self.styles[*style as usize]))
+    }
+
+    /// How many lines have colours.
+    #[cfg(feature = "bench")]
+    pub fn len(&self) -> usize {
+        self.lines.len()
+    }
+}
 
 /// Highlights for the Changes, History and Stashes diffs, one slot each, so
 /// showing a commit's file never evicts the working-tree diff's colours and
@@ -31,8 +65,7 @@ pub struct SyntaxCache {
 #[derive(Default)]
 struct Slot {
     key: Option<SlotKey>,
-    /// Diff line index → highlight runs within that line's text.
-    lines: Arc<HashMap<usize, LineStyles>>,
+    colours: Colours,
     done: bool,
     cancel: Option<Arc<AtomicBool>>,
     task: Option<Task<()>>,
@@ -44,7 +77,7 @@ impl Slot {
             c.store(true, Ordering::Relaxed);
         }
         self.key = None;
-        self.lines = Arc::new(HashMap::new());
+        self.colours = Colours::default();
         self.done = false;
         self.task = None;
     }
@@ -110,8 +143,8 @@ impl SyntaxCache {
         self.slots.iter().find(|s| s.key.as_ref().is_some_and(|k| k.is(path, diff)))
     }
 
-    pub fn get(&self, path: &str, diff: &Arc<FileDiff>) -> Option<&HashMap<usize, LineStyles>> {
-        self.slot(path, diff).map(|s| &*s.lines)
+    pub fn get(&self, path: &str, diff: &Arc<FileDiff>) -> Option<&Colours> {
+        self.slot(path, diff).map(|s| &s.colours)
     }
 
     #[cfg(feature = "bench")]
@@ -160,12 +193,12 @@ impl SyntaxCache {
                 .spawn(async move {
                     let mut out: HashMap<usize, LineStyles> = HashMap::new();
                     if cancel.load(Ordering::Relaxed) {
-                        return out;
+                        return Colours::default();
                     }
                     let mut h = SyntaxHighlighter::new(lang);
                     for side_new in [false, true] {
                         if cancel.load(Ordering::Relaxed) {
-                            return HashMap::new();
+                            return Colours::default();
                         }
                         // Build the side's text and remember where each diff line starts.
                         let mut buf = String::new();
@@ -195,13 +228,13 @@ impl SyntaxCache {
                         h.update(None, &rope);
                         h.styles_for_lines(&spans, &theme, &cancel, &mut out);
                     }
-                    out
+                    Colours::new(out)
                 })
                 .await;
             let _ = this.update(cx, |v, cx| {
                 let slot = &mut v.syntax.slots[ix];
                 if slot.key.as_ref().is_some_and(|k| k.is(&key.path, &key.diff) && k.dark == key.dark) {
-                    slot.lines = Arc::new(result);
+                    slot.colours = result;
                     slot.done = true;
                     slot.cancel = None;
                     cx.notify();

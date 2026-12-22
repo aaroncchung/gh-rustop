@@ -35,7 +35,7 @@ cargo xtask prune              # keep warm debug cache (drop .pdb/.o/stale); cle
 cargo xtask prune --all        # also clear debug intermediates, keeping final binaries
 ```
 
-Scenarios: micro `status`, `history`, `diff`, `refs`, `state`; GUI `size`, `startup`, `idle`, `switch`, `focus`, `diff_ui`, `changes_ui`, `busy`, `recovery`, `leak`. `--only recovery` also runs `busy` and `idle`, which it depends on. Interactive scenarios always open every repo so state matches an unfiltered run, but compare a filtered run only with runs that used the same filter (`compare` warns otherwise).
+Scenarios: micro `status`, `history`, `diff`, `refs`, `state`; GUI `size`, `startup`, `idle`, `switch`, `focus`, `diff_ui`, `changes_ui`, `cpu`, `busy`, `recovery`, `leak`. `--only recovery` also runs `busy` and `idle`, which it depends on. Interactive scenarios always open every repo so state matches an unfiltered run, but compare a filtered run only with runs that used the same filter (`compare` warns otherwise).
 
 Prefer `eval-ab` over comparing against an old report: both builds run on the same machine, minutes apart, in alternating order, so thermal and background drift cancel, and every metric gets at least one sample per round. Copy the base binary aside before editing (`cp target/bench-fast/gh-rustop /tmp/base/`). Micro scenarios run inside the harness, so A/B them with `--base-harness` (a copy of `target/bench-fast/gh-rustop-bench` from the base code); otherwise restrict `--only` to GUI scenarios. Pooled reports and each round's report land in `--out-dir` (a temp dir by default). p95-gated metrics are tested on the per-round p95s when there are 3+ rounds per side, otherwise with a bootstrap of the p95 difference.
 
@@ -62,6 +62,8 @@ On Windows, confirm the app renders, gets focus, and can read the cursor in the 
 
 - **Gated statistic:** most metrics gate on the median. Per-frame and per-key metrics (`P9.*_p95_ms`, `P11.typing_p95_ms`) keep every sample and gate on p95, so `compare` can test them.
 - **Frame time vs render time:** `P9.*_p95_ms` and `P11.typing_p95_ms` are frame-cycle times (the interval between gpui frame callbacks, which fire before drawing and presenting), so they snap to the display refresh (about 16.7 ms at 60 Hz). For the CPU cost that code changes move, read `*.render_ms` (`AppView::render` time; excludes gpui layout and paint) and `*.ui_allocs_per_frame` / `P11.typing.ui_allocs_per_key` (UI-thread allocations, steady across runs). `*.dropped_pct` counts frame cycles over 25 ms, a missed-refresh heuristic for 60 Hz displays; at higher refresh rates a single missed refresh stays under it.
+- **CPU and power:** compare builds with `--only cpu`. Its redraws run back to back without presenting, on the fastest cores, because CPU time measured at 60 Hz mostly shows how far the CPU lowered its clock.
+- **Memory after startup:** the app hands unused memory back to the OS 5 s after a window opens and after 10 s in the background, so `P3.*` readings depend on when they are taken. For memory in use, read `P4.busy_peak_mem_mb` and the commit metrics.
 - **Single readings:** a latency or CPU metric with one sample (`P1.first_start_ms`, `P8.history_ui_first_page_ms`, `P12.*`) is reported as `NOISY` in `compare` instead of improved or regressed; budgets still gate. Use `P1.fresh_profile_start_ms` (up to 3 fresh profiles) and `P3.idle_settled_mb` (settled memory after each warm start) for tested signals.
 - **Git floor:** `micro.status_git_only_ms.<repo>` is bare `git status` with the same arguments. The gap to `P7.status_ms.<repo>` is our parse and pipeline cost.
 
@@ -94,6 +96,9 @@ The eval never clones anything. Generated repos live in `bench/fixtures/repos/` 
 | `P10.diff_plain_*` / `P10.diff_syntax_ui_ms.5k` | ≤ 60 ms / ≤ 250 ms | 5k diff plain paint + tree-sitter `SyntaxCache` completion + `word_diff` microbench |
 | `P11.typing_p95_ms` | ≤ 16 ms | Character-by-character commit-box input-to-paint latency on 12k-file `dirty` repo |
 | `P12.idle_cpu_pct` / `P12.unfocused_cpu_pct` | ~0 % (≤ 0.5 %) | Process-tree CPU % + idle render count while focused & unfocused |
+| `cpu.redraw_*_ms` | – | CPU time of one redraw while the commit box cursor blinks, a key is typed, or the diff or history scrolls |
+| `cpu.focus_refresh_ms` / `cpu.focus_refresh_processes` | – | Process-tree CPU time and processes started per focus regain |
+| `cpu.warm_start_ms` | – | Process-tree CPU time of a warm start |
 | `P13.binary_mb` / `P13.deb_mb` | ≤ 35 MB | Stripped binary & `.deb` package size |
 
 Still manual: `P5` (side-by-side comparison with GitHub Desktop / `shiftkey/desktop`).

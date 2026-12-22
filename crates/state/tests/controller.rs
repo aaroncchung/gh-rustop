@@ -212,6 +212,29 @@ fn add_and_select_repo() {
     assert!(r.status.files.is_empty());
 }
 
+// The UI's rows, colours and images are cached per allocation: reading the
+// same thing again must not replace it.
+#[test]
+fn refresh_keeps_what_did_not_change() {
+    let e = setup(Settings::default());
+    e.open();
+    e.write("a.txt", "ONE\ntwo\nthree\n");
+    e.refresh();
+    e.ctrl.send(Action::SelectFile(Some("a.txt".into())));
+    e.wait("diff loaded", |s| s.repo.as_ref().and_then(|r| r.diff.as_ref()).is_some());
+    let shown = || {
+        let r = e.ctrl.snapshot().repo.clone().unwrap();
+        (r.status.clone(), r.diff.as_ref().unwrap().diff.clone())
+    };
+    let (status, diff) = shown();
+    e.refresh();
+    let same = shown();
+    assert!(Arc::ptr_eq(&status, &same.0) && Arc::ptr_eq(&diff, &same.1));
+    e.write("a.txt", "ONE\nTWO\nthree\n");
+    e.refresh();
+    e.wait("new diff", |s| s.repo.as_ref().and_then(|r| r.diff.as_ref()).is_some_and(|d| *d.diff != *diff));
+}
+
 #[test]
 fn partial_commit_and_undo() {
     let e = setup(Settings::default());

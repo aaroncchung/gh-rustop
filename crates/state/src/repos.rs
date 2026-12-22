@@ -86,6 +86,11 @@ pub(crate) fn group_and_keys(remotes: &[Remote]) -> (Option<String>, Vec<String>
     (group, keys)
 }
 
+/// Status reads applied so far, for the perf eval: an unchanged status
+/// leaves nothing else to see.
+#[cfg(feature = "bench")]
+pub static STATUS_APPLIED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
 /// What one refresh of refs reads (blocking, via gix).
 pub(crate) struct RefsSnapshot {
     head: Option<Head>,
@@ -757,8 +762,10 @@ impl Engine {
                 }
             }
         }
-        r.status = Arc::new(status);
+        set_if_changed(&mut r.status, status);
         r.status_loaded = true;
+        #[cfg(feature = "bench")]
+        STATUS_APPLIED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         #[cfg(feature = "bench")]
         gh_rustop_platform::bench_ipc::mark_phase("first_status_applied_ms");
         // Conflicts.
@@ -922,10 +929,10 @@ impl Engine {
         if snap.head.is_some() {
             r.head = snap.head;
         }
-        r.branches = Arc::new(snap.branches);
-        r.tags = Arc::new(snap.tags);
-        r.remotes = Arc::new(snap.remotes);
-        r.stashes = Arc::new(stashes);
+        set_if_changed(&mut r.branches, snap.branches);
+        set_if_changed(&mut r.tags, snap.tags);
+        set_if_changed(&mut r.remotes, snap.remotes);
+        set_if_changed(&mut r.stashes, stashes);
         let labels = Arc::new(snap.labels);
         if labels_changed || head_changed {
             r.graph_error = None;

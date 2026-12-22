@@ -216,7 +216,7 @@ fn base_diff_args(opts: &DiffOptions) -> Vec<String> {
 
 /// The OID of the empty tree in this repository's hash format (§5.4).
 pub async fn empty_tree(runner: &GitRunner, workdir: &Path) -> Result<String, GitError> {
-    Ok(runner.cmd(workdir).args(["hash-object", "-t", "tree", "--stdin"]).stdin(Vec::new()).run().await?.stdout_trimmed())
+    Ok(runner.cmd(workdir).light().args(["hash-object", "-t", "tree", "--stdin"]).stdin(Vec::new()).run().await?.stdout_trimmed())
 }
 
 /// HEAD vs the working tree for one changed file (the Changes tab).
@@ -232,7 +232,7 @@ pub async fn working_tree_diff(
 ) -> Result<FileDiff, GitError> {
     if untracked {
         let null = if cfg!(windows) { "NUL" } else { "/dev/null" };
-        let out = runner.cmd(workdir).args(base_diff_args(&opts)).args(["--no-index", "--", null, path]).ok_codes(&[0, 1]).run().await?;
+        let out = runner.cmd(workdir).light().args(base_diff_args(&opts)).args(["--no-index", "--", null, path]).ok_codes(&[0, 1]).run().await?;
         if !out.stderr.trim().is_empty() && out.stdout.is_empty() {
             return Err(GitError::from_output(out));
         }
@@ -248,7 +248,7 @@ pub async fn working_tree_diff(
         None => empty_tree(runner, workdir).await?,
     };
     let diff_against = |index: Option<&Path>| {
-        let mut cmd = runner.cmd(workdir).args(base_diff_args(&opts)).arg(&base).arg("--");
+        let mut cmd = runner.cmd(workdir).light().args(base_diff_args(&opts)).arg(&base).arg("--");
         if let Some(index) = index {
             cmd = cmd.index_file(index);
         }
@@ -294,6 +294,7 @@ fn is_file_or_link(p: &Path) -> bool {
 pub async fn worktree_matches_head(runner: &GitRunner, workdir: &Path, head: &str, path: &str) -> Result<bool, GitError> {
     let out = runner
         .cmd(workdir)
+        .light()
         .args(["diff", "--quiet", "--no-ext-diff", "--no-textconv", "--ignore-submodules=none", head, "--"])
         .arg(literal_pathspec(path))
         .ok_codes(&[0, 1])
@@ -310,6 +311,7 @@ pub async fn commit_files(runner: &GitRunner, workdir: &Path, commit: &str, pare
     };
     let out = runner
         .cmd(workdir)
+        .light()
         .args(["diff", "--no-ext-diff", "--raw", "-z", "-M", "--no-abbrev", "--no-relative", "--ignore-submodules=none", &base, commit])
         .run()
         .await?;
@@ -330,7 +332,7 @@ pub async fn commit_file_diff(
         Some(p) => p.to_string(),
         None => empty_tree(runner, workdir).await?,
     };
-    let mut cmd = runner.cmd(workdir).args(base_diff_args(&opts)).arg(&base).arg(commit).arg("--");
+    let mut cmd = runner.cmd(workdir).light().args(base_diff_args(&opts)).arg(&base).arg(commit).arg("--");
     if let Some(op) = old_path {
         cmd = cmd.arg(literal_pathspec(op));
     }
@@ -341,7 +343,7 @@ pub async fn commit_file_diff(
 
 /// Diff between two arbitrary trees/commits for a stash entry, etc.
 pub async fn tree_diff(runner: &GitRunner, workdir: &Path, from: &str, to: &str, opts: DiffOptions) -> Result<Vec<FileDiff>, GitError> {
-    let out = runner.cmd(workdir).args(base_diff_args(&opts)).arg(from).arg(to).run().await?;
+    let out = runner.cmd(workdir).light().args(base_diff_args(&opts)).arg(from).arg(to).run().await?;
     Ok(parse_diff_output(&out.stdout, &opts))
 }
 

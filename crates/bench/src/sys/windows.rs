@@ -19,9 +19,10 @@ use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_IMAGE, MEM_MAPPED, MEM_
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetMappedFileNameW, K32GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS, PROCESS_MEMORY_COUNTERS_EX, PROCESS_MEMORY_COUNTERS_EX2,
 };
+use windows_sys::Win32::System::SystemInformation::{GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION, SYSTEM_CPU_SET_INFORMATION_0_0};
 use windows_sys::Win32::System::Threading::{
     GR_GDIOBJECTS, GR_USEROBJECTS, GetGuiResources, GetProcessHandleCount, GetProcessIoCounters, GetProcessTimes, IO_COUNTERS, OpenProcess,
-    PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
+    PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SET_INFORMATION, PROCESS_VM_READ, SetProcessAffinityMask,
 };
 
 use super::{HostInfo, MemoryBreakdown, ResourceSample};
@@ -256,6 +257,30 @@ pub fn sample_tree(root: u32, job: Option<&JobHandle>, elapsed_ms: f64) -> Optio
     }
 
     (seen > 0).then_some(sample)
+}
+
+/// Keeps `pid` on the fastest kind of core, or gives it all of them back.
+/// Where Windows puts a mostly idle thread is a coin toss on hybrid CPUs,
+/// and the same work takes over twice the time on the slowest kind.
+pub fn pin_to_fast_cores(pid: u32, pin: bool) {
+    let mut len = 0u32;
+    // SAFETY: asks for the size of the list only.
+    unsafe { GetSystemCpuSetInformation(std::ptr::null_mut(), 0, &mut len, std::ptr::null_mut(), 0) };
+    let mut sets = vec![SYSTEM_CPU_SET_INFORMATION::default(); (len as usize).div_ceil(size_of::<SYSTEM_CPU_SET_INFORMATION>())];
+    // SAFETY: `sets` holds at least `len` bytes; the entries are fixed-size.
+    if unsafe { GetSystemCpuSetInformation(sets.as_mut_ptr(), len, &mut len, std::ptr::null_mut(), 0) } == 0 {
+        return;
+    }
+    // SAFETY: the only entry type there is.
+    let cores: Vec<_> = sets.iter().map(|s| unsafe { s.Anonymous.CpuSet }).filter(|c| c.Group == 0).collect();
+    let class = |c: &SYSTEM_CPU_SET_INFORMATION_0_0| c.EfficiencyClass;
+    let fastest = cores.iter().map(class).max();
+    let mask = cores.iter().filter(|c| !pin || Some(class(c)) == fastest).fold(0usize, |m, c| m | 1 << c.LogicalProcessorIndex);
+    // SAFETY: plain call; a null handle is checked by `OwnedHandle`.
+    if let Some(h) = OwnedHandle::new(unsafe { OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) }) {
+        // SAFETY: `h` is a live process handle with set-information access.
+        unsafe { SetProcessAffinityMask(h.raw(), mask) };
+    }
 }
 
 /// Walks committed virtual memory regions across the process tree to attribute

@@ -9,9 +9,9 @@ use std::collections::BTreeSet;
 /// Tier 1, headless and in-process.
 pub const MICRO: &[&str] = &["status", "history", "diff", "refs", "state"];
 /// Tiers 2/3, in run order. `idle` through `leak` share one app session.
-pub const GUI: &[&str] = &["size", "startup", "idle", "switch", "focus", "diff_ui", "changes_ui", "busy", "recovery", "leak"];
+pub const GUI: &[&str] = &["size", "startup", "idle", "switch", "focus", "diff_ui", "changes_ui", "cpu", "busy", "recovery", "leak"];
 /// Scenarios that need the long-lived app session.
-pub const SESSION: &[&str] = &["idle", "switch", "focus", "diff_ui", "changes_ui", "busy", "recovery", "leak"];
+pub const SESSION: &[&str] = &["idle", "switch", "focus", "diff_ui", "changes_ui", "cpu", "busy", "recovery", "leak"];
 
 /// Scenarios a tier runs (before `--only`). Unknown tiers (legacy reports) run none.
 pub fn tier_scenarios(tier: &str) -> Vec<&'static str> {

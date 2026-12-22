@@ -98,6 +98,7 @@ pub enum BenchRequest {
     OpenDiff { path: String, split: bool, force_large: bool, wait_syntax: bool },
     CloseDiff,
     TypeCommitBox { text: String },
+    Redraw { change: String, frames: usize, paced: bool },
     SetWindowFocus { focused: bool },
     ResetFrameStats,
     GetTelemetry,

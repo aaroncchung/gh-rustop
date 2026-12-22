@@ -19,6 +19,8 @@ use tokio::task::JoinHandle;
 use crate::errors::{GitError, GitErrorKind};
 use crate::progress::{Progress, ProgressParser};
 
+#[cfg(windows)]
+mod direct;
 mod tree;
 use tree::ProcessTree;
 
@@ -117,6 +119,9 @@ impl GitOutput {
 #[derive(Clone)]
 pub struct GitRunner {
     git: PathBuf,
+    /// The program behind Git for Windows' `git.exe` wrapper.
+    #[cfg(windows)]
+    direct: Option<Arc<direct::DirectGit>>,
     helper: Option<HelperConfig>,
     /// Extra environment applied to every call (tests use this to isolate config).
     extra_env: Vec<(OsString, OsString)>,
@@ -130,7 +135,14 @@ impl std::fmt::Debug for GitRunner {
 
 impl GitRunner {
     pub fn new(git: impl Into<PathBuf>) -> Self {
-        Self { git: git.into(), helper: None, extra_env: Vec::new() }
+        let git = git.into();
+        Self {
+            #[cfg(windows)]
+            direct: direct::DirectGit::behind(&git).map(Arc::new),
+            git,
+            helper: None,
+            extra_env: Vec::new(),
+        }
     }
 
     /// Finds Git: the configured path wins, then `PATH`, then (Windows) the
@@ -167,6 +179,7 @@ impl GitRunner {
             stdin: None,
             ok_codes: vec![0],
             progress: None,
+            light: false,
         }
     }
 
@@ -277,7 +290,7 @@ impl GitRunner {
     }
 
     pub async fn version(&self) -> Result<GitVersion, GitError> {
-        let out = self.cmd(std::env::temp_dir()).arg("--version").run().await?;
+        let out = self.cmd(std::env::temp_dir()).light().arg("--version").run().await?;
         GitVersion::parse(&out.stdout_str()).ok_or_else(|| GitError::new(GitErrorKind::Other, format!("unrecognised version: {}", out.stdout_str())))
     }
 }
@@ -294,6 +307,7 @@ pub struct GitCommand {
     stdin: Option<Vec<u8>>,
     ok_codes: Vec<i32>,
     progress: Option<ProgressFn>,
+    light: bool,
 }
 
 impl GitCommand {
@@ -358,8 +372,27 @@ impl GitCommand {
         self
     }
 
+    /// For frequent reads: on Windows, starts only `git` itself. Otherwise
+    /// each call also starts Git's wrapper and a hidden console, which costs
+    /// more than a typical `git status`. Not for commands that can run hooks
+    /// or prompt: their programs may expect a console.
+    pub fn light(mut self) -> Self {
+        self.light = true;
+        self
+    }
+
     fn build(&self) -> tokio::process::Command {
-        let mut cmd = tokio::process::Command::new(&self.runner.git);
+        #[cfg(windows)]
+        let direct = self.runner.direct.as_deref().filter(|_| self.light);
+        #[cfg(windows)]
+        let git = direct.map_or(&self.runner.git, |d| &d.exe);
+        #[cfg(not(windows))]
+        let git = &self.runner.git;
+        let mut cmd = tokio::process::Command::new(git);
+        #[cfg(windows)]
+        if let Some(path) = direct.and_then(|d| d.search_path()) {
+            cmd.env("PATH", path);
+        }
         cmd.current_dir(&self.cwd);
         cmd.arg("-c").arg("core.quotepath=false");
         for c in &self.config {
@@ -422,8 +455,8 @@ impl GitCommand {
         cmd.kill_on_drop(true);
         #[cfg(windows)]
         {
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
+            use windows_sys::Win32::System::Threading::{CREATE_NO_WINDOW, DETACHED_PROCESS};
+            cmd.creation_flags(if direct.is_some() { DETACHED_PROCESS } else { CREATE_NO_WINDOW });
         }
         ProcessTree::configure(&mut cmd);
         cmd
