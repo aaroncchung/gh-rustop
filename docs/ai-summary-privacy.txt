@@ -1,6 +1,6 @@
 AI summaries are off by default. Only clicking Generate message requests a draft. Check every claim against the diff because AI can omit or misstate changes.
 
-gh-rustop sends filenames, including old names, change types and checked additions and deletions. Large changes may be shortened. Filtering cannot catch every secret. Only send material you have permission to share.
+gh-rustop sends filenames, including old names, change types and checked additions and deletions with a few unchanged lines around them. It also sends the titles of up to 20 recent commits so drafts can match their style. Large changes may be shortened. Filtering cannot catch every secret. Only send material you have permission to share.
 
 API requests go directly to the selected provider. CLI requests use the installed tool’s credentials. For Claude Code, gh-rustop checks the sign-in method locally before generation. API keys or cloud credentials can override a subscription and incur separate charges. The tool may include additional context or keep history. gh-rustop does not relay requests through its own server or use this data for advertising.
 

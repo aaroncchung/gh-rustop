@@ -133,7 +133,7 @@ impl AppView {
         let s = self.state.settings.summaries.clone();
         let p = self.palette(cx);
         let active = active_provider(&s);
-        let intro = "Generate message sends checked filenames and changes to the provider. Exclude secrets, personal data and confidential code.";
+        let intro = "Generate message sends checked filenames and changes, nearby unchanged lines and recent commit titles to the provider. Exclude secrets, personal data and confidential code.";
         let privacy = v_flex().w_full().pt_2().gap_1().text_sm().child(div().font_weight(FontWeight::SEMIBOLD).child("AI summary privacy policy")).children(
             include_str!("../../../docs/ai-summary-privacy.txt").lines().filter(|line| !line.is_empty()).map(|line| div().text_color(p.muted).child(line)),
         );
