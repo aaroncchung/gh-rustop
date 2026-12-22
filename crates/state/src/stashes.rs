@@ -31,8 +31,11 @@ impl Engine {
             self.toast("Nothing is selected to stash");
             return;
         }
-        // Everything: `git stash` itself does that, in one step.
-        let everything = picks.len() == r.status.files.len() && picks.iter().all(|(f, s)| matches!(s, FileSel::All) && !f.submodule);
+        // Everything: `git stash` itself does that, in one step. The files may
+        // have changed since `picks` was made, so they're compared too.
+        let files = &r.status.files;
+        let everything =
+            picks.len() == files.len() && picks.iter().zip(files.iter()).all(|((p, s), f)| p.path == f.path && matches!(s, FileSel::All) && !f.submodule);
         let name = if name.trim().is_empty() { default_stash_name(&picks) } else { name.trim().to_string() };
         let paths: Vec<String> = picks.iter().map(|(f, _)| f.path.clone()).collect();
         let dest = self.dirs.discarded();
@@ -172,7 +175,7 @@ async fn stash_picks(ctx: &OpCtx, picks: &[(FileChange, Selection)], name: &str,
     ops::check_discard_files(ctx.wd(), &whole, true)?;
     // Taking a rename out puts its old file back, over any new file there.
     for f in whole.iter().filter(|f| f.kind == ChangeKind::Renamed) {
-        let Some(old) = f.old_path.as_ref().filter(|old| !old.eq_ignore_ascii_case(&f.path)) else { continue };
+        let Some(old) = f.old_path.as_ref().filter(|old| !(cfg!(windows) && old.eq_ignore_ascii_case(&f.path))) else { continue };
         if std::fs::symlink_metadata(ctx.wd().join(old)).is_ok() && !whole.iter().any(|w| w.path == *old) {
             return Err(GitError::other(format!("'{}' was renamed from '{old}', which is a new file now. Stash both, or move one first.", f.path)));
         }
