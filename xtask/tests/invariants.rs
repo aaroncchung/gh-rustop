@@ -167,9 +167,11 @@ fn rebases_pass_no_update_refs() {
 
 #[test]
 fn force_pushes_use_explicit_lease() {
-    forbid("Force pushes must use `--force-with-lease=<remote-ref>:<expected-oid>`, never bare --force:", &[], |_, l| {
-        l.contains("\"--force\"") || l.contains("\"--force-with-lease\"") || l.contains("\"--force-if-includes\"")
-    });
+    forbid(
+        "Force pushes must use `--force-with-lease=<remote-ref>:<expected-oid>`, never bare --force:",
+        &[("crates/git/src/stash.rs", "`git add --force` of ignored files into a temporary index; nothing here pushes")],
+        |_, l| l.contains("\"--force\"") || l.contains("\"--force-with-lease\"") || l.contains("\"--force-if-includes\""),
+    );
 }
 
 #[test]

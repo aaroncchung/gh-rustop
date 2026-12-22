@@ -4,3 +4,4 @@ mod file_history;
 mod graph;
 mod ops;
 mod runner;
+mod stash;

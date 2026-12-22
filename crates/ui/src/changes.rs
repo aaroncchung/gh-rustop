@@ -19,6 +19,7 @@ use crate::dialogs::Modal;
 use crate::diff::DiffSource;
 use crate::keymap::{CTX_COMMIT, CTX_LIST};
 use crate::kit::{self, Ico, icon};
+use crate::stashes::stash_label;
 use crate::util;
 
 /// Tick-box state over the files that can be committed: `all` drives the
@@ -311,7 +312,12 @@ impl AppView {
                     .item(PopupMenuItem::new("Expand all folders").on_click(on_menu(&view, |v, _, cx| v.set_all_collapsed(false, cx))))
                     .item(PopupMenuItem::new("Collapse all folders").on_click(on_menu(&view, |v, _, cx| v.set_all_collapsed(true, cx))));
             }
-            menu.separator().item(PopupMenuItem::new("Discard all changes…").disabled(n == 0).on_click(on_menu(&view, |v, w, cx| {
+            menu = menu.separator().item(
+                PopupMenuItem::new("Stash selected changes…")
+                    .disabled(busy || n == 0)
+                    .on_click(on_menu(&view, |v, w, cx| v.request_stash_selected(None, w, cx))),
+            );
+            menu.item(PopupMenuItem::new("Discard all changes…").disabled(n == 0).on_click(on_menu(&view, |v, w, cx| {
                 let all =
                     v.repo().map(|r| r.status.files.iter().filter(|f| f.kind != ChangeKind::Conflicted).map(|f| f.path.clone()).collect()).unwrap_or_default();
                 v.request_discard(all, w, cx)
@@ -352,7 +358,10 @@ impl AppView {
                 }
                 (_, t) => format!("{} of {t} {} selected", summary.picked, if t == 1 { "file" } else { "files" }),
             }));
-        let stash = r.branch_stash().cloned();
+        // The branch's own stash first: a few lines set aside since must not
+        // hide it.
+        let stash = r.branch_stash().or_else(|| r.branch_stashes().next()).cloned();
+        let more_stashes = r.branch_stashes().count().saturating_sub(1);
         let list: AnyElement = if n == 0 {
             kit::empty_state(Ico::CircleCheck, "Nothing to commit", Some("Your working tree matches the last commit.".into()), p, m).into_any_element()
         } else {
@@ -376,13 +385,26 @@ impl AppView {
                         .border_color(p.border)
                         .text_size(m.small)
                         .child(icon(Ico::Archive).size(px(14.)).text_color(p.muted))
-                        .child(div().flex_1().min_w_0().truncate().text_color(p.muted).child(format!("Stashed changes · {}", util::relative_time(s.time))))
+                        .child(div().flex_1().min_w_0().truncate().text_color(p.muted).child(format!(
+                            "{} · {}",
+                            if s.branch_marker.is_some() { "Stashed changes" } else { s.title() },
+                            util::relative_time(s.time)
+                        )))
+                        .when(more_stashes > 0, |el| {
+                            el.child(
+                                Button::new("stash-more")
+                                    .xsmall()
+                                    .ghost()
+                                    .label(format!("+{more_stashes} more"))
+                                    .on_click(cx.listener(|this, _, _, cx| this.select_panel(crate::shell::Panel::Stashes, cx))),
+                            )
+                        })
                         .child(Button::new("stash-restore").xsmall().primary().label("Restore").disabled(busy).on_click(cx.listener({
                             let oid = s.oid.clone();
                             move |this, _, _, _| this.send_for_repo(repo_id, Action::StashApply { oid: oid.clone(), pop: true })
                         })))
                         .child(kit::icon_button("stash-discard", Ico::Close, self.tip("Discard the stash (a backup is kept)")).on_click(
-                            cx.listener(move |this, _, w, cx| this.open_modal(Modal::ConfirmDropStash { oid: s.oid.clone(), label: s.message.clone() }, w, cx)),
+                            cx.listener(move |this, _, w, cx| this.open_modal(Modal::ConfirmDropStash { oid: s.oid.clone(), label: stash_label(&s) }, w, cx)),
                         )),
                 )
             })
@@ -598,8 +620,9 @@ impl AppView {
                 menu = menu.separator();
             }
             let ext = util::file_name(&p).rsplit_once('.').map(|(_, e)| e.to_string()).filter(|e| !e.is_empty());
-            let (a, b, c, d, e, f) = (p.clone(), p.clone(), p.clone(), p.clone(), p.clone(), p.clone());
+            let (a, b, c, d, e, f, g) = (p.clone(), p.clone(), p.clone(), p.clone(), p.clone(), p.clone(), p.clone());
             menu = menu
+                .item(PopupMenuItem::new("Stash selected lines…").on_click(on_menu(&view, move |v, w, cx| v.request_stash_selected(Some(g.clone()), w, cx))))
                 .item(PopupMenuItem::new("Discard changes…").on_click(on_menu(&view, move |v, w, cx| v.request_discard(vec![a.clone()], w, cx))))
                 .item(PopupMenuItem::new("Discard selected lines…").on_click(on_menu(&view, move |v, w, cx| v.request_discard_lines(f.clone(), w, cx))))
                 .separator()
@@ -760,7 +783,7 @@ impl AppView {
         let no_upstream = r.and_then(|r| r.current_branch_info()).is_some_and(|b| b.upstream.is_none());
         let has_pr = r.and_then(|r| r.pr_for_current_branch()).is_some();
         let is_github = r.is_some_and(|r| r.is_github);
-        let stash = r.and_then(|r| r.branch_stash()).is_some();
+        let stash = r.is_some_and(|r| r.branch_stashes().next().is_some());
         let step = |id: &'static str, ico: Ico, title: String, detail: &'static str, button: Button| {
             h_flex()
                 .id(id)

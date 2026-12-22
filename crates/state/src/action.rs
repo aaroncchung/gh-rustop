@@ -254,6 +254,17 @@ pub enum Action {
     PublishBranch,
 
     // ---------------------------------------------------------- stash
+    /// Stash the ticked files and lines (of `path` only, when given) while
+    /// they're still what the user saw ([`crate::StashPicks::token`]). An
+    /// empty name gets a default one.
+    StashSelected {
+        path: Option<String>,
+        name: String,
+        token: u64,
+    },
+    /// Load what a stash holds, or free it (None).
+    OpenStash(Option<String>),
+    SelectStashFile(usize),
     StashApply {
         oid: String,
         pop: bool,

@@ -94,6 +94,7 @@ impl AppView {
             }
             None => self.panel_override = Some(p),
         }
+        self.sync_open_stash();
         cx.notify();
     }
 
@@ -385,7 +386,7 @@ impl AppView {
             Panel::PullRequests => (self.render_prs_side(cx), self.render_prs_main(cx)),
             Panel::Graph => (self.render_graph_side(cx), self.render_graph_main(window, cx)),
             Panel::Branches => (self.render_branches_side(window, cx), self.render_branches_main(cx)),
-            Panel::Stashes => (self.render_stashes_side(cx), self.render_stashes_main(cx)),
+            Panel::Stashes => (self.render_stashes_side(cx), self.render_stashes_main(window, cx)),
         };
         let main = v_flex().size_full().min_w_0().bg(p.s0).child(main);
         if !self.sidebar_open {

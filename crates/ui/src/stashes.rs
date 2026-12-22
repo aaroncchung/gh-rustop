@@ -1,23 +1,38 @@
-//! The Stashes panel: the repository's stashes; the main area restores,
-//! applies or drops the selected one with the existing stash actions (a
+//! The Stashes panel: the repository's stashes; the main area shows the
+//! files and diffs of the selected one, and restores, applies or drops it (a
 //! backup is kept before a drop).
 
 use gh_rustop_state::Action;
+use gh_rustop_state::git::ops::StashEntry;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::button::{Button, ButtonVariants};
+use gpui_component::resizable::{resizable_panel, v_resizable};
 use gpui_component::{Disableable, Sizable, h_flex, v_flex};
 
 use crate::app_view::AppView;
 use crate::dialogs::Modal;
+use crate::diff::DiffSource;
+use crate::history::raw_file_row;
 use crate::kit::{self, Ico, icon};
+use crate::shell::Panel;
 use crate::util;
 
 impl AppView {
     /// The stash the main area shows: the one picked, else the branch's.
-    fn shown_stash(&self) -> Option<&gh_rustop_state::git::ops::StashEntry> {
+    fn shown_stash(&self) -> Option<&StashEntry> {
         let r = self.repo()?;
         self.selected_stash.as_ref().and_then(|o| r.stashes.iter().find(|s| &s.oid == o)).or_else(|| r.branch_stash()).or_else(|| r.stashes.first())
+    }
+
+    /// Has the controller load the stash on screen, and free it once the
+    /// panel closes. Asks only when that changes.
+    pub(crate) fn sync_open_stash(&mut self) {
+        let shown = if self.panel() == Panel::Stashes { self.shown_stash().map(|s| s.oid.clone()) } else { None };
+        if shown != self.opened_stash {
+            self.opened_stash = shown.clone();
+            self.send(Action::OpenStash(shown));
+        }
     }
 
     pub fn render_stashes_side(&mut self, cx: &mut Context<Self>) -> AnyElement {
@@ -34,40 +49,44 @@ impl AppView {
                 .disabled(busy || !dirty)
                 .on_click(cx.listener(|this, _, _, _| this.send(Action::StashAll))),
         );
-        let body: AnyElement =
-            if list.is_empty() {
-                kit::empty_state(Ico::Archive, "No stashes", Some("Stash your changes to set them aside and get back to a clean working tree.".into()), p, m)
-                    .into_any_element()
-            } else {
-                v_flex()
-                    .id("stash-list")
-                    .flex_1()
-                    .min_h_0()
-                    .py_1()
-                    .overflow_y_scroll()
-                    .children(list.iter().enumerate().map(|(i, s)| {
-                        let oid = s.oid.clone();
-                        let on_branch = s.branch_marker.is_some() && s.branch_marker == current;
-                        kit::list_row(("stash", i), shown.as_deref() == Some(s.oid.as_str()), p, m)
-                            .h(m.row * 2. - px(4.))
-                            .px_3()
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.selected_stash = Some(oid.clone());
-                                cx.notify();
-                            }))
-                            .child(icon(Ico::Archive).size(px(14.)).text_color(if on_branch { p.accent } else { p.faint }))
-                            .child(v_flex().flex_1().min_w_0().child(div().truncate().child(stash_label(s))).child(
-                                div().truncate().text_size(m.caption).text_color(p.faint).child(format!("{} · {}", s.name, util::relative_time(s.time))),
-                            ))
-                            .when(on_branch, |el| el.child(div().flex_none().text_size(m.caption).text_color(p.accent).child("this branch")))
-                    }))
-                    .into_any_element()
-            };
+        let body: AnyElement = if list.is_empty() {
+            kit::empty_state(Ico::Archive, "No stashes", Some("Stash your changes to set them aside and get back to a clean working tree.".into()), p, m)
+                .into_any_element()
+        } else {
+            v_flex()
+                .id("stash-list")
+                .flex_1()
+                .min_h_0()
+                .py_1()
+                .overflow_y_scroll()
+                .children(list.iter().enumerate().map(|(i, s)| {
+                    let oid = s.oid.clone();
+                    let on_branch = s.branch.is_some() && s.branch == current;
+                    kit::list_row(("stash", i), shown.as_deref() == Some(s.oid.as_str()), p, m)
+                        .h(m.row * 2. - px(4.))
+                        .px_3()
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.selected_stash = Some(oid.clone());
+                            this.sync_open_stash();
+                            cx.notify();
+                        }))
+                        .child(icon(Ico::Archive).size(px(14.)).text_color(if on_branch { p.accent } else { p.faint }))
+                        .child(
+                            v_flex()
+                                .flex_1()
+                                .min_w_0()
+                                .child(div().truncate().child(stash_label(s)))
+                                .child(div().truncate().text_size(m.caption).text_color(p.faint).child(stash_detail(s))),
+                        )
+                        .when(on_branch, |el| el.child(div().flex_none().text_size(m.caption).text_color(p.accent).child("this branch")))
+                }))
+                .into_any_element()
+        };
         let undo = self.render_undo_bar(cx);
         v_flex().size_full().child(header).child(div().flex_1().min_h_0().flex().flex_col().child(body)).children(undo).into_any_element()
     }
 
-    pub fn render_stashes_main(&mut self, cx: &mut Context<Self>) -> AnyElement {
+    pub fn render_stashes_main(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = self.palette(cx);
         let m = self.metrics();
         let Some(r) = self.repo() else { return div().into_any_element() };
@@ -121,38 +140,80 @@ impl AppView {
                 .disabled(busy)
                 .on_click(cx.listener(move |this, _, w, cx| this.open_modal(Modal::ConfirmDropStash { oid: o3.clone(), label: drop_label.clone() }, w, cx))),
         );
-        v_flex()
-            .size_full()
-            .p_6()
-            .gap_4()
+        let header = v_flex()
+            .flex_none()
+            .px_4()
+            .py_3()
+            .gap_2()
+            .border_b_1()
+            .border_color(p.border)
             .child(
-                v_flex()
-                    .gap_1()
-                    .child(
-                        h_flex()
-                            .gap_2()
-                            .text_size(px(16.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(icon(Ico::Archive).size(px(16.)).text_color(p.muted))
-                            .child(div().min_w_0().truncate().child(label)),
-                    )
-                    .child(div().text_size(m.small).text_color(p.muted).child(format!("{} · {}", s.name, util::relative_time(s.time)))),
+                h_flex()
+                    .gap_2()
+                    .text_size(px(14.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(icon(Ico::Archive).size(px(14.)).text_color(p.muted))
+                    .child(div().min_w_0().truncate().child(label)),
             )
-            .child(div().max_w(px(520.)).text_size(m.small).text_color(p.muted).child(if is_branch {
-                "These changes were left on this branch when you switched away. Restore them to keep working where you left off."
-            } else if s.branch_marker.is_some() {
-                "These changes were left on another branch when you switched away. Switch to that branch to restore them there, or apply them here."
-            } else {
-                "Restoring puts the changes back in your working tree and removes the stash. Applying keeps the stash."
-            }))
-            .child(actions)
+            .child(div().text_size(m.small).text_color(p.muted).child(stash_detail(&s)))
+            .child(actions);
+        v_flex().size_full().child(header).child(div().flex_1().min_h_0().child(self.render_stash_contents(&s.oid, window, cx))).into_any_element()
+    }
+
+    /// The stash's files over the selected file's diff.
+    fn render_stash_contents(&mut self, oid: &str, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let p = self.palette(cx);
+        let m = self.metrics();
+        let state = |title: &'static str, detail: Option<SharedString>| kit::empty_state(Ico::Archive, title, detail, p, m).into_any_element();
+        let Some(v) = self.repo().and_then(|r| r.stash_view.as_ref()).filter(|v| v.oid == oid) else { return state("Loading…", None) };
+        if let Some(err) = &v.error {
+            return state("Couldn't read this stash", Some(err.clone().into()));
+        }
+        let Some(contents) = v.contents.clone() else { return state("Loading…", None) };
+        let selected = v.selected_file;
+        let n = contents.files.len();
+        if n == 0 {
+            return state("This stash has no changes", None);
+        }
+        let files = uniform_list(
+            "stash-files",
+            n,
+            cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
+                let p = this.palette(cx);
+                let m = this.metrics();
+                range
+                    .filter_map(|i| {
+                        let f = contents.files.get(i)?;
+                        let row = raw_file_row(("stash-file", i), f, selected == Some(i), p, m)
+                            .on_click(cx.listener(move |this, _, _, _| this.send(Action::SelectStashFile(i))));
+                        Some(row.into_any_element())
+                    })
+                    .collect()
+            }),
+        )
+        .size_full();
+        let list_h = px((n as f32 * f32::from(m.row) + 8.).min(220.));
+        let diff = self.render_diff(DiffSource::Stash, window, cx);
+        v_resizable("stash-split")
+            .child(resizable_panel().size(list_h).size_range(px(40.)..px(480.)).child(div().size_full().py_1().child(files)))
+            .child(resizable_panel().child(div().size_full().border_t_1().border_color(p.border).child(diff)))
             .into_any_element()
     }
 }
 
-fn stash_label(s: &gh_rustop_state::git::ops::StashEntry) -> String {
+pub(crate) fn stash_label(s: &StashEntry) -> String {
     match &s.branch_marker {
-        Some(b) => format!("Changes left on {b}"),
-        None => s.message.clone(),
+        Some(b) => format!("Changes from {b}"),
+        None => s.title().to_string(),
+    }
+}
+
+/// `stash@{0} · main · 5 minutes ago`; an automatic stash's label already
+/// names its branch.
+fn stash_detail(s: &StashEntry) -> String {
+    let time = util::relative_time(s.time);
+    match &s.branch {
+        Some(b) if s.branch_marker.is_none() => format!("{} · {b} · {time}", s.name),
+        _ => format!("{} · {time}", s.name),
     }
 }

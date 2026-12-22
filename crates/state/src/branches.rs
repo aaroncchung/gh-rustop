@@ -395,6 +395,9 @@ impl Engine {
     // ------------------------------------------------------------- stash
 
     pub fn stash_apply(&mut self, oid: String, pop: bool) {
+        if !self.confirmed && self.repo().is_some_and(|r| r.conflicts.is_none() && r.has_local_edits()) {
+            return self.stash_apply_over_changes(oid, pop);
+        }
         if !self.confirmed && !self.require_clean("Restore stash", Action::StashApply { oid: oid.clone(), pop }) {
             return;
         }

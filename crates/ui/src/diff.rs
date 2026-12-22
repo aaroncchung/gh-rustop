@@ -33,6 +33,8 @@ pub enum DiffSource {
     Changes,
     /// A commit's file in History.
     History,
+    /// A stash's file in the Stashes panel.
+    Stash,
 }
 
 /// One split-view row: (old side line, new side line), as unified indices.
@@ -446,6 +448,7 @@ impl AppView {
         match src {
             DiffSource::Changes => r.diff.clone(),
             DiffSource::History => r.history.as_ref()?.detail.as_ref()?.diff.clone(),
+            DiffSource::Stash => r.stash_view.as_ref()?.diff.clone(),
         }
     }
 
@@ -597,6 +600,7 @@ impl AppView {
                         .small()
                         .label("Load diff")
                         .when(src == DiffSource::History, |b| b.disabled(true).tooltip("Large commit diffs aren't loaded in History"))
+                        .when(src == DiffSource::Stash, |b| b.disabled(true).tooltip("Large diffs aren't loaded in Stashes"))
                         .on_click(cx.listener(|this, _, _, _| this.send(gh_rustop_state::Action::LoadLargeDiff))),
                 )
                 .into_any_element(),
@@ -620,7 +624,11 @@ impl AppView {
         // The file tab names a Changes file, so the header only names the
         // path in History, or while another tab's diff is still loading.
         let show_name = !changes || self.repo().and_then(|r| r.selected_file.as_deref()) != Some(ld.path.as_str());
-        let revision = if changes { self.head_revision() } else { self.repo().and_then(|r| r.history.as_ref()?.selected) };
+        let revision = match src {
+            DiffSource::Changes => self.head_revision(),
+            DiffSource::History => self.repo().and_then(|r| r.history.as_ref()?.selected),
+            DiffSource::Stash => None,
+        };
         let history_path = if changes { ld.old_path.clone().unwrap_or_else(|| path.clone()) } else { path.clone() };
         let hunks = text.map(|t| t.hunks.len()).unwrap_or(0);
         let name = match &ld.old_path {
@@ -807,11 +815,13 @@ impl AppView {
         let view = cx.entity().downgrade();
         let path = ld.path.clone();
         el.context_menu(move |menu, _window, _cx| {
-            let p1 = path.clone();
-            let p2 = path.clone();
-            menu.item(PopupMenuItem::new("Discard selected lines…").on_click(on_menu(&view, move |v, w, cx| v.request_discard_lines(p1.clone(), w, cx)))).item(
-                PopupMenuItem::new("Open in editor").on_click(on_menu(&view, move |v, _, _| v.send(gh_rustop_state::Action::OpenInEditor(Some(p2.clone()))))),
-            )
+            let (p0, p1, p2) = (path.clone(), path.clone(), path.clone());
+            menu.item(PopupMenuItem::new("Stash selected lines…").on_click(on_menu(&view, move |v, w, cx| v.request_stash_selected(Some(p0.clone()), w, cx))))
+                .item(PopupMenuItem::new("Discard selected lines…").on_click(on_menu(&view, move |v, w, cx| v.request_discard_lines(p1.clone(), w, cx))))
+                .item(
+                    PopupMenuItem::new("Open in editor")
+                        .on_click(on_menu(&view, move |v, _, _| v.send(gh_rustop_state::Action::OpenInEditor(Some(p2.clone()))))),
+                )
         })
         .into_any_element()
     }

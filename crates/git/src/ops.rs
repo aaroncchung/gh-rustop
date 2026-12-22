@@ -607,6 +607,21 @@ pub struct StashEntry {
     pub time: i64,
     /// Set for automatic stashes made when switching branches.
     pub branch_marker: Option<String>,
+    /// The branch it was made on, if any.
+    pub branch: Option<String>,
+}
+
+impl StashEntry {
+    /// The message without Git's `On <branch>: ` prefix.
+    pub fn title(&self) -> &str {
+        split_stash_message(&self.message).map_or(self.message.as_str(), |(_, title)| title)
+    }
+}
+
+/// Splits `On <branch>: <name>` or `WIP on <branch>: <commit>`. A branch
+/// name never holds a colon.
+fn split_stash_message(message: &str) -> Option<(&str, &str)> {
+    message.strip_prefix("On ").or_else(|| message.strip_prefix("WIP on "))?.split_once(": ")
 }
 
 pub async fn stash_list(runner: &GitRunner, wd: &Path) -> Result<Vec<StashEntry>, GitError> {
@@ -625,13 +640,16 @@ pub async fn stash_list(runner: &GitRunner, wd: &Path) -> Result<Vec<StashEntry>
         if f.len() < 4 {
             continue;
         }
+        let branch_marker = parse_stash_marker(f[2]);
+        let made_on = split_stash_message(f[2]).map(|(b, _)| b.to_string()).filter(|b| b != "(no branch)");
         v.push(StashEntry {
             oid: f[0].to_string(),
             name: f[1].to_string(),
             index: i,
             message: f[2].to_string(),
             time: f[3].trim().parse().unwrap_or(0),
-            branch_marker: parse_stash_marker(f[2]),
+            branch: branch_marker.clone().or(made_on),
+            branch_marker,
         });
     }
     Ok(v)
@@ -732,7 +750,7 @@ pub async fn merge_preview_commits(runner: &GitRunner, wd: &Path, base_oid: &str
     merge_tree(runner, wd, &format!("{base_oid}^{{commit}}"), &format!("{other_oid}^{{commit}}")).await
 }
 
-async fn merge_tree(runner: &GitRunner, wd: &Path, ours: &str, theirs: &str) -> Result<MergePreview, GitError> {
+pub(crate) async fn merge_tree(runner: &GitRunner, wd: &Path, ours: &str, theirs: &str) -> Result<MergePreview, GitError> {
     let out = runner.cmd(wd).args(["merge-tree", "--write-tree", "--name-only", "--messages", "-z"]).arg(ours).arg(theirs).ok_codes(&[0, 1]).run().await?;
     let mut fields = out.stdout.split(|b| *b == 0).map(|s| String::from_utf8_lossy(s).into_owned());
     let tree = fields.next();

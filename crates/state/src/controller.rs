@@ -223,6 +223,7 @@ impl Controller {
                 refs_task: None,
                 diff_task: None,
                 history_diff_task: None,
+                stash_task: None,
                 file_read_task: None,
                 search_task: None,
                 search_cancel: None,
@@ -234,6 +235,7 @@ impl Controller {
                 status_gen: 0,
                 diff_gen: 0,
                 history_diff_gen: 0,
+                stash_gen: 0,
                 backups_gen: 0,
                 search_gen: 0,
                 identity_gen: 0,
@@ -417,6 +419,8 @@ pub(crate) struct Engine {
     pub refs_task: Option<AbortHandle>,
     pub diff_task: Option<AbortHandle>,
     pub history_diff_task: Option<AbortHandle>,
+    /// Reads the open stash's files or one file's diff.
+    pub stash_task: Option<AbortHandle>,
     pub file_read_task: Option<AbortHandle>,
     pub search_task: Option<AbortHandle>,
     pub search_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
@@ -429,6 +433,7 @@ pub(crate) struct Engine {
     pub status_gen: u64,
     pub diff_gen: u64,
     pub history_diff_gen: u64,
+    pub stash_gen: u64,
     pub backups_gen: u64,
     pub search_gen: u64,
     pub identity_gen: u64,
@@ -1113,6 +1118,9 @@ impl Engine {
             }
             PublishBranch => self.publish_branch(None),
 
+            StashSelected { path, name, token } => self.stash_selected(path, name, token),
+            OpenStash(oid) => self.open_stash(oid),
+            SelectStashFile(i) => self.select_stash_file(i),
             StashApply { oid, pop } => self.stash_apply(oid, pop),
             StashDrop(oid) => self.stash_drop(oid),
 

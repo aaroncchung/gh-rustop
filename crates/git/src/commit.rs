@@ -106,13 +106,13 @@ pub struct CommitOutcome {
 /// long its hooks run (R-156). The lock is on a separate file so Git can
 /// still read, write and replace the index itself, including under
 /// Windows' sharing rules. Everything is deleted when dropped.
-struct TempIndex {
+pub(crate) struct TempIndex {
     path: PathBuf,
     owner: Option<std::fs::File>,
 }
 
 impl TempIndex {
-    fn create(git_dir: &Path) -> std::io::Result<Self> {
+    pub(crate) fn create(git_dir: &Path) -> std::io::Result<Self> {
         let suffix: u64 = rand::rng().random();
         let path = git_dir.join(format!("{TEMP_INDEX_PREFIX}{suffix:016x}"));
         let owner = std::fs::OpenOptions::new().write(true).create_new(true).open(owner_path(&path))?;
@@ -131,7 +131,7 @@ impl TempIndex {
         Ok(Self { path, owner: Some(owner) })
     }
 
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.path
     }
 }
@@ -247,7 +247,7 @@ pub fn message_with_trailers(message: &str, co_authors: &[(String, String)]) -> 
     m
 }
 
-async fn blob_at(runner: &GitRunner, workdir: &Path, spec: &str, index: Option<&Path>) -> Result<Vec<u8>, GitError> {
+pub(crate) async fn blob_at(runner: &GitRunner, workdir: &Path, spec: &str, index: Option<&Path>) -> Result<Vec<u8>, GitError> {
     let mut cmd = runner.cmd(workdir).args(["cat-file", "blob"]).arg(spec);
     if let Some(i) = index {
         cmd = cmd.index_file(i);
@@ -271,35 +271,26 @@ async fn changed_paths(runner: &GitRunner, workdir: &Path, base: &str, target: O
     Ok(out.stdout.split(|b| *b == 0).filter(|s| !s.is_empty()).map(|s| String::from_utf8_lossy(s).into_owned()).collect())
 }
 
-/// Runs the whole §5.5 pipeline.
-pub async fn create_commit(runner: &GitRunner, paths: &RepoPaths, req: &CommitRequest) -> Result<CommitOutcome, GitError> {
-    let wd = &paths.workdir;
-    // 1. Record HEAD and seed the temporary index from it.
-    let head = rev_parse_opt(runner, wd, "HEAD").await?;
-    let amend_parent = if req.amend {
-        match &head {
-            Some(_) => rev_parse_opt(runner, wd, "HEAD^").await?,
-            None => return Err(GitError::new(GitErrorKind::InvalidArgument, "There is no commit to amend.")),
-        }
-    } else {
-        None
-    };
-    let tmp = TempIndex::create(&paths.git_dir)?;
-    let idx = tmp.path();
-    match &head {
-        Some(h) => runner.cmd(wd).args(["read-tree", h.as_str()]).index_file(idx).run().await?,
-        None => runner.cmd(wd).args(["read-tree", "--empty"]).index_file(idx).run().await?,
-    };
-
+/// Stages `files` in the temporary index `idx`, which holds `base` (HEAD, or
+/// the empty tree on an unborn branch), and checks that it then differs from
+/// `base` by exactly that selection (§5.5 steps 2-4). Returns the staged paths.
+pub(crate) async fn stage_selection(
+    runner: &GitRunner,
+    wd: &Path,
+    idx: &Path,
+    head: Option<&str>,
+    base: &str,
+    files: &[FileSelection],
+) -> Result<BTreeSet<String>, GitError> {
     // 2. Sort out fully selected files (deletions included). A rename's old
     // path is never added: the file there now may be something else entirely (R-11).
     let mut full: Vec<String> = Vec::new();
     let mut expected_paths: BTreeSet<String> = BTreeSet::new();
-    let selected_paths: HashSet<&str> = req.files.iter().map(|f| f.path.as_str()).collect();
+    let selected_paths: HashSet<&str> = files.iter().map(|f| f.path.as_str()).collect();
     // Old paths of renames whose current file isn't selected itself: the
     // commit only removes them.
     let mut removed_old_paths: Vec<String> = Vec::new();
-    for f in &req.files {
+    for f in files {
         if let Some(op) = &f.old_path {
             expected_paths.insert(op.clone());
             if !selected_paths.contains(op.as_str()) && !removed_old_paths.contains(op) {
@@ -317,9 +308,7 @@ pub async fn create_commit(runner: &GitRunner, paths: &RepoPaths, req: &CommitRe
     // its old path (R-11).
     let mut patch = Vec::new();
     let mut partial_checks: Vec<(String, Vec<u8>, u32)> = Vec::new();
-    let empty = empty_tree(runner, wd).await?;
-    let base = head.clone().unwrap_or_else(|| empty.clone());
-    for f in &req.files {
+    for f in files {
         if let Selection::Lines { diff, text, selected } = &f.selection {
             if diff.status == RawStatus::TypeChanged {
                 return Err(GitError::new(
@@ -330,7 +319,7 @@ pub async fn create_commit(runner: &GitRunner, paths: &RepoPaths, req: &CommitRe
             // R-12: the lines were picked from a diff read earlier; the file
             // (or HEAD) may have changed since. Only commit them while the
             // live diff still makes exactly those changes.
-            if !lines_still_current(runner, wd, head.as_deref(), f, diff, text).await? {
+            if !lines_still_current(runner, wd, head, f, diff, text).await? {
                 return Err(GitError::new(
                     GitErrorKind::SelectionMismatch,
                     format!(
@@ -374,7 +363,7 @@ pub async fn create_commit(runner: &GitRunner, paths: &RepoPaths, req: &CommitRe
     }
 
     // 4. Check the temporary index holds exactly the selection.
-    let staged = changed_paths(runner, wd, &base, None, Some(idx)).await?;
+    let staged = changed_paths(runner, wd, base, None, Some(idx)).await?;
     if let Some(extra) = staged.iter().find(|p| !expected_paths.contains(*p)) {
         return Err(GitError::new(
             GitErrorKind::SelectionMismatch,
@@ -418,6 +407,35 @@ pub async fn create_commit(runner: &GitRunner, paths: &RepoPaths, req: &CommitRe
             return Err(differs(path));
         }
     }
+    Ok(staged)
+}
+
+/// Runs the whole §5.5 pipeline.
+pub async fn create_commit(runner: &GitRunner, paths: &RepoPaths, req: &CommitRequest) -> Result<CommitOutcome, GitError> {
+    let wd = &paths.workdir;
+    // 1. Record HEAD and seed the temporary index from it.
+    let head = rev_parse_opt(runner, wd, "HEAD").await?;
+    let amend_parent = if req.amend {
+        match &head {
+            Some(_) => rev_parse_opt(runner, wd, "HEAD^").await?,
+            None => return Err(GitError::new(GitErrorKind::InvalidArgument, "There is no commit to amend.")),
+        }
+    } else {
+        None
+    };
+    let tmp = TempIndex::create(&paths.git_dir)?;
+    let idx = tmp.path();
+    match &head {
+        Some(h) => runner.cmd(wd).args(["read-tree", h.as_str()]).index_file(idx).run().await?,
+        None => runner.cmd(wd).args(["read-tree", "--empty"]).index_file(idx).run().await?,
+    };
+
+    // 2-4. Stage the selection there.
+    let base = match &head {
+        Some(h) => h.clone(),
+        None => empty_tree(runner, wd).await?,
+    };
+    let staged = stage_selection(runner, wd, idx, head.as_deref(), &base, &req.files).await?;
     if staged.is_empty() && !req.amend {
         return Err(GitError::new(GitErrorKind::InvalidArgument, "Nothing is selected to commit."));
     }

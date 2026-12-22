@@ -14,7 +14,8 @@ use gh_rustop_git::history::{HistoryPage, HistoryWalk};
 use gh_rustop_git::ops::{MergePreview, StashEntry};
 use gh_rustop_git::progress::Progress;
 use gh_rustop_git::refs::{Branch, Head, RefLabels, Remote, Tag};
-use gh_rustop_git::status::WorkingStatus;
+use gh_rustop_git::stash::StashContents;
+use gh_rustop_git::status::{ChangeKind, FileChange, WorkingStatus};
 use gh_rustop_git::{ObjectId, RepoPaths};
 use gh_rustop_github::{PullRequest, Repository, User};
 use gh_rustop_platform::url::{self, OpenRepoRequest};
@@ -109,6 +110,60 @@ pub struct CommitDetail {
     pub files: Arc<Vec<RawEntry>>,
     pub selected_file: Option<usize>,
     pub diff: Option<LoadedDiff>,
+}
+
+/// What the stash on screen holds.
+#[derive(Debug, Clone)]
+pub struct StashView {
+    pub oid: String,
+    /// None while loading.
+    pub contents: Option<Arc<StashContents>>,
+    pub selected_file: Option<usize>,
+    pub diff: Option<LoadedDiff>,
+    pub error: Option<String>,
+}
+
+impl StashView {
+    pub(crate) fn loading(oid: String) -> Self {
+        Self { oid, contents: None, selected_file: None, diff: None, error: None }
+    }
+}
+
+/// The ticked files and lines a "Stash selected" would take.
+#[derive(Debug, Clone)]
+pub struct StashPicks {
+    pub files: Vec<(FileChange, FileSel)>,
+}
+
+impl StashPicks {
+    /// Equal tokens mean the same files and lines, so a dialog's answer never
+    /// stashes something else than what it was opened for.
+    pub fn token(&self) -> u64 {
+        use std::hash::{Hash, Hasher};
+        let mut h = std::collections::hash_map::DefaultHasher::new();
+        for (f, sel) in &self.files {
+            f.path.hash(&mut h);
+            match sel {
+                FileSel::Lines { fingerprint, selected, .. } => (fingerprint, selected).hash(&mut h),
+                FileSel::All | FileSel::None => 0u8.hash(&mut h),
+            }
+        }
+        h.finish()
+    }
+
+    /// `3 lines in a.rs`, `a.rs`, or `a.rs and 2 more`.
+    pub fn default_name(&self) -> String {
+        let Some((first, sel)) = self.files.first() else { return String::new() };
+        let file = first.path.rsplit('/').next().unwrap_or(&first.path);
+        match (self.files.len(), sel) {
+            (1, FileSel::Lines { selected, .. }) => {
+                let n = selected.iter().filter(|s| **s).count();
+                format!("{n} line{} in {file}", if n == 1 { "" } else { "s" })
+            }
+            (1, _) => file.to_string(),
+            (n, _) => format!("{file} and {} more", n - 1),
+        }
+    }
 }
 
 /// History pages kept in a small LRU (8 pages per repo, §5.7).
@@ -389,6 +444,8 @@ pub struct RepoState {
     pub graph_error: Option<String>,
     /// The generation of the graph build in flight.
     pub graph_build: Option<u64>,
+    /// The stash the Stashes panel shows; None while the panel is closed.
+    pub stash_view: Option<StashView>,
     pub conflicts: Option<ConflictState>,
     pub compare: Option<CompareState>,
     pub prs: PrState,
@@ -428,6 +485,32 @@ impl RepoState {
     pub fn branch_stash(&self) -> Option<&StashEntry> {
         let b = self.current_branch()?;
         self.stashes.iter().find(|s| s.branch_marker.as_deref() == Some(b))
+    }
+
+    /// Every stash made on the current branch, newest first.
+    pub fn branch_stashes(&self) -> impl Iterator<Item = &StashEntry> {
+        let b = self.current_branch();
+        self.stashes.iter().filter(move |s| b.is_some() && s.branch.as_deref() == b)
+    }
+
+    /// Whether the working tree itself has uncommitted changes (F5).
+    pub fn has_local_edits(&self) -> bool {
+        self.status.files.iter().any(|f| f.kind != ChangeKind::IndexOnly)
+    }
+
+    /// What "Stash selected" takes: like a commit, whatever is ticked. Only
+    /// `path` when given.
+    pub fn stash_picks(&self, path: Option<&str>) -> StashPicks {
+        let files = self
+            .status
+            .files
+            .iter()
+            .filter(|f| path.is_none_or(|p| p == f.path) && f.conflict.is_none() && f.kind != ChangeKind::IndexOnly)
+            .map(|f| (f, self.file_sel(&f.path)))
+            .filter(|(_, sel)| !matches!(sel, FileSel::None))
+            .map(|(f, sel)| (f.clone(), sel))
+            .collect();
+        StashPicks { files }
     }
 
     /// Lower-case `owner/repo` of a remote on GitHub.
