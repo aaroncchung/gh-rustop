@@ -3550,15 +3550,34 @@ fn stash_selected_backs_up_staged_content() {
 fn stashing_a_rename_keeps_a_new_file_at_the_old_path() {
     let e = setup(Settings::default());
     e.open();
-    e.git(&["mv", "a.txt", "b.txt"]);
+    // On Linux a name that differs only in case is another file too.
+    let renamed = if cfg!(windows) { "b.txt" } else { "A.txt" };
+    e.git(&["mv", "a.txt", renamed]);
     e.write("a.txt", "brand new\n");
     e.refresh();
     let mut picks = e.ctrl.snapshot().repo.as_ref().unwrap().stash_picks(None);
     assert_eq!(picks.len(), 2);
-    picks.retain(|(f, _)| f.path == "b.txt");
+    picks.retain(|(f, _)| f.path == renamed);
     e.ctrl.send(Action::StashSelected { picks, name: String::new() });
     e.wait("refused", |s| s.errors.iter().any(|x| x.message.contains("renamed from 'a.txt'")));
     assert_eq!(e.read("a.txt"), "brand new\n");
+    assert_eq!(e.git(&["stash", "list"]), "");
+}
+
+#[test]
+fn stash_selected_never_takes_a_file_that_was_not_picked() {
+    let e = setup(Settings::default());
+    e.open();
+    e.write("a.txt", "picked\n");
+    e.write("b.txt", "not picked\n");
+    e.refresh();
+    let picks = e.ctrl.snapshot().repo.as_ref().unwrap().stash_picks(Some("a.txt"));
+    // Only b.txt is left by the time the name dialog is confirmed.
+    e.git(&["checkout", "--", "a.txt"]);
+    e.refresh();
+    e.ctrl.send(Action::StashSelected { picks, name: String::new() });
+    e.wait("refused", |s| s.errors.iter().any(|x| x.title == "Couldn't stash the changes"));
+    assert_eq!(e.read("b.txt"), "not picked\n");
     assert_eq!(e.git(&["stash", "list"]), "");
 }
 
