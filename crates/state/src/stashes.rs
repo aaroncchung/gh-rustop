@@ -1,16 +1,19 @@
 //! Stashing the ticked changes, showing what a stash holds, and restoring
 //! one over uncommitted changes (F4).
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
 use gh_rustop_git::commit::Selection;
+use gh_rustop_git::diff::RawEntry;
 use gh_rustop_git::errors::GitError;
-use gh_rustop_git::ops;
+use gh_rustop_git::ops::{self, StashEntry};
+use gh_rustop_git::runner::GitRunner;
 use gh_rustop_git::stash::{self, RestorePlan};
 use gh_rustop_git::status::{ChangeKind, FileChange};
 use gh_rustop_platform::ipc::HelperPermissions;
+use gh_rustop_store::{RepoId, Store};
 
 use crate::Action;
 use crate::branches::drop_stash_backed_up;
@@ -81,14 +84,9 @@ impl Engine {
             HelperPermissions::default(),
             move |ctx| async move {
                 let contents = stash::contents(&ctx.runner, ctx.wd(), &oid).await?;
-                let RestorePlan::Merged { patch, paths } = stash::plan_restore(&ctx.runner, &ctx.paths, &contents.files).await? else {
+                if merge_into_files(&ctx, &contents.files, edited, &dest).await?.is_none() {
                     return Ok(false);
-                };
-                let changed: Vec<String> = edited.into_iter().filter(|p| paths.contains(p)).collect();
-                if !changed.is_empty() {
-                    backup_files(&ctx, &dest, &changed, &[]).await?;
                 }
-                stash::apply(&ctx.runner, ctx.wd(), patch).await?;
                 if pop {
                     drop_stash_backed_up(&ctx, &oid).await?;
                 }
@@ -101,6 +99,41 @@ impl Engine {
                 }
                 Ok(false) => {}
                 Err(err) => e.repo_error(repo_id, "Couldn't restore the stash", &err),
+            },
+        );
+    }
+
+    /// Puts one file of a stash back and keeps the stash. It merges like
+    /// [`Self::stash_apply_over_changes`], also when the tree is clean.
+    pub fn restore_stash_file(&mut self, entry: RawEntry) {
+        let Some(r) = self.repo() else { return };
+        if r.conflicts.is_some() {
+            self.error_text("Couldn't restore the file", "Resolve the conflicts first.", None);
+            return;
+        }
+        // After "Stash and continue" the loaded status is from before the stash.
+        let edited: Vec<String> = if self.confirmed { Vec::new() } else { r.status.files.iter().map(|f| f.path.clone()).collect() };
+        let path = if entry.new_path.is_empty() { &entry.old_path } else { &entry.new_path }.clone();
+        let can_stash = edited.iter().any(|p| *p == entry.new_path || *p == entry.old_path);
+        let dest = self.dirs.discarded();
+        let then = Action::RestoreStashFile(Box::new(entry.clone()));
+        self.run_op(
+            "Restoring file",
+            HelperPermissions::default(),
+            move |ctx| async move { merge_into_files(&ctx, std::slice::from_ref(&entry), edited, &dest).await },
+            move |e, repo_id, r| match r {
+                Ok(Some(0)) => e.toast(format!("\"{path}\" already has the stashed changes")),
+                Ok(Some(_)) => e.toast(format!("Restored \"{path}\" from the stash")),
+                Ok(None) if !e.is_current(repo_id) => {}
+                Ok(None) if can_stash => {
+                    e.set_prompt(Prompt::StashBeforeOperation { label: "Restore file".into(), then: Box::new(then), pushed_confirmed: false }, Some(repo_id))
+                }
+                Ok(None) => e.error_text(
+                    "Couldn't restore the file",
+                    &format!("\"{path}\" has changed on the same lines since it was stashed, so it was left as it is. Restore the whole stash to resolve the conflict."),
+                    None,
+                ),
+                Err(err) => e.repo_error(repo_id, "Couldn't restore the file", &err),
             },
         );
     }
@@ -167,6 +200,57 @@ impl Engine {
             },
         ));
     }
+}
+
+/// Merges a stash's `entries` into the working tree, backing up the `edited`
+/// files it changes (§9.3). Returns how many files changed, or None when the
+/// same lines clash and nothing was done.
+async fn merge_into_files(ctx: &OpCtx, entries: &[RawEntry], edited: Vec<String>, dest: &Path) -> Result<Option<usize>, GitError> {
+    let RestorePlan::Merged { patch, paths } = stash::plan_restore(&ctx.runner, &ctx.paths, entries).await? else { return Ok(None) };
+    let changed: Vec<String> = edited.into_iter().filter(|p| paths.contains(p)).collect();
+    if !changed.is_empty() {
+        backup_files(ctx, dest, &changed, &[]).await?;
+    }
+    stash::apply(&ctx.runner, ctx.wd(), patch).await?;
+    Ok(Some(paths.len()))
+}
+
+/// `{stash OID: branch}` for stashes whose branch was renamed. The message
+/// that names the branch can't change without rewriting the stash list.
+const RENAMED_KEY: &str = "stash_branches";
+
+fn renamed_branches(store: &Store, repo_id: RepoId) -> BTreeMap<String, String> {
+    store.answer(repo_id, RENAMED_KEY).ok().flatten().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
+}
+
+/// The stash list, with each stash on its branch's current name.
+pub(crate) async fn list(runner: &GitRunner, wd: &Path, store: &Store, repo_id: RepoId) -> Result<Vec<StashEntry>, GitError> {
+    let mut stashes = ops::stash_list(runner, wd).await?;
+    if stashes.is_empty() {
+        return Ok(stashes);
+    }
+    let mut renamed = renamed_branches(store, repo_id);
+    for s in &mut stashes {
+        if let Some(b) = renamed.remove(&s.oid) {
+            if s.branch_marker.is_some() {
+                s.branch_marker = Some(b.clone());
+            }
+            s.branch = Some(b);
+        }
+    }
+    Ok(stashes)
+}
+
+/// Keeps the stashes of a renamed branch with it, and forgets those that are
+/// gone from the list.
+pub(crate) async fn follow_rename(ctx: &OpCtx, old: &str, new: &str) -> Result<(), GitError> {
+    let mut stashes = list(&ctx.runner, ctx.wd(), &ctx.store, ctx.repo_id).await?;
+    let mut renamed = renamed_branches(&ctx.store, ctx.repo_id);
+    renamed.retain(|oid, _| stashes.iter().any(|s| s.oid == *oid));
+    stashes.retain(|s| s.branch.as_deref() == Some(old));
+    renamed.extend(stashes.into_iter().map(|s| (s.oid, new.to_string())));
+    let json = serde_json::to_string(&renamed).ok().filter(|_| !renamed.is_empty());
+    ctx.store.set_answer(ctx.repo_id, RENAMED_KEY, json.as_deref()).map_err(|e| GitError::other(e.to_string()))
 }
 
 fn selection(s: FileSel) -> Selection {

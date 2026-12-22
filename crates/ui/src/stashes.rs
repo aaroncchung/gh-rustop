@@ -7,10 +7,11 @@ use gh_rustop_state::git::ops::StashEntry;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::button::{Button, ButtonVariants};
+use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
 use gpui_component::resizable::{resizable_panel, v_resizable};
 use gpui_component::{Disableable, Sizable, h_flex, v_flex};
 
-use crate::app_view::AppView;
+use crate::app_view::{AppView, on_menu};
 use crate::dialogs::Modal;
 use crate::diff::DiffSource;
 use crate::history::raw_file_row;
@@ -164,6 +165,7 @@ impl AppView {
     fn render_stash_contents(&mut self, oid: &str, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = self.palette(cx);
         let m = self.metrics();
+        let Some(repo_id) = self.repo().map(|r| r.id) else { return div().into_any_element() };
         let state = |title: &'static str, detail: Option<SharedString>| kit::empty_state(Ico::Archive, title, detail, p, m).into_any_element();
         let Some(v) = self.repo().and_then(|r| r.stash_view.as_ref()).filter(|v| v.oid == oid) else { return state("Loading…", None) };
         if let Some(err) = &v.error {
@@ -181,11 +183,21 @@ impl AppView {
             cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
                 let p = this.palette(cx);
                 let m = this.metrics();
+                let busy = this.repo().is_none_or(|r| r.busy.is_some());
                 range
                     .filter_map(|i| {
                         let f = contents.files.get(i)?;
                         let row = raw_file_row(("stash-file", i), f, selected == Some(i), p, m)
                             .on_click(cx.listener(move |this, _, _, _| this.send(Action::SelectStashFile(i))));
+                        let (view, entry) = (cx.entity().downgrade(), f.clone());
+                        let row = row.context_menu(move |menu, _, _| {
+                            let restore = Action::RestoreStashFile(Box::new(entry.clone()));
+                            menu.item(
+                                PopupMenuItem::new("Restore this file")
+                                    .disabled(busy)
+                                    .on_click(on_menu(&view, move |v, _, _| v.send_for_repo(repo_id, restore.clone()))),
+                            )
+                        });
                         Some(row.into_any_element())
                     })
                     .collect()

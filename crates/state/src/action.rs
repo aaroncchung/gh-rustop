@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 
 use gh_rustop_git::ObjectId;
+use gh_rustop_git::diff::RawEntry;
 use gh_rustop_store::RepoId;
 
 use crate::model::{SwitchTarget, Tab};
@@ -265,6 +266,8 @@ pub enum Action {
     /// Load what a stash holds, or free it (None).
     OpenStash(Option<String>),
     SelectStashFile(usize),
+    /// Put one file of a stash back; the stash is kept.
+    RestoreStashFile(Box<RawEntry>),
     StashApply {
         oid: String,
         pop: bool,

@@ -421,6 +421,8 @@ Each feature has acceptance criteria (AC). A feature is done when its ACs pass o
   - a stash list per repo: view the diff, apply, pop, drop (confirmed, and backed up, §9.3)
   - "Stash all changes" from the Changes tab
   - "Stash selected changes" stashes just the ticked files and lines, with an optional name. It's an ordinary stash whose base commit is HEAD plus the lines that weren't picked, so it holds only the picked lines and plain `git stash pop` still reads it.
+  - one file of a stash can be put back on its own; the stash is kept
+  - renaming a branch in gh-rustop keeps its stashes with it. The stash message can't change, so the new name is saved per stash OID in the database.
   - applying or popping with uncommitted changes merges the stash's files into them without touching the index. If the same lines clash, nothing changes and gh-rustop offers to stash the current changes first.
   - untracked files are included (`-u`)
 - **AC:** switching branches with changes never loses them, including when the stash conflicts on restore (that leads into F5). A stash that conflicts stays in the stash list until the conflicts are resolved.

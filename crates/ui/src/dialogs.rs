@@ -1643,7 +1643,7 @@ impl AppView {
                 ]),
             ),
             // Restoring merges into uncommitted edits, so it only asks on a clash.
-            Prompt::StashBeforeOperation { then, .. } if matches!(**then, Action::StashApply { .. }) => (
+            Prompt::StashBeforeOperation { then, .. } if matches!(**then, Action::StashApply { .. } | Action::RestoreStashFile(_)) => (
                 "The stash clashes with your changes".into(),
                 note("Both change the same lines. Stash your current changes first? They're kept as a stash on this branch and can be restored afterwards.".into())
                     .into_any_element(),

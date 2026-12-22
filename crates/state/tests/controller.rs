@@ -3600,3 +3600,68 @@ fn open_stash_shows_its_files_and_diffs() {
     e.ctrl.send(Action::OpenStash(Some("0".repeat(40))));
     e.wait("missing stash", |s| s.repo.as_ref().unwrap().stash_view.as_ref().is_some_and(|v| v.error.is_some()));
 }
+
+#[test]
+fn one_file_of_a_stash_can_be_restored() {
+    let e = setup(Settings::default());
+    e.open();
+    e.write("a.txt", "one\nstashed\nthree\n");
+    e.write("u.txt", "untracked\n");
+    e.refresh();
+    e.ctrl.send(Action::StashAll);
+    e.wait("stashed", |s| s.repo.as_ref().is_some_and(|r| r.stashes.len() == 1 && r.busy.is_none()));
+    let oid = e.ctrl.snapshot().repo.as_ref().unwrap().stashes[0].oid.clone();
+    e.ctrl.send(Action::OpenStash(Some(oid)));
+    e.wait("contents", |s| s.repo.as_ref().unwrap().stash_view.as_ref().is_some_and(|v| v.contents.is_some()));
+    let files = e.ctrl.snapshot().repo.as_ref().unwrap().stash_view.as_ref().unwrap().contents.as_ref().unwrap().files.clone();
+    let restore = |path: &str| Action::RestoreStashFile(Box::new(files.iter().find(|f| f.new_path == path).unwrap().clone()));
+
+    e.ctrl.send(restore("u.txt"));
+    e.wait("untracked file back", |s| s.repo.as_ref().unwrap().busy.is_none() && e.repo.join("u.txt").exists());
+    assert_eq!(e.read("u.txt"), "untracked\n");
+    assert!(!e.read("a.txt").contains("stashed"));
+    assert_eq!(e.git(&["stash", "list"]).lines().count(), 1);
+
+    // A clash changes nothing until the edits are stashed.
+    e.write("a.txt", "one\nedited since\nthree\n");
+    e.refresh();
+    e.ctrl.send(restore("a.txt"));
+    e.wait("stash offered", |s| matches!(s.prompt, Some(Prompt::StashBeforeOperation { .. })));
+    assert_eq!(e.read("a.txt"), "one\nedited since\nthree\n");
+    e.ctrl.send(Action::ConfirmPrompt { dont_ask_again: false });
+    e.wait("restored", |s| s.repo.as_ref().is_some_and(|r| r.busy.is_none()) && e.read("a.txt") == "one\nstashed\nthree\n");
+    e.idle();
+    assert_eq!(e.git(&["stash", "list"]).lines().count(), 2);
+
+    // Edits that were committed can't be stashed away, so it only explains.
+    e.write("a.txt", "one\ncommitted since\nthree\n");
+    e.git(&["commit", "-qam", "clash"]);
+    e.refresh();
+    e.ctrl.send(restore("a.txt"));
+    e.wait("explained", |s| s.repo.as_ref().unwrap().busy.is_none() && s.errors.iter().any(|x| x.title == "Couldn't restore the file"));
+    assert_eq!(e.read("a.txt"), "one\ncommitted since\nthree\n");
+}
+
+#[test]
+fn stashes_follow_a_renamed_branch() {
+    let e = setup(Settings::default());
+    e.open();
+    let old = e.ctrl.snapshot().repo.as_ref().unwrap().current_branch().unwrap().to_string();
+    e.write("a.txt", "automatic\n");
+    e.refresh();
+    e.git(&["stash", "push", "-m", &format!("!!gh-rustop<{old}>")]);
+    e.write("a.txt", "named\n");
+    e.git(&["stash", "push", "-m", "named"]);
+    e.refresh();
+    for (from, to) in [(old.as_str(), "second"), ("second", "third")] {
+        e.ctrl.send(Action::RenameBranch { old: from.into(), new: to.into() });
+        e.wait("stashes follow", |s| {
+            let r = s.repo.as_ref().unwrap();
+            r.busy.is_none() && r.current_branch() == Some(to) && r.branch_stashes().count() == 2 && r.branch_stash().is_some()
+        });
+    }
+    // A new branch with the old name doesn't get them back.
+    e.git(&["switch", "-qc", &old]);
+    e.refresh();
+    e.wait("none here", |s| s.repo.as_ref().is_some_and(|r| r.current_branch() == Some(old.as_str()) && r.branch_stashes().count() == 0));
+}
