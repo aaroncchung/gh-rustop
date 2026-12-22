@@ -12,7 +12,8 @@ See [SPEC.md](SPEC.md) for the full specification.
   gutter, or click a hunk header) and commit exactly that; amend, undo the
   last commit, co-authors, discard with a backup you can recover, ignore.
 - **AI summaries:** choose a provider and model in Settings → AI summaries.
-  Only **Generate message** sends checked changes for an editable draft.
+  Only **Generate message** sends checked changes, nearby lines and recent
+  commit titles for an editable draft.
   See the [AI summary privacy policy](docs/ai-summary-privacy.txt).
 - **Diffs:** unified or split, syntax colours, word highlights, expand
   context, large-diff guard, image previews.
