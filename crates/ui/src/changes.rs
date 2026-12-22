@@ -395,7 +395,8 @@ impl AppView {
                                 Button::new("stash-more")
                                     .xsmall()
                                     .ghost()
-                                    .label(format!("+{more_stashes} more"))
+                                    .label(format!("+{more_stashes}"))
+                                    .tooltip("Show the other stashes from this branch")
                                     .on_click(cx.listener(|this, _, _, cx| this.select_panel(crate::shell::Panel::Stashes, cx))),
                             )
                         })
