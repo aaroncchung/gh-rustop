@@ -107,7 +107,8 @@ impl Engine {
             return;
         }
         // After "Stash and continue" the loaded status is from before the stash.
-        let edited: Vec<String> = if self.confirmed { Vec::new() } else { r.status.files.iter().map(|f| f.path.clone()).collect() };
+        let edited: Vec<String> =
+            if self.confirmed { Vec::new() } else { r.status.files.iter().flat_map(|f| [Some(f.path.clone()), f.old_path.clone()]).flatten().collect() };
         let path = if entry.new_path.is_empty() { &entry.old_path } else { &entry.new_path }.clone();
         let can_stash = edited.iter().any(|p| *p == entry.new_path || *p == entry.old_path);
         let dest = self.dirs.discarded();
@@ -125,7 +126,7 @@ impl Engine {
                 }
                 Ok(None) => e.error_text(
                     "Couldn't restore the file",
-                    &format!("\"{path}\" has changed on the same lines since it was stashed, so it was left as it is. Restore the whole stash to resolve the conflict."),
+                    &format!("The stashed \"{path}\" clashes with what's there now, so nothing was changed. Restore the whole stash to resolve the conflict."),
                     None,
                 ),
                 Err(err) => e.repo_error(repo_id, "Couldn't restore the file", &err),

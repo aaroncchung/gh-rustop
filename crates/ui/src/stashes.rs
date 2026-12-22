@@ -190,11 +190,12 @@ impl AppView {
                         let row = raw_file_row(("stash-file", i), f, selected == Some(i), p, m)
                             .on_click(cx.listener(move |this, _, _, _| this.send(Action::SelectStashFile(i))));
                         let (view, entry) = (cx.entity().downgrade(), f.clone());
+                        let submodule = [f.old_mode, f.new_mode].contains(&0o160000);
                         let row = row.context_menu(move |menu, _, _| {
                             let restore = Action::RestoreStashFile(Box::new(entry.clone()));
                             menu.item(
                                 PopupMenuItem::new("Restore this file")
-                                    .disabled(busy)
+                                    .disabled(busy || submodule)
                                     .on_click(on_menu(&view, move |v, _, _| v.send_for_repo(repo_id, restore.clone()))),
                             )
                         });
