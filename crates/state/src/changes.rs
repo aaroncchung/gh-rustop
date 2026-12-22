@@ -463,7 +463,15 @@ impl Engine {
         // back to HEAD (see load_diff). Any other empty diff isn't: a pure
         // rename, a deleted empty file, or a whitespace-only edit with
         // hidden whitespace is still committed as a whole.
-        let diff = Arc::new(d);
+        let shown = r.diff.take().filter(|l| l.path == fc.path);
+        let diff = match &shown {
+            Some(l) if *l.diff == d => l.diff.clone(),
+            _ => Arc::new(d),
+        };
+        let images = images.map(|new| match shown.and_then(|l| l.images) {
+            Some(old) if *old == new => old,
+            _ => Arc::new(new),
+        });
         // Keep a line selection only while the file's changes are the same.
         if let Some(FileSel::Lines { text, selected, fingerprint, .. }) = r.selection.get(&fc.path).cloned() {
             if fingerprint != fp {
@@ -477,15 +485,7 @@ impl Engine {
         if index_only {
             Arc::make_mut(&mut r.selection).insert(fc.path.clone(), FileSel::None);
         }
-        r.diff = Some(LoadedDiff {
-            path: fc.path.clone(),
-            old_path: fc.old_path.clone(),
-            diff,
-            fingerprint: fp,
-            images: images.map(Arc::new),
-            index_only,
-            ignore_whitespace,
-        });
+        r.diff = Some(LoadedDiff { path: fc.path.clone(), old_path: fc.old_path.clone(), diff, fingerprint: fp, images, index_only, ignore_whitespace });
     }
 
     pub fn load_large_diff(&mut self) {

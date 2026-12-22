@@ -239,6 +239,7 @@ fn startup(report: &mut EvalReport, opts: &GuiEvalOptions, primary_repo: &Path) 
     // Launch 0 is a discarded warmup; 1..=runs are P2 warm starts.
     let mut warm = Vec::with_capacity(opts.runs);
     let mut settled = Vec::with_capacity(opts.runs);
+    let mut cpu = Vec::with_capacity(opts.runs);
     let mut phase_samples: BTreeMap<String, Vec<f64>> = BTreeMap::new();
     for i in 0..=opts.runs {
         let app = spawn_bench_app(&opts.app, home.path(), primary_repo, 200 + i as u64)?;
@@ -250,6 +251,7 @@ fn startup(report: &mut EvalReport, opts: &GuiEvalOptions, primary_repo: &Path) 
             }
         };
         if i > 0 {
+            cpu.extend(app.tracker.tree_cpu_ms());
             warm.push(ready.0);
             for (k, v) in ready.1 {
                 phase_samples.entry(k).or_default().push(v);
@@ -261,6 +263,9 @@ fn startup(report: &mut EvalReport, opts: &GuiEvalOptions, primary_repo: &Path) 
         app.shutdown();
     }
     report.record_metric("P2.warm_start_ms", MetricSummary::from_samples(warm, MetricUnit::Ms, MetricCategory::Latency, spec_budget("P2.warm_start_ms"), None));
+    if !cpu.is_empty() {
+        report.record_metric("cpu.warm_start_ms", MetricSummary::from_samples(cpu, MetricUnit::Ms, MetricCategory::Cpu, None, None));
+    }
     if !settled.is_empty() {
         report.record_metric("P3.idle_settled_mb", MetricSummary::from_samples(settled, MetricUnit::Mb, MetricCategory::Memory, None, None));
     }
@@ -337,6 +342,11 @@ fn session(report: &mut EvalReport, repos: &BTreeMap<String, PathBuf>, opts: &Gu
     }
     if sel.wants("changes_ui") {
         report.run_scenario("changes_ui", &git, |r| changes_ui(r, &ep, &ids));
+    }
+    if sel.wants("cpu") {
+        app.tracker.pin_to_fast_cores(true);
+        report.run_scenario("cpu", &git, |r| cpu(r, &app, &ids));
+        app.tracker.pin_to_fast_cores(false);
     }
     if sel.wants("busy") {
         report.run_scenario("busy", &git, |r| busy(r, &app, &ids));
@@ -499,6 +509,55 @@ fn changes_ui(report: &mut EvalReport, ep: &str, ids: &BTreeMap<String, i64>) ->
     let allocs = f64s(&d, "allocs_per_key");
     if !allocs.is_empty() {
         report.record_metric("P11.typing.ui_allocs_per_key", MetricSummary::from_samples(allocs, MetricUnit::Count, MetricCategory::Resource, None, None));
+    }
+    Ok(())
+}
+
+/// What the app costs while in use, which latencies capped by the display
+/// refresh hide: the work per redraw, and the CPU time of a focus regain.
+fn cpu(report: &mut EvalReport, app: &SpawnedApp, ids: &BTreeMap<String, i64>) -> Result<(), String> {
+    const ROUNDS: usize = 5;
+    let ep = &app.endpoint;
+    let mut redraw = |key: &str, change: &str| -> Result<(), String> {
+        let mut samples = Vec::with_capacity(ROUNDS);
+        for _ in 0..ROUNDS {
+            let r = call_ok(ep, &BenchRequest::Redraw { change: change.into(), frames: 100, paced: false })?;
+            samples.extend(r["frame_ms"].as_f64());
+        }
+        report.record_metric(key, MetricSummary::from_samples(samples, MetricUnit::Ms, MetricCategory::Latency, None, None));
+        Ok(())
+    };
+
+    select(ep, id(ids, &["small"])?)?;
+    call_ok(ep, &BenchRequest::SelectTab { tab: "changes".into() })?;
+    call_ok(ep, &BenchRequest::OpenDiff { path: "diff5k.rs".into(), split: false, force_large: false, wait_syntax: true })?;
+    redraw("redraw.blink_ms", "blink")?;
+    redraw("redraw.type_ms", "type")?;
+    redraw("redraw.scroll_diff_ms", "diff")?;
+    select(ep, id(ids, &["medium_synth", "busy"])?)?;
+    call_ok(ep, &BenchRequest::SelectTab { tab: "history".into() })?;
+    redraw("redraw.scroll_history_ms", "history")?;
+    call_ok(ep, &BenchRequest::SelectTab { tab: "changes".into() })?;
+
+    // Children (git) included, so read from the whole tree.
+    let tree = || app.tracker.sample(Instant::now()).ok_or("no CPU reading for the app tree");
+    select(ep, id(ids, &["small"])?)?;
+    let (mut cpu_ms, mut procs) = (Vec::new(), Vec::new());
+    for _ in 0..ROUNDS {
+        const REFRESHES: usize = 5;
+        let s0 = tree()?;
+        for _ in 0..REFRESHES {
+            call_ok(ep, &BenchRequest::FocusRefresh)?;
+            // The open diff is reloaded after the status.
+            std::thread::sleep(Duration::from_millis(400));
+        }
+        let s1 = tree()?;
+        cpu_ms.push((s1.cpu_time_secs - s0.cpu_time_secs) * 1000.0 / REFRESHES as f64);
+        procs.push((s1.total_processes_spawned - s0.total_processes_spawned) as f64 / REFRESHES as f64);
+    }
+    report.record_metric("cpu.focus_refresh_ms", MetricSummary::from_samples(cpu_ms, MetricUnit::Ms, MetricCategory::Cpu, None, None));
+    if cfg!(windows) {
+        report.record_metric("cpu.focus_refresh_processes", MetricSummary::from_samples(procs, MetricUnit::Count, MetricCategory::Cpu, None, None));
     }
     Ok(())
 }

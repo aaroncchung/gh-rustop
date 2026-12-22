@@ -169,6 +169,19 @@ impl ProcessTracker {
         }
     }
 
+    /// Keeps the app on the fastest kind of core while CPU time is measured.
+    pub fn pin_to_fast_cores(&self, pin: bool) {
+        #[cfg(windows)]
+        windows::pin_to_fast_cores(self.pid, pin);
+        #[cfg(not(windows))]
+        let _ = pin;
+    }
+
+    /// CPU time (ms) the whole process tree has used, exited children included.
+    pub fn tree_cpu_ms(&self) -> Option<f64> {
+        self.sample(Instant::now()).map(|s| s.cpu_time_secs * 1000.0)
+    }
+
     pub fn memory_breakdown(&self) -> Option<MemoryBreakdown> {
         #[cfg(target_os = "linux")]
         {

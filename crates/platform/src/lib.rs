@@ -10,6 +10,7 @@ pub mod ipc;
 pub mod keychain;
 pub mod launch;
 pub mod logbuf;
+pub mod memory;
 pub mod redact;
 pub mod safe_fs;
 pub mod scheme;

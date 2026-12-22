@@ -82,6 +82,15 @@ pub struct LoadedDiff {
     pub ignore_whitespace: bool,
 }
 
+/// Replaces `*slot` only when `new` differs. Refreshes usually read back what
+/// is already shown, and the UI's caches (rows, syntax colours, images) are
+/// keyed on the allocation, so keeping it keeps them.
+pub(crate) fn set_if_changed<T: PartialEq>(slot: &mut Arc<T>, new: T) {
+    if **slot != new {
+        *slot = Arc::new(new);
+    }
+}
+
 /// Identifies the exact lines of a diff, context included: equal values
 /// mean line indices into one index the same lines of the other. Actions
 /// built from line indices carry it so they only ever run against the diff
@@ -97,7 +106,7 @@ pub fn diff_lines_fingerprint(text: &DiffText) -> u64 {
     h.finish()
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ImagePair {
     pub before: Option<Vec<u8>>,
     pub after: Option<Vec<u8>>,

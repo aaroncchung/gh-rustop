@@ -20,6 +20,7 @@ use gpui_component::{ActiveTheme, Disableable, Sizable, h_flex, v_flex};
 use crate::app_view::{AppView, on_menu};
 use crate::dialogs::{BranchMode, Modal};
 use crate::kit::{self, Ico, Metrics, Palette, icon};
+use crate::pane::Panes;
 use crate::util;
 
 /// The activity rail's panels. Changes, History and Pull requests follow
@@ -379,20 +380,15 @@ impl AppView {
     /// Side panel and main area for the active panel.
     pub fn render_workspace(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let p = self.palette(cx);
-        let panel = self.panel();
-        let (side, main): (AnyElement, AnyElement) = match panel {
-            Panel::Changes => (self.render_changes_side(window, cx), self.render_changes_main(window, cx)),
-            Panel::History => (self.render_history_side(window, cx), self.render_history_main(window, cx)),
-            Panel::PullRequests => (self.render_prs_side(cx), self.render_prs_main(cx)),
-            Panel::Graph => (self.render_graph_side(cx), self.render_graph_main(window, cx)),
-            Panel::Branches => (self.render_branches_side(window, cx), self.render_branches_main(cx)),
-            Panel::Stashes => (self.render_stashes_side(cx), self.render_stashes_main(window, cx)),
-        };
-        let main = v_flex().size_full().min_w_0().bg(p.s0).child(main);
+        let main = v_flex().size_full().min_w_0().bg(p.s0).child(Panes::cached(&self.panes.main, StyleRefinement::default().size_full()));
         if !self.sidebar_open {
             return main.into_any_element();
         }
         let narrow = window.viewport_size().width < px(NARROW_W);
+        let side = v_flex()
+            .size_full()
+            .child(Panes::cached(&self.panes.side, StyleRefinement::default().flex_1().min_h_0().w_full()))
+            .when(self.panel() == Panel::Changes, |el| el.child(self.panes.commit.clone()));
         h_resizable("shell-split")
             .child(
                 resizable_panel()
@@ -402,6 +398,28 @@ impl AppView {
             )
             .child(resizable_panel().child(main))
             .into_any_element()
+    }
+
+    pub(crate) fn render_side(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        match self.panel() {
+            Panel::Changes => self.render_changes_side(window, cx),
+            Panel::History => self.render_history_side(window, cx),
+            Panel::PullRequests => self.render_prs_side(cx),
+            Panel::Graph => self.render_graph_side(cx),
+            Panel::Branches => self.render_branches_side(window, cx),
+            Panel::Stashes => self.render_stashes_side(cx),
+        }
+    }
+
+    pub(crate) fn render_main(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        match self.panel() {
+            Panel::Changes => self.render_changes_main(window, cx),
+            Panel::History => self.render_history_main(window, cx),
+            Panel::PullRequests => self.render_prs_main(cx),
+            Panel::Graph => self.render_graph_main(window, cx),
+            Panel::Branches => self.render_branches_main(cx),
+            Panel::Stashes => self.render_stashes_main(window, cx),
+        }
     }
 
     // --------------------------------------------------------- status bar

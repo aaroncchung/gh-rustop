@@ -24,6 +24,8 @@ mod updater;
 pub use action::{Action, PublishOptions};
 pub use controller::{Controller, ControllerConfig};
 pub use model::*;
+#[cfg(feature = "bench")]
+pub use repos::STATUS_APPLIED;
 
 pub use gh_rustop_git as git;
 pub use gh_rustop_github as gh;

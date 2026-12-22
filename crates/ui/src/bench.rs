@@ -247,17 +247,13 @@ async fn handle_request(this: &WeakEntity<AppView>, req: BenchRequest, cx: &mut 
             }
         }
         BenchRequest::FocusRefresh => {
-            let old_ptr = match this.read_with(cx, |v, _| v.repo().map(|r| Arc::as_ptr(&r.status) as usize)) {
-                Ok(Some(p)) => p,
-                _ => return BenchResponse::err("no active repo"),
-            };
+            let applied = || gh_rustop_state::STATUS_APPLIED.load(std::sync::atomic::Ordering::Relaxed);
+            let before = applied();
             let _ = this.update(cx, |v, _| v.send(Action::WindowFocus(false)));
             sleep(cx, Duration::from_millis(15)).await;
             let t0 = Instant::now();
             let _ = this.update(cx, |v, _| v.send(Action::WindowFocus(true)));
-            let ok =
-                wait_until(this, cx, Duration::from_secs(60), |v| v.repo().is_some_and(|r| (Arc::as_ptr(&r.status) as usize) != old_ptr && r.status_loaded))
-                    .await;
+            let ok = wait_until(this, cx, Duration::from_secs(60), |v| applied() != before && v.repo().is_some_and(|r| r.status_loaded)).await;
             if !ok {
                 return BenchResponse::err("timed out waiting for focus status refresh");
             }
@@ -473,6 +469,41 @@ async fn handle_request(this: &WeakEntity<AppView>, req: BenchRequest, cx: &mut 
                 "render_times_ms": render_times_ms,
                 "allocs_per_frame": allocs_per_frame,
             }))
+        }
+        // One change per redraw: the commit box cursor blinks or a key is
+        // typed, or a list scrolls by one wheel notch. `paced` waits for the
+        // display like real use; otherwise redraws run back to back without
+        // presenting, which times the work itself at full clock speed.
+        BenchRequest::Redraw { change, frames, paced } => {
+            let t0 = Instant::now();
+            for i in 0..frames {
+                let res = this.update_in(cx, |v, window, cx| match change.as_str() {
+                    "blink" => v.summary.update(cx, |_, cx| cx.notify()),
+                    "type" => v.summary.update(cx, |st, cx| st.set_value("x".repeat(i % 40 + 1), window, cx)),
+                    _ => {
+                        let (list, pane) = if change == "history" { (&v.history_scroll, &v.panes.side) } else { (&v.diff_scroll, &v.panes.main) };
+                        let list = &list.0.borrow().base_handle;
+                        // What gpui's wheel handler does for one notch.
+                        list.set_offset(list.offset() - point(px(0.), window.line_height() * 3.));
+                        App::notify(cx, pane.entity_id());
+                    }
+                });
+                if res.is_err() {
+                    return BenchResponse::err("view dropped");
+                }
+                if paced {
+                    let (tx, rx) = futures::channel::oneshot::channel::<()>();
+                    let _ = cx.update(|window, _| {
+                        window.on_next_frame(move |_, _| {
+                            let _ = tx.send(());
+                        })
+                    });
+                    let _ = rx.await;
+                } else {
+                    let _ = cx.update(|window, cx| window.draw(cx).clear());
+                }
+            }
+            BenchResponse::ok(json!({ "frame_ms": t0.elapsed().as_secs_f64() * 1000.0 / frames.max(1) as f64 }))
         }
         BenchRequest::TypeCommitBox { text } => {
             let _ = this.update_in(cx, |v, window, cx| {
