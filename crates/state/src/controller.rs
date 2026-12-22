@@ -1119,6 +1119,7 @@ impl Engine {
             StashSelected { picks, name } => self.stash_selected(picks, name),
             OpenStash(oid) => self.open_stash(oid),
             SelectStashFile(i) => self.select_stash_file(i),
+            RestoreStashFile(entry) => self.restore_stash_file(*entry),
             StashApply { oid, pop } => self.stash_apply(oid, pop),
             StashDrop(oid) => self.stash_drop(oid),
 

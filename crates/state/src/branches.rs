@@ -13,6 +13,7 @@ use crate::Action;
 use crate::changes::{drop_backup, save_backup, with_backup};
 use crate::controller::Engine;
 use crate::model::*;
+use crate::stashes::follow_rename;
 
 const STASH_UNTRACKED_KEY: &str = "stash_untracked";
 
@@ -193,7 +194,13 @@ impl Engine {
         self.run_op(
             "Renaming branch",
             HelperPermissions::default(),
-            move |ctx| async move { ops::rename_branch(&ctx.runner, ctx.wd(), &old, &new).await },
+            move |ctx| async move {
+                ops::rename_branch(&ctx.runner, ctx.wd(), &old, &new).await?;
+                if let Err(err) = follow_rename(&ctx, &old, &new).await {
+                    tracing::warn!(error = %err.message, "keeping the renamed branch's stashes failed");
+                }
+                Ok(())
+            },
             |e, repo_id, r| {
                 if let Err(err) = r {
                     e.repo_error(repo_id, "Couldn't rename the branch", &err)

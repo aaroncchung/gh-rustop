@@ -17,6 +17,7 @@ use gh_rustop_store::{RepoId, RepoRecord, RepoSummary};
 use crate::Action;
 use crate::controller::{Engine, Msg, OnRepoOpen, QueueKey, now, other};
 use crate::model::*;
+use crate::stashes;
 
 impl RepoState {
     pub fn new(id: RepoId, paths: RepoPaths, name: String) -> Self {
@@ -882,6 +883,7 @@ impl Engine {
         let paths = r.paths.clone();
         let repo_id = r.id;
         let runner = self.runner.clone();
+        let store = self.store.clone();
         self.refs_gen += 1;
         let generation = self.refs_gen;
         if let Some(task) = self.refs_task.take() {
@@ -893,7 +895,7 @@ impl Engine {
                 let raw = tokio::task::spawn_blocking(move || refs::read_all(&p2)).await.map_err(other)??;
                 let has_stash = raw.has_stash;
                 let snap = RefsSnapshot { head: raw.head, branches: raw.branches, tags: raw.tags, remotes: raw.remotes, labels: raw.labels };
-                let stashes = if has_stash { ops::stash_list(&runner, &paths.workdir).await.unwrap_or_default() } else { Vec::new() };
+                let stashes = if has_stash { stashes::list(&runner, &paths.workdir, &store, repo_id).await.unwrap_or_default() } else { Vec::new() };
                 Ok::<_, GitError>((snap, stashes))
             },
             move |e, r| {
