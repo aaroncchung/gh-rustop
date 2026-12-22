@@ -235,7 +235,6 @@ impl Controller {
                 status_gen: 0,
                 diff_gen: 0,
                 history_diff_gen: 0,
-                stash_gen: 0,
                 backups_gen: 0,
                 search_gen: 0,
                 identity_gen: 0,
@@ -433,7 +432,6 @@ pub(crate) struct Engine {
     pub status_gen: u64,
     pub diff_gen: u64,
     pub history_diff_gen: u64,
-    pub stash_gen: u64,
     pub backups_gen: u64,
     pub search_gen: u64,
     pub identity_gen: u64,
@@ -1118,7 +1116,7 @@ impl Engine {
             }
             PublishBranch => self.publish_branch(None),
 
-            StashSelected { path, name, token } => self.stash_selected(path, name, token),
+            StashSelected { path, name } => self.stash_selected(path, name),
             OpenStash(oid) => self.open_stash(oid),
             SelectStashFile(i) => self.select_stash_file(i),
             RestoreStashFile(entry) => self.restore_stash_file(*entry),

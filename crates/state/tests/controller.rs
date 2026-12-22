@@ -3489,12 +3489,6 @@ fn filtered_graph_does_not_rebuild_on_unchanged_refs_refresh() {
     assert_eq!(g.generation, gen_before, "filtered graph should not have rebuilt");
 }
 
-/// Sends `StashSelected` for what's ticked now.
-fn stash_selected(e: &Env, path: Option<&str>, name: &str) {
-    let token = e.ctrl.snapshot().repo.as_ref().unwrap().stash_picks(path).token();
-    e.ctrl.send(Action::StashSelected { path: path.map(String::from), name: name.into(), token });
-}
-
 #[test]
 fn stash_selected_lines_and_restore_beside_other_edits() {
     let e = setup(Settings::default());
@@ -3509,9 +3503,8 @@ fn stash_selected_lines_and_restore_beside_other_edits() {
     let keep: Vec<usize> = (0..text.lines.len()).filter(|&i| text.is_change(i) && text.line_str(i).eq_ignore_ascii_case("two")).collect();
     e.ctrl.send(Action::SetLinesSelected { path: "a.txt".into(), lines: keep, on: false, fingerprint: diff_lines_fingerprint(&text) });
     e.wait("lines picked", |s| matches!(s.repo.as_ref().unwrap().file_sel("a.txt"), FileSel::Lines { .. }));
-    assert_eq!(e.ctrl.snapshot().repo.as_ref().unwrap().stash_picks(Some("a.txt")).default_name(), "2 lines in a.txt");
 
-    stash_selected(&e, Some("a.txt"), "");
+    e.ctrl.send(Action::StashSelected { path: Some("a.txt".into()), name: String::new() });
     e.wait("stashed", |s| s.repo.as_ref().is_some_and(|r| r.stashes.len() == 1 && r.busy.is_none()));
     e.idle();
     assert_eq!((e.read("a.txt"), e.read("new.txt")), ("one\nTWO\nthree\n".into(), "new\n".into()));
@@ -3529,7 +3522,7 @@ fn stash_selected_lines_and_restore_beside_other_edits() {
 }
 
 #[test]
-fn stash_selected_refuses_a_changed_selection_and_keeps_staged_content() {
+fn stash_selected_backs_up_staged_content() {
     let e = setup(Settings::default());
     e.open();
     e.write("a.txt", "staged\n");
@@ -3537,13 +3530,8 @@ fn stash_selected_refuses_a_changed_selection_and_keeps_staged_content() {
     e.write("a.txt", "working\n");
     e.write("b.txt", "b\n");
     e.refresh();
-    let token = e.ctrl.snapshot().repo.as_ref().unwrap().stash_picks(None).token();
     e.ctrl.send(Action::SetFileChecked { path: "b.txt".into(), checked: false });
-    e.ctrl.send(Action::StashSelected { path: None, name: "x".into(), token });
-    e.wait("refused", |s| s.errors.iter().any(|x| x.message.contains("nothing was stashed")));
-    assert_eq!(e.git(&["stash", "list"]), "");
-
-    stash_selected(&e, None, "  my\nname ");
+    e.ctrl.send(Action::StashSelected { path: None, name: " my name ".into() });
     e.wait("stashed", |s| s.repo.as_ref().is_some_and(|r| r.stashes.len() == 1 && r.busy.is_none()));
     e.idle();
     assert_eq!(e.git(&["stash", "list", "--format=%gs"]).trim(), "On main: my name");

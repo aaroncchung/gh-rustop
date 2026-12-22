@@ -87,12 +87,10 @@ pub enum Modal {
         oid: String,
         label: String,
     },
-    /// Names a stash of what's ticked (in `path` only, when given); `token`
-    /// ties it to what was ticked when the dialog opened.
+    /// Names a stash of what's ticked (in `path` only, when given).
     StashSelected {
         path: Option<String>,
         default_name: String,
-        token: u64,
     },
     ConfirmTrustFolder {
         path: PathBuf,
@@ -449,12 +447,11 @@ impl AppView {
     pub fn request_stash_selected(&mut self, path: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
         let Some(r) = self.repo() else { return };
         let picks = r.stash_picks(path.as_deref());
-        let token = picks.token();
-        if picks.files.is_empty() {
+        if picks.is_empty() {
             // The controller says there's nothing to stash.
-            self.send(Action::StashSelected { path, name: String::new(), token });
+            self.send(Action::StashSelected { path, name: String::new() });
         } else {
-            self.open_modal(Modal::StashSelected { path, default_name: picks.default_name(), token }, window, cx);
+            self.open_modal(Modal::StashSelected { path, default_name: default_stash_name(&picks) }, window, cx);
         }
     }
 
@@ -774,7 +771,7 @@ impl AppView {
             Modal::ConfirmDiscard { paths } => self.send_modal_repo_action(Action::DiscardFiles(paths)),
             Modal::ConfirmDiscardLines { path, lines, fingerprint } => self.send_modal_repo_action(Action::DiscardSelectedLines { path, lines, fingerprint }),
             Modal::ConfirmDropStash { oid, .. } => self.send_modal_repo_action(Action::StashDrop(oid)),
-            Modal::StashSelected { path, token, .. } => self.send_modal_repo_action(Action::StashSelected { path, name: a, token }),
+            Modal::StashSelected { path, .. } => self.send_modal_repo_action(Action::StashSelected { path, name: a }),
             Modal::ConfirmTrustFolder { path, banner_id } => {
                 self.send(Action::TrustFolder(path));
                 self.send(Action::DismissError(banner_id));
@@ -2494,7 +2491,7 @@ mod tests {
             Modal::ConfirmDiscardLines { path: "a".into(), lines: vec![1], fingerprint: 7 },
             Modal::CreateBranch { start: None },
             Modal::ConfirmDropStash { oid: "o".into(), label: "l".into() },
-            Modal::StashSelected { path: None, default_name: "d".into(), token: 1 },
+            Modal::StashSelected { path: None, default_name: "d".into() },
             Modal::ConfirmReset { oid: "o".into() },
             Modal::ConfirmAbort,
             Modal::Backups,
