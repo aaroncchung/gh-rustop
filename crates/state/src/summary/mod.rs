@@ -223,12 +223,15 @@ async fn generate(runner: &GitRunner, state: &AppState, use_keychain: bool) -> M
 /// Splits a reply into a one-line subject and an optional multi-line body.
 fn message(answer: &str) -> MessageReply {
     let answer = answer.replace("\r\n", "\n");
-    let mut text = answer.trim();
-    // Some models wrap the whole message in a code block despite the prompt.
-    if let Some((_, inner)) = text.strip_prefix("```").and_then(|t| t.split_once('\n')) {
-        text = inner.rsplit_once("\n```").map_or(inner, |(message, _)| message).trim();
+    let mut text = answer.trim().to_owned();
+    // Some models use a code block despite the prompt. Drop only the fence
+    // lines (an opening one has at most a language label), never any text.
+    if let Some((label, inner)) = text.strip_prefix("```").and_then(|t| t.split_once('\n'))
+        && !label.trim().contains([' ', '`'])
+    {
+        text = inner.rsplit_once("\n```").map_or(inner.to_owned(), |(message, after)| format!("{message}{after}"));
     }
-    let (first, rest) = text.split_once('\n').unwrap_or((text, ""));
+    let (first, rest) = text.trim().split_once('\n').unwrap_or((text.trim(), ""));
     let line = first.trim().trim_matches(['"', '`']).trim();
     let body = rest.trim();
     if line.is_empty() || line.chars().any(char::is_control) || line.chars().count() > 120 {
@@ -499,6 +502,8 @@ mod tests {
         assert_eq!(message("One\nTwo"), ok("One", "Two"));
         assert_eq!(message("```text\nOne\n\nTwo\n```\n"), ok("One", "Two"));
         assert_eq!(message("```\nOne\n```"), ok("One", ""));
+        assert_eq!(message("```\nOne\n```\n\nTwo"), ok("One", "Two"));
+        assert_eq!(message("``` fences are unwrapped\n\nTwo"), ok("fences are unwrapped", "Two"));
         for bad in ["", "  ", "\x1b[31mTitle", &"a".repeat(121), "Title\n\nBody \x1b[31m", &format!("Title\n\n{}", "a".repeat(4001))] {
             assert!(message(bad).is_err());
         }
