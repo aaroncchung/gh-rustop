@@ -158,6 +158,27 @@ async fn restore_reports_a_clash_and_changes_nothing() {
 }
 
 #[tokio::test]
+async fn restore_never_skips_a_file_that_something_blocks() {
+    let f = Fixture::new().await;
+    f.write("name.txt", "x\n");
+    f.commit_all("init").await;
+    f.write("dir/new.txt", "stashed\n");
+    let nested = ops::stash_push(&f.runner, f.wd(), "x").await.unwrap().unwrap();
+    f.write("dir", "in the way\n");
+    assert!(restore(&f, &nested).await.is_none());
+
+    std::fs::remove_file(f.wd().join("dir")).unwrap();
+    f.write("dir/new.txt/file", "in the way\n");
+    assert!(restore(&f, &nested).await.is_none());
+
+    f.git(&["mv", "name.txt", "Name.txt"]).await;
+    let renamed = ops::stash_push(&f.runner, f.wd(), "x").await.unwrap().unwrap();
+    // Where case is ignored `git apply` can't do this, so it must not try.
+    let ignores_case = f.wd().join("NAME.txt").exists();
+    assert_eq!(restore(&f, &renamed).await.is_none(), ignores_case);
+}
+
+#[tokio::test]
 async fn stale_lines_and_submodules_are_refused() {
     let f = Fixture::new().await;
     f.write("a.txt", "one\ntwo\n");

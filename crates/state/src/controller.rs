@@ -1116,7 +1116,7 @@ impl Engine {
             }
             PublishBranch => self.publish_branch(None),
 
-            StashSelected { path, name } => self.stash_selected(path, name),
+            StashSelected { picks, name } => self.stash_selected(picks, name),
             OpenStash(oid) => self.open_stash(oid),
             SelectStashFile(i) => self.select_stash_file(i),
             RestoreStashFile(entry) => self.restore_stash_file(*entry),
