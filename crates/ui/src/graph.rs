@@ -202,13 +202,6 @@ impl AppView {
         let p = self.palette(cx);
         let m = self.metrics();
         let Some(r) = self.repo() else { return div().into_any_element() };
-        if r.graph_wanted() {
-            self.send(Action::LoadGraph);
-        }
-        // The commit pane below the graph shows History's selected commit.
-        if r.history.is_none() && r.format_problem.is_none() && r.head.as_ref().and_then(|h| h.oid()).is_some() {
-            self.send(Action::LoadHistoryPage(0));
-        }
         let o = r.graph_options;
         let n = side_len(r);
         let view = cx.entity().downgrade();
@@ -360,6 +353,13 @@ impl AppView {
         let p = self.palette(cx);
         let m = self.metrics();
         let Some(r) = self.repo() else { return div().into_any_element() };
+        // The graph and its commit detail stay visible when the sidebar is hidden.
+        if r.graph_wanted() {
+            self.send(Action::LoadGraph);
+        }
+        if r.history.is_none() && r.format_problem.is_none() && r.head.as_ref().and_then(|h| h.oid()).is_some() {
+            self.send(Action::LoadHistoryPage(0));
+        }
         let Some(g) = r.graph.as_ref() else {
             return match r.graph_error.clone() {
                 Some(e) => kit::empty_state(Ico::TriangleAlert, "Couldn't draw the graph", Some(e.into()), p, m),

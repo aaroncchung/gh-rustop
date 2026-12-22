@@ -251,6 +251,7 @@ fn startup(report: &mut EvalReport, opts: &GuiEvalOptions, primary_repo: &Path) 
             }
         };
         if i > 0 {
+            cpu.extend(app.tracker.tree_cpu_ms());
             warm.push(ready.0);
             for (k, v) in ready.1 {
                 phase_samples.entry(k).or_default().push(v);
@@ -258,7 +259,6 @@ fn startup(report: &mut EvalReport, opts: &GuiEvalOptions, primary_repo: &Path) 
             if let Some(mb) = settled_mem_mb(&app.tracker, Duration::from_secs(opts.settle_max_secs)) {
                 settled.push(mb);
             }
-            cpu.extend(app.tracker.tree_cpu_ms());
         }
         app.shutdown();
     }
@@ -524,19 +524,19 @@ fn cpu(report: &mut EvalReport, app: &SpawnedApp, ids: &BTreeMap<String, i64>) -
             let r = call_ok(ep, &BenchRequest::Redraw { change: change.into(), frames: 100, paced: false })?;
             samples.extend(r["frame_ms"].as_f64());
         }
-        report.record_metric(key, MetricSummary::from_samples(samples, MetricUnit::Ms, MetricCategory::Cpu, None, None));
+        report.record_metric(key, MetricSummary::from_samples(samples, MetricUnit::Ms, MetricCategory::Latency, None, None));
         Ok(())
     };
 
     select(ep, id(ids, &["small"])?)?;
     call_ok(ep, &BenchRequest::SelectTab { tab: "changes".into() })?;
     call_ok(ep, &BenchRequest::OpenDiff { path: "diff5k.rs".into(), split: false, force_large: false, wait_syntax: true })?;
-    redraw("cpu.redraw_blink_ms", "blink")?;
-    redraw("cpu.redraw_type_ms", "type")?;
-    redraw("cpu.redraw_scroll_diff_ms", "diff")?;
+    redraw("redraw.blink_ms", "blink")?;
+    redraw("redraw.type_ms", "type")?;
+    redraw("redraw.scroll_diff_ms", "diff")?;
     select(ep, id(ids, &["medium_synth", "busy"])?)?;
     call_ok(ep, &BenchRequest::SelectTab { tab: "history".into() })?;
-    redraw("cpu.redraw_scroll_history_ms", "history")?;
+    redraw("redraw.scroll_history_ms", "history")?;
     call_ok(ep, &BenchRequest::SelectTab { tab: "changes".into() })?;
 
     // Children (git) included, so read from the whole tree.
