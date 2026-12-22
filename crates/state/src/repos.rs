@@ -490,7 +490,6 @@ impl Engine {
         self.status_gen += 1;
         self.diff_gen += 1;
         self.history_diff_gen += 1;
-        self.stash_gen += 1;
         self.backups_gen += 1;
         self.identity_gen += 1;
         self.co_authors_gen += 1;

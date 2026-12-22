@@ -21,26 +21,21 @@ use crate::model::*;
 
 impl Engine {
     /// Stashes the ticked files and lines, of `path` only when given.
-    /// `token` is the [`StashPicks::token`] the user confirmed.
-    pub fn stash_selected(&mut self, path: Option<String>, name: String, token: u64) {
+    pub fn stash_selected(&mut self, path: Option<String>, name: String) {
         let Some(r) = self.repo() else { return };
         if r.conflicts.is_some() {
             self.error_text("Couldn't stash", "Resolve the conflicts first.", None);
             return;
         }
         let picks = r.stash_picks(path.as_deref());
-        if picks.files.is_empty() {
+        if picks.is_empty() {
             self.toast("Nothing is selected to stash");
             return;
         }
-        if picks.token() != token {
-            self.error_text("Couldn't stash", "The selected changes are different now, so nothing was stashed. Check them and try again.", None);
-            return;
-        }
         // Everything: `git stash` itself does that, in one step.
-        let everything = picks.files.len() == r.status.files.len() && picks.files.iter().all(|(_, s)| matches!(s, FileSel::All));
-        let name = Some(name.split_whitespace().collect::<Vec<_>>().join(" ")).filter(|n| !n.is_empty()).unwrap_or_else(|| picks.default_name());
-        let paths: Vec<String> = picks.files.iter().map(|(f, _)| f.path.clone()).collect();
+        let everything = picks.len() == r.status.files.len() && picks.iter().all(|(_, s)| matches!(s, FileSel::All));
+        let name = if name.trim().is_empty() { default_stash_name(&picks) } else { name.trim().to_string() };
+        let paths: Vec<String> = picks.iter().map(|(f, _)| f.path.clone()).collect();
         let dest = self.dirs.discarded();
         self.run_op(
             "Stashing changes",
@@ -49,7 +44,7 @@ impl Engine {
                 if everything {
                     return ops::stash_push(&ctx.runner, ctx.wd(), &name).await.map(|_| name);
                 }
-                let picks = picks.files.into_iter().map(|(f, s)| (f, selection(s))).collect::<Vec<_>>();
+                let picks = picks.into_iter().map(|(f, s)| (f, selection(s))).collect::<Vec<_>>();
                 stash_picks(&ctx, &picks, &name, &dest).await?;
                 Ok(name)
             },
@@ -105,34 +100,28 @@ impl Engine {
         );
     }
 
-    fn begin_stash_read(&mut self) -> u64 {
-        self.stash_gen += 1;
-        if let Some(task) = self.stash_task.take() {
-            task.abort();
-        }
-        self.stash_gen
+    /// The view of stash `oid`, while it's still on screen.
+    fn stash_view_mut(&mut self, oid: &str) -> Option<&mut StashView> {
+        self.repo_mut()?.stash_view.as_mut().filter(|v| v.oid == oid)
     }
 
     /// Loads the files of the stash on screen, or frees them (None).
     pub fn open_stash(&mut self, oid: Option<String>) {
-        let generation = self.begin_stash_read();
+        if let Some(task) = self.stash_task.take() {
+            task.abort();
+        }
         let Some(r) = self.repo_mut() else { return };
-        r.stash_view = oid.clone().map(StashView::loading);
+        r.stash_view = oid.clone().map(|oid| StashView { oid, ..Default::default() });
         let Some(oid) = oid else { return };
         let wd = r.paths.workdir.clone();
         let runner = self.runner.clone();
+        let shown = oid.clone();
         self.stash_task = Some(self.spawn(async move { stash::contents(&runner, &wd, &oid).await }, move |e, res| {
-            if e.stash_gen != generation {
-                return;
-            }
-            let Some(v) = e.repo_mut().and_then(|r| r.stash_view.as_mut()) else { return };
+            let Some(v) = e.stash_view_mut(&shown) else { return };
             match res {
                 Ok(c) => {
-                    let first = !c.files.is_empty();
                     v.contents = Some(Arc::new(c));
-                    if first {
-                        e.select_stash_file(0);
-                    }
+                    e.select_stash_file(0);
                 }
                 Err(err) => v.error = Some(gh_rustop_platform::redact::redact(&err.message)),
             }
@@ -140,14 +129,16 @@ impl Engine {
     }
 
     pub fn select_stash_file(&mut self, i: usize) {
-        let Some(r) = self.repo() else { return };
+        let Some(r) = self.repo_mut() else { return };
         let wd = r.paths.workdir.clone();
-        let Some(contents) = r.stash_view.as_ref().and_then(|v| v.contents.clone()).filter(|c| i < c.files.len()) else { return };
-        let generation = self.begin_stash_read();
-        if let Some(v) = self.repo_mut().and_then(|r| r.stash_view.as_mut()) {
-            v.selected_file = Some(i);
-            v.diff = None;
+        let Some(v) = r.stash_view.as_mut() else { return };
+        let Some(contents) = v.contents.clone().filter(|c| i < c.files.len()) else { return };
+        v.selected_file = Some(i);
+        v.diff = None;
+        if let Some(task) = self.stash_task.take() {
+            task.abort();
         }
+        let oid = contents.oid.clone();
         let runner = self.runner.clone();
         let diffs = self.state.settings.diffs.clone();
         self.stash_task = Some(self.spawn(
@@ -156,10 +147,7 @@ impl Engine {
                 read_file_diff(&runner, &wd, commit, parent, &contents.files[i], &diffs).await
             },
             move |e, res| {
-                if e.stash_gen != generation {
-                    return;
-                }
-                let Some(v) = e.repo_mut().and_then(|r| r.stash_view.as_mut()) else { return };
+                let Some(v) = e.stash_view_mut(&oid).filter(|v| v.selected_file == Some(i)) else { return };
                 match res {
                     Ok(d) => v.diff = Some(d),
                     Err(err) => v.error = Some(gh_rustop_platform::redact::redact(&err.message)),

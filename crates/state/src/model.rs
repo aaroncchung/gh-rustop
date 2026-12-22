@@ -113,7 +113,7 @@ pub struct CommitDetail {
 }
 
 /// What the stash on screen holds.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub struct StashView {
     pub oid: String,
     /// None while loading.
@@ -123,46 +123,20 @@ pub struct StashView {
     pub error: Option<String>,
 }
 
-impl StashView {
-    pub(crate) fn loading(oid: String) -> Self {
-        Self { oid, contents: None, selected_file: None, diff: None, error: None }
-    }
-}
+/// The ticked files and lines "Stash selected" takes.
+pub type StashPicks = Vec<(FileChange, FileSel)>;
 
-/// The ticked files and lines a "Stash selected" would take.
-#[derive(Debug, Clone)]
-pub struct StashPicks {
-    pub files: Vec<(FileChange, FileSel)>,
-}
-
-impl StashPicks {
-    /// Equal tokens mean the same files and lines, so a dialog's answer never
-    /// stashes something else than what it was opened for.
-    pub fn token(&self) -> u64 {
-        use std::hash::{Hash, Hasher};
-        let mut h = std::collections::hash_map::DefaultHasher::new();
-        for (f, sel) in &self.files {
-            f.path.hash(&mut h);
-            match sel {
-                FileSel::Lines { fingerprint, selected, .. } => (fingerprint, selected).hash(&mut h),
-                FileSel::All | FileSel::None => 0u8.hash(&mut h),
-            }
+/// `3 lines in a.rs`, `a.rs`, or `a.rs and 2 more`.
+pub fn default_stash_name(picks: &StashPicks) -> String {
+    let Some((first, sel)) = picks.first() else { return String::new() };
+    let file = first.path.rsplit('/').next().unwrap_or(&first.path);
+    match (picks.len(), sel) {
+        (1, FileSel::Lines { selected, .. }) => {
+            let n = selected.iter().filter(|s| **s).count();
+            format!("{n} line{} in {file}", if n == 1 { "" } else { "s" })
         }
-        h.finish()
-    }
-
-    /// `3 lines in a.rs`, `a.rs`, or `a.rs and 2 more`.
-    pub fn default_name(&self) -> String {
-        let Some((first, sel)) = self.files.first() else { return String::new() };
-        let file = first.path.rsplit('/').next().unwrap_or(&first.path);
-        match (self.files.len(), sel) {
-            (1, FileSel::Lines { selected, .. }) => {
-                let n = selected.iter().filter(|s| **s).count();
-                format!("{n} line{} in {file}", if n == 1 { "" } else { "s" })
-            }
-            (1, _) => file.to_string(),
-            (n, _) => format!("{file} and {} more", n - 1),
-        }
+        (1, _) => file.to_string(),
+        (n, _) => format!("{file} and {} more", n - 1),
     }
 }
 
@@ -501,16 +475,14 @@ impl RepoState {
     /// What "Stash selected" takes: like a commit, whatever is ticked. Only
     /// `path` when given.
     pub fn stash_picks(&self, path: Option<&str>) -> StashPicks {
-        let files = self
-            .status
+        self.status
             .files
             .iter()
             .filter(|f| path.is_none_or(|p| p == f.path) && f.conflict.is_none() && f.kind != ChangeKind::IndexOnly)
             .map(|f| (f, self.file_sel(&f.path)))
             .filter(|(_, sel)| !matches!(sel, FileSel::None))
             .map(|(f, sel)| (f.clone(), sel))
-            .collect();
-        StashPicks { files }
+            .collect()
     }
 
     /// Lower-case `owner/repo` of a remote on GitHub.

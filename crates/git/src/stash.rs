@@ -7,7 +7,7 @@
 use std::path::Path;
 
 use crate::commit::{FileSelection, Selection, TempIndex, blob_at, diff_still_current, head_symref, rev_parse_opt, stage_selection};
-use crate::diff::{RawEntry, RawStatus, parse_raw};
+use crate::diff::{RawEntry, RawStatus, commit_files, parse_raw};
 use crate::errors::{GitError, GitErrorKind};
 use crate::ops::{is_full_hex_oid, merge_tree};
 use crate::patch::{build_reverse_patch, expected_content};
@@ -53,16 +53,12 @@ pub async fn build(runner: &GitRunner, paths: &RepoPaths, picks: &[(FileChange, 
 
     let mut files = Vec::with_capacity(picks.len());
     let mut kept = Vec::new();
-    let mut full_contents = Vec::new();
     let mut reverse = Vec::new();
     for (fc, sel) in picks {
         // The whole file goes into the stash's own tree either way.
         let mut file = FileSelection::for_change(fc, Selection::All);
         if let Selection::Lines { diff, text, selected } = sel {
             let path = &fc.path;
-            if diff.status == RawStatus::TypeChanged {
-                return Err(invalid(format!("'{path}' changed between a file and a link, so it can only be stashed as a whole.")));
-            }
             if !diff_still_current(runner, wd, Some(&head), path, file.old_path.as_deref(), diff, text).await? {
                 return Err(GitError::new(
                     GitErrorKind::SelectionMismatch,
@@ -74,12 +70,10 @@ pub async fn build(runner: &GitRunner, paths: &RepoPaths, picks: &[(FileChange, 
             reverse.extend_from_slice(&patch);
             let old_path = if diff.status == RawStatus::Renamed { &diff.old_path } else { &diff.new_path };
             let old = if diff.status == RawStatus::Added { Vec::new() } else { blob_at(runner, wd, &format!("{head}:{old_path}"), None).await? };
-            let kept_oid = write_blob(runner, wd, expected_content(&old, text, &|i| !picked(i))).await?;
+            let kept_content = expected_content(&old, text, &|i| !picked(i));
+            let kept_oid = runner.cmd(wd).args(["hash-object", "-w", "--stdin"]).stdin(kept_content).run().await?.stdout_trimmed();
             let mode = [diff.new_mode, diff.old_mode].into_iter().find(|m| *m != 0).unwrap_or(0o100644);
             push_index_info(&mut kept, mode, &kept_oid, path);
-            if diff.status != RawStatus::Deleted {
-                full_contents.push((path.clone(), expected_content(&old, text, &|_| true)));
-            }
             // The rename itself stays behind with the lines that weren't picked.
             file.old_path = None;
         }
@@ -93,20 +87,10 @@ pub async fn build(runner: &GitRunner, paths: &RepoPaths, picks: &[(FileChange, 
         let tree = write_tree(runner, wd, idx).await?;
         commit_tree(runner.cmd(wd), &tree, &[&head], "Changes left behind by a partial stash").await?
     };
-    stage_selection(runner, wd, idx, Some(&head), &head, &files).await?;
-    for (path, expected) in &full_contents {
-        if blob_at(runner, wd, &format!(":0:{path}"), Some(idx)).await? != *expected {
-            return Err(GitError::new(
-                GitErrorKind::SelectionMismatch,
-                format!("'{path}' changed while it was being stashed, so nothing was stashed. Try again."),
-            ));
-        }
-    }
-    let tree = write_tree(runner, wd, idx).await?;
-    let base_tree = rev_parse_opt(runner, wd, &format!("{base}^{{tree}}")).await?;
-    if base_tree.as_deref() == Some(tree.as_str()) {
+    if stage_selection(runner, wd, idx, Some(&head), &head, &files).await?.is_empty() {
         return Err(invalid("Nothing is selected to stash.".into()));
     }
+    let tree = write_tree(runner, wd, idx).await?;
 
     let branch = head_symref(runner, wd).await?;
     let branch = branch.as_deref().map(|b| b.strip_prefix("refs/heads/").unwrap_or(b)).unwrap_or("(no branch)");
@@ -115,10 +99,6 @@ pub async fn build(runner: &GitRunner, paths: &RepoPaths, picks: &[(FileChange, 
     let index = commit_tree(runner.cmd(wd), &format!("{base}^{{tree}}"), &[&base], &format!("index on {branch}")).await?;
     let oid = commit_tree(runner.cmd(wd), &tree, &[&base, &index], &message).await?;
     Ok(BuiltStash { oid, message, reverse })
-}
-
-async fn write_blob(runner: &GitRunner, wd: &Path, content: Vec<u8>) -> Result<String, GitError> {
-    Ok(runner.cmd(wd).args(["hash-object", "-w", "--stdin"]).stdin(content).run().await?.stdout_trimmed())
 }
 
 async fn write_tree(runner: &GitRunner, wd: &Path, index: &Path) -> Result<String, GitError> {
@@ -170,32 +150,11 @@ pub async fn contents(runner: &GitRunner, wd: &Path, oid: &str) -> Result<StashC
         return Err(GitError::other("That commit isn't a stash."));
     };
     let untracked = parents.next();
-    let out = runner
-        .cmd(wd)
-        .args(["diff", "--no-ext-diff", "--raw", "-z", "-M", "--no-abbrev", "--no-relative", "--ignore-submodules=none"])
-        .args([base.as_str(), oid])
-        .run()
-        .await?;
-    let mut files = parse_raw(&out.stdout).0;
+    let mut files = commit_files(runner, wd, oid, Some(&base)).await?;
     let tracked = files.len();
     if let Some(u) = &untracked {
-        let out = runner.cmd(wd).args(["ls-tree", "-r", "-z", "--full-tree"]).arg(u).run().await?;
-        files.extend(out.stdout.split(|b| *b == 0).filter_map(|rec| {
-            let rec = String::from_utf8_lossy(rec);
-            let (meta, path) = rec.split_once('\t')?;
-            let mut meta = meta.split(' ');
-            let (mode, _kind, new_oid) = (meta.next()?, meta.next()?, meta.next()?);
-            Some(RawEntry {
-                old_mode: 0,
-                new_mode: u32::from_str_radix(mode, 8).ok()?,
-                old_oid: "0".repeat(new_oid.len()),
-                new_oid: new_oid.to_string(),
-                status: RawStatus::Added,
-                score: None,
-                old_path: path.to_string(),
-                new_path: path.to_string(),
-            })
-        }));
+        let out = runner.cmd(wd).args(["diff-tree", "--root", "--no-commit-id", "-r", "--raw", "-z", "--no-abbrev", "--no-relative", u]).run().await?;
+        files.extend(parse_raw(&out.stdout).0);
     }
     Ok(StashContents { oid: oid.to_string(), base, untracked, files, tracked })
 }
@@ -263,11 +222,7 @@ pub async fn plan_restore(runner: &GitRunner, paths: &RepoPaths, entries: &[RawE
 
     // `merge-tree` takes commits; these are never referenced, so Git's own
     // clean-up removes them.
-    let cmd = || {
-        ["AUTHOR", "COMMITTER"]
-            .iter()
-            .fold(runner.cmd(wd), |c, who| c.env(format!("GIT_{who}_NAME"), "gh-rustop").env(format!("GIT_{who}_EMAIL"), "gh-rustop@localhost"))
-    };
+    let cmd = || runner.cmd(wd).args(["-c", "user.name=gh-rustop", "-c", "user.email=gh-rustop@localhost"]);
     let base = commit_tree(cmd(), &base_tree, &[], "base").await?;
     let ours = commit_tree(cmd(), &ours_tree, &[&base], "working tree").await?;
     let theirs = commit_tree(cmd(), &theirs_tree, &[&base], "stash").await?;
