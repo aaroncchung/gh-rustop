@@ -43,6 +43,16 @@ fn auth_label(auth: ClaudeAuth) -> &'static str {
     }
 }
 
+fn auth_confirm_message(auth: ClaudeAuth) -> &'static str {
+    match auth {
+        ClaudeAuth::Account => "Claude Code is using your Claude account. Click Generate message again to continue.",
+        ClaudeAuth::ApiKey => "Claude Code is using an API key and may incur charges. Click Generate message again to continue.",
+        ClaudeAuth::Cloud => "Claude Code is using a cloud provider and may incur charges. Click Generate message again to continue.",
+        ClaudeAuth::OAuthToken => "Claude Code is using an OAuth token and may incur charges. Click Generate message again to continue.",
+        ClaudeAuth::Other => "Claude Code may incur charges (unknown billing). Click Generate message again to continue.",
+    }
+}
+
 fn needs_confirmation(previous: Option<ClaudeAuth>, current: ClaudeAuth) -> bool {
     previous.unwrap_or(ClaudeAuth::Account) != current
 }
@@ -352,35 +362,19 @@ impl AppView {
             v.settings_section = SUMMARY_SECTION;
             v.open_modal(Modal::Settings, w, cx);
         };
-        let controls =
-            h_flex().w_full().justify_between().child(Button::new("summary-settings").ghost().xsmall().label(provider).on_click(cx.listener(open))).child(
-                Button::new("generate-summary")
-                    .xsmall()
-                    .label(if self.generating { "Generating…" } else { "Generate message" })
-                    .disabled(!enabled || self.generating)
-                    .on_click(cx.listener(move |v, event, w, cx| {
-                        if active_provider(&v.state.settings.summaries).is_none() {
-                            open(v, event, w, cx);
-                        } else if !v.generating {
-                            v.generate_summary(w, cx);
-                        }
-                    })),
-            );
-        v_flex()
-            .w_full()
-            .gap_1()
-            .child(controls)
-            .when_some(self.claude_auth, |el, auth| {
-                el.child(div().text_size(self.metrics().caption).child(format!("Last sign-in check · {}", auth_label(auth))))
-            })
-            .when(active.is_some(), |el| {
-                el.child(
-                    div()
-                        .text_size(self.metrics().caption)
-                        .text_color(self.palette(cx).muted)
-                        .child("AI can be wrong. Check the summary and description against the diff before committing."),
-                )
-            })
+        h_flex().w_full().justify_between().child(Button::new("summary-settings").ghost().xsmall().label(provider).on_click(cx.listener(open))).child(
+            Button::new("generate-summary")
+                .xsmall()
+                .label(if self.generating { "Generating…" } else { "Generate message" })
+                .disabled(!enabled || self.generating)
+                .on_click(cx.listener(move |v, event, w, cx| {
+                    if active_provider(&v.state.settings.summaries).is_none() {
+                        open(v, event, w, cx);
+                    } else if !v.generating {
+                        v.generate_summary(w, cx);
+                    }
+                })),
+        )
     }
 
     fn generate_summary(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -409,7 +403,7 @@ impl AppView {
                                 cx.notify();
                                 return true;
                             }
-                            Ok(_) => v.summary_error = Some("Claude Code may incur charges. Click Generate message again to use the method shown."),
+                            Ok(auth) => v.summary_error = Some(auth_confirm_message(auth)),
                             Err(msg) => v.summary_error = Some(msg),
                         }
                     }
