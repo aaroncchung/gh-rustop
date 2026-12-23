@@ -310,6 +310,9 @@ impl Engine {
         h.selected = c;
         h.multi.clear();
         h.detail = None;
+        if let Some(task) = self.signature_task.take() {
+            task.abort();
+        }
         let diff_gen = self.begin_history_diff_read();
         let Some(c) = c else { return };
         let Some(r) = self.repo() else { return };
@@ -336,12 +339,42 @@ impl Engine {
                             Some(path) => files.iter().position(|f| f.new_path == path).or_else(|| files.iter().position(|f| f.old_path == path)),
                             None => (!files.is_empty()).then_some(0),
                         };
-                        h.detail = Some(CommitDetail { info, files: Arc::new(files), selected_file: None, diff: None });
+                        let signed = info.signed;
+                        h.detail = Some(CommitDetail { info, files: Arc::new(files), selected_file: None, diff: None, signature: None });
                         if let Some(i) = first {
                             e.select_commit_file(i);
                         }
+                        if signed {
+                            e.check_signature(c);
+                        }
                     }
                     Err(err) => e.error("Couldn't load the commit", &err),
+                }
+            },
+        ));
+    }
+
+    /// Has Git verify the selected commit's signature. Waits a moment first:
+    /// it starts GPG or SSH, which moving through the list shouldn't.
+    fn check_signature(&mut self, c: ObjectId) {
+        let Some((id, generation, _)) = self.history_gen() else { return };
+        let Some(r) = self.repo() else { return };
+        let wd = r.paths.workdir.clone();
+        let runner = self.runner.clone();
+        self.signature_task = Some(self.spawn(
+            async move {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                history::check_signature(&runner, &wd, &c.to_string()).await
+            },
+            move |e, r| {
+                let Some(h) = e.history_mut(id, generation).filter(|h| h.selected == Some(c)) else { return };
+                match r {
+                    Ok(s) => {
+                        if let Some(d) = h.detail.as_mut() {
+                            d.signature = Some(s);
+                        }
+                    }
+                    Err(err) => tracing::warn!(error = %err.message, "signature check failed"),
                 }
             },
         ));

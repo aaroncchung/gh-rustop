@@ -573,7 +573,10 @@ impl AppView {
             .child(kit::status_badge(letter, color, m));
         let view = cx.entity().downgrade();
         let revision = self.head_revision();
-        let history_menu = self.file_history_menu(revision, f.old_path.clone().unwrap_or_else(|| f.path.clone()), cx);
+        let committed_path = f.old_path.clone().unwrap_or_else(|| f.path.clone());
+        let in_head = !matches!(f.kind, ChangeKind::Added | ChangeKind::Untracked | ChangeKind::Conflicted);
+        let link = revision.filter(|_| in_head).map(|c| (c, committed_path.clone()));
+        let history_menu = self.file_history_menu(revision, committed_path, link, cx);
         row.context_menu(move |menu, window, cx| {
             let menu = if revision.is_some() { history_menu(menu, window, cx).separator() } else { menu };
             let p = path.to_string();

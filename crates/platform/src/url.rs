@@ -479,9 +479,31 @@ pub fn compare_url(owner: &str, repo: &str, base: &str, head_owner: Option<&str>
     format!("https://github.com/{owner}/{repo}/compare/{}...{head}?expand=1", encode_branch(base))
 }
 
+/// `https://github.com/<o>/<r>/blob/<commit>/<path>`, at `line` if given.
+pub fn permalink(owner: &str, repo: &str, commit: &str, path: &str, line: Option<u32>) -> String {
+    let path_part = path.split('/').map(percent_encode_component).collect::<Vec<_>>().join("/");
+    let mut url = format!("https://github.com/{owner}/{repo}/blob/{commit}/{path_part}");
+    if let Some(n) = line {
+        // GitHub shows these rendered, without line numbers, unless asked.
+        let ext = path.rsplit_once('.').map(|(_, e)| e.to_ascii_lowercase()).unwrap_or_default();
+        if matches!(ext.as_str(), "md" | "markdown" | "mdx" | "rst" | "adoc" | "asciidoc" | "org" | "textile" | "ipynb" | "svg") {
+            url.push_str("?plain=1");
+        }
+        url.push_str(&format!("#L{n}"));
+    }
+    url
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn permalinks_encode_the_path_and_show_source_lines() {
+        assert_eq!(permalink("o", "r", "abc", "src/a b#1.rs", None), "https://github.com/o/r/blob/abc/src/a%20b%231.rs");
+        assert_eq!(permalink("o", "r", "abc", "src/main.rs", Some(7)), "https://github.com/o/r/blob/abc/src/main.rs#L7");
+        assert_eq!(permalink("o", "r", "abc", "docs/README.MD", Some(7)), "https://github.com/o/r/blob/abc/docs/README.MD?plain=1#L7");
+    }
 
     #[cfg(unix)]
     #[test]

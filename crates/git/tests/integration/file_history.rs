@@ -39,6 +39,14 @@ async fn file_history_follows_renames_and_blames_only_the_requested_snapshot() {
     assert_eq!(lines[1].text, "\tchanged");
     assert_eq!(lines[2].commit.id.to_string(), first);
     assert_eq!(lines[2].text, "three");
+
+    // Blame before a line's commit: the file as it was, under its name then.
+    assert!(lines[0].commit.previous.is_none(), "the first commit added the file");
+    assert_eq!(lines[1].line, 2);
+    let (revision, path) = lines[1].commit.previous.clone().unwrap();
+    assert_eq!((revision.to_string(), path.as_str()), (f.git(&["rev-parse", &format!("{last}~1")]).await.trim().to_string(), name));
+    let FileResult::Blame { lines, .. } = FileQuery::Blame { revision, path }.read(&f.runner, f.wd()).await.unwrap() else { panic!() };
+    assert_eq!((lines[1].text.as_str(), lines[1].commit.id.to_string()), ("\ttwo", first));
 }
 
 #[tokio::test]

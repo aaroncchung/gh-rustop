@@ -528,7 +528,7 @@ fn graph_follows_options_and_ref_changes() {
     let rows = |s: &AppState| graph(s).map(|g| (0..g.rows).filter_map(|i| g.row(i).map(|(c, r)| c.summary(r).to_string())).collect::<Vec<_>>());
     let has_label = |s: &AppState, name: &str| graph(s).is_some_and(|g| g.labels.by_commit.values().flatten().any(|l| l.name == name));
 
-    e.ctrl.send(Action::LoadGraph);
+    e.ctrl.send(Action::LoadGraph(None));
     e.wait("graph", |s| graph(s).is_some_and(|g| g.done));
     let s = e.ctrl.snapshot();
     let mut all = rows(&s).unwrap();
@@ -569,8 +569,64 @@ fn graph_follows_options_and_ref_changes() {
     e.git(&["commit", "-q", "-m", "later work"]);
     e.ctrl.send(Action::WindowFocus(true));
     e.wait("stale", |s| s.repo.as_ref().is_some_and(|r| r.graph_wanted()));
-    e.ctrl.send(Action::LoadGraph);
+    e.ctrl.send(Action::LoadGraph(None));
     e.wait("rebuilt", |s| rows(s).is_some_and(|r| r.iter().any(|x| x == "later work")));
+}
+
+/// `n` commits on main, `c1` first, plus whatever `extra` adds to the stream.
+fn import_commits(e: &Env, n: usize) {
+    let mut script = String::new();
+    for i in 1..=n {
+        script.push_str(&format!("commit refs/heads/main\nmark :{i}\ncommitter T <t@e> {} +0000\ndata <<E\nc{i}\nE\n", 1_600_000_000 + i));
+        if i > 1 {
+            script.push_str(&format!("from :{}\n", i - 1));
+        }
+        script.push('\n');
+    }
+    std::fs::write(e.repo.join(".git/import"), script).unwrap();
+    let input = std::fs::File::open(e.repo.join(".git/import")).unwrap();
+    let ok = std::process::Command::new("git").current_dir(&e.repo).args(["fast-import", "--quiet", "--force"]).stdin(input).status().unwrap().success();
+    assert!(ok);
+    e.git(&["reset", "-q", "--hard", "main"]);
+}
+
+#[test]
+fn a_rebuilt_graph_reaches_the_commit_on_screen_and_keeps_its_search() {
+    let e = setup(Settings::default());
+    import_commits(&e, 1200);
+    e.open();
+    let graph = |s: &AppState| s.repo.as_ref().and_then(|r| r.graph.clone());
+    e.ctrl.send(Action::LoadGraph(None));
+    e.wait("graph", |s| graph(s).is_some());
+    assert_eq!(graph(&e.ctrl.snapshot()).unwrap().rows, 500, "only what's scrolled to is laid out");
+    e.ctrl.send(Action::LoadGraphMore);
+    e.wait("more", |s| graph(s).is_some_and(|g| g.rows == 1000));
+    let anchor = graph(&e.ctrl.snapshot()).unwrap().row(900).unwrap().1.id;
+
+    // The search covers rows that aren't laid out, and no others match.
+    e.ctrl.send(Action::SearchGraph("c12".into()));
+    e.wait("searched", |s| graph(s).and_then(|g| g.search).is_some_and(|s| s.done));
+    let g = graph(&e.ctrl.snapshot()).unwrap();
+    let hits = g.search.clone().unwrap().results;
+    assert_eq!(hits.len(), 1 + 10 + 1); // c12, c120..c129, c1200
+    let shown: Vec<String> =
+        (0..g.rows).filter_map(|i| g.row(i)).filter(|(_, r)| hits.contains(r.walk_index as usize)).map(|(c, r)| c.summary(r).to_string()).collect();
+    assert_eq!(shown, ["c1200"]);
+    assert!(hits.find_from(g.rows, |id| g.find(id).is_none()).is_some());
+
+    e.git(&["commit", "-q", "--allow-empty", "-m", "c12 again"]);
+    e.ctrl.send(Action::WindowFocus(true));
+    e.wait("stale", |s| s.repo.as_ref().is_some_and(|r| r.graph_wanted()));
+    e.ctrl.send(Action::LoadGraph(Some(anchor)));
+    e.wait("rebuilt and searched again", |s| {
+        graph(s).is_some_and(|new| new.generation != g.generation && new.search.is_some_and(|s| s.done && s.results.len() == hits.len() + 1))
+    });
+    let g = graph(&e.ctrl.snapshot()).unwrap();
+    assert_eq!(g.find(&anchor), Some(901));
+    assert!(g.rows > 901);
+
+    e.ctrl.send(Action::SearchGraph(" ".into()));
+    e.wait("search ended", |s| graph(s).is_some_and(|g| g.search.is_none()));
 }
 
 // ------------------------------------------------------------------
@@ -3500,12 +3556,12 @@ fn filtered_graph_does_not_rebuild_on_unchanged_refs_refresh() {
     e.git(&["tag", "v1"]);
     e.open();
     e.ctrl.send(Action::SetGraphOptions(GraphOptions { remotes: true, tags: false, current_only: false }));
-    e.ctrl.send(Action::LoadGraph);
+    e.ctrl.send(Action::LoadGraph(None));
     e.wait("filtered graph loaded", |s| s.repo.as_ref().and_then(|r| r.graph.as_ref()).is_some_and(|g| !g.options.tags && !g.stale && g.rows > 0));
     let gen_before = e.ctrl.snapshot().repo.as_ref().unwrap().graph.as_ref().unwrap().generation;
     // Force a full refresh without changing any wanted ref.
     e.refresh();
-    e.ctrl.send(Action::LoadGraph);
+    e.ctrl.send(Action::LoadGraph(None));
     e.idle();
     let g = e.ctrl.snapshot().repo.as_ref().unwrap().graph.as_ref().unwrap().clone();
     assert!(!g.stale, "filtered graph must not be marked stale by filtered-out tags");

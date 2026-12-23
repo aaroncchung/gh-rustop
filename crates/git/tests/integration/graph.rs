@@ -23,7 +23,7 @@ async fn graph_lays_out_every_branch() {
     f.write("d.txt", "d\n");
     let side = f.commit_all("side work").await;
 
-    let walk = GraphWalk::start(&f.paths, vec![id(&merge), id(&side), id(&feature)]).unwrap();
+    let walk = GraphWalk::start(&f.paths, vec![id(&merge), id(&side), id(&feature)], Default::default()).unwrap();
     let (chunk, done) = walk.next_chunk(0).unwrap();
     let chunk = chunk.unwrap();
     assert!(done);
@@ -74,7 +74,7 @@ async fn graph_chunks_carry_lanes_across() {
     f.git_stdin(&["fast-import", "--quiet"], script.as_bytes()).await;
     let main = f.git(&["rev-parse", "main"]).await;
     let side = f.git(&["rev-parse", "side"]).await;
-    let walk = GraphWalk::start(&f.paths, vec![id(&main), id(&side)]).unwrap();
+    let walk = GraphWalk::start(&f.paths, vec![id(&main), id(&side)], Default::default()).unwrap();
     let (a, done) = walk.next_chunk(0).unwrap();
     let a = a.unwrap();
     assert_eq!(a.rows.len(), gh_rustop_git::graph::GRAPH_CHUNK);
@@ -108,7 +108,7 @@ async fn graph_skips_blob_and_tree_tags() {
     assert!(!labels.by_commit.contains_key(&id(&tree)), "tree tag should be skipped in ref_labels");
     assert!(labels.by_commit.contains_key(&id(&commit)));
 
-    let walk = GraphWalk::start(&f.paths, vec![id(&commit), id(&blob), id(&tree)]).unwrap();
+    let walk = GraphWalk::start(&f.paths, vec![id(&commit), id(&blob), id(&tree)], Default::default()).unwrap();
     let (chunk, done) = walk.next_chunk(0).unwrap();
     assert!(done);
     assert!(walk.error().is_none());

@@ -2,16 +2,19 @@
 //! with ref and pull request labels on the rows, the refs on the side, and
 //! the selected commit below the graph.
 
+use std::collections::HashMap;
+
 use gh_rustop_state::gh::{CheckState, PullRequest};
 use gh_rustop_state::git::ObjectId;
-use gh_rustop_state::git::graph::{GraphChunk, SegKind};
+use gh_rustop_state::git::graph::{GraphChunk, LOOKAHEAD, SegKind};
 use gh_rustop_state::git::refs::{Branch, RefLabel, RefLabelKind, Tag};
-use gh_rustop_state::{Action, GraphOptions, RepoState};
+use gh_rustop_state::{Action, AppState, GraphOptions, GraphState, RepoState};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
+use gpui_component::input::Input;
 use gpui_component::menu::ContextMenuExt;
 use gpui_component::resizable::{resizable_panel, v_resizable};
-use gpui_component::{ActiveTheme, h_flex, v_flex};
+use gpui_component::{ActiveTheme, Disableable, Sizable, h_flex, v_flex};
 
 use crate::app_view::AppView;
 use crate::history::{commit_menu_actions, commit_menu_links};
@@ -153,6 +156,13 @@ fn side_item(r: &RepoState, mut i: usize) -> Option<SideItem<'_>> {
         i -= n + 1;
     }
     None
+}
+
+/// The row at or after `top` whose commit is in both graphs, else the
+/// nearest one before it: its place in `old` and in `new`.
+fn same_commit(old: &GraphState, new: &GraphState, top: usize) -> Option<(usize, usize)> {
+    let rows: HashMap<ObjectId, usize> = new.chunks.iter().flat_map(|c| c.rows.iter().enumerate().map(|(i, r)| (r.id, c.start + i))).collect();
+    (top..old.rows).chain((0..top.min(old.rows)).rev()).find_map(|i| Some((i, *rows.get(&old.row(i)?.1.id)?)))
 }
 
 fn parse_oid(s: &str) -> Option<ObjectId> {
@@ -327,6 +337,55 @@ impl AppView {
         }
     }
 
+    /// Selects the next commit the search found, or the previous one. The
+    /// next one may need more rows laid out; after the last comes the first.
+    pub(crate) fn step_graph_match(&mut self, forward: bool, cx: &mut Context<Self>) {
+        let Some(r) = self.repo() else { return };
+        let Some(g) = r.graph.as_ref() else { return };
+        let Some(found) = g.search.as_ref().map(|s| &s.results) else { return };
+        let is_match = |i: &usize| g.row(*i).is_some_and(|(_, row)| found.contains(row.walk_index as usize));
+        let cur = r.history.as_ref().and_then(|h| h.selected).and_then(|s| g.find(&s));
+        let id_at = |i: usize| g.row(i).map(|(_, row)| row.id);
+        let target = if forward {
+            (cur.map_or(0, |i| i + 1)..g.rows)
+                .find(is_match)
+                .and_then(id_at)
+                .or_else(|| found.find_from(g.rows.saturating_sub(LOOKAHEAD), |id| g.find(id).is_none()))
+                .or_else(|| (0..g.rows).find(is_match).and_then(id_at))
+        } else {
+            (0..cur.unwrap_or(0)).rev().find(is_match).and_then(id_at)
+        };
+        if let Some(id) = target {
+            self.graph_jump_to(id, cx);
+        }
+    }
+
+    /// The first row on screen; None at the very top.
+    fn graph_top_row(&self) -> Option<usize> {
+        let scrolled = -self.graph_scroll.0.borrow().base_handle.offset().y;
+        let row = self.metrics().row;
+        (scrolled >= row).then(|| (scrolled / row) as usize)
+    }
+
+    /// Keeps the commits on screen where they are when a rebuilt graph
+    /// replaces `old`'s. At the very top it stays there, showing what's new.
+    pub(crate) fn keep_graph_scroll(&self, old: &AppState) {
+        fn graph(s: &AppState) -> Option<(i64, &GraphState)> {
+            let r = s.repo.as_deref()?;
+            Some((r.id, r.graph.as_ref()?))
+        }
+        let (Some((old_repo, old)), Some((repo, new))) = (graph(old), graph(&self.state)) else { return };
+        if old_repo != repo || old.generation == new.generation {
+            return;
+        }
+        let Some(top) = self.graph_top_row() else { return };
+        let Some((was, now)) = same_commit(old, new, top) else { return };
+        let handle = self.graph_scroll.0.borrow().base_handle.clone();
+        let mut offset = handle.offset();
+        offset.y -= self.metrics().row * (now as f32 - was as f32);
+        handle.set_offset(offset);
+    }
+
     /// Arrow keys, Home and End in the graph (End goes to the last row laid
     /// out so far).
     pub fn move_graph_selection(&mut self, delta: i64) {
@@ -355,7 +414,8 @@ impl AppView {
         let Some(r) = self.repo() else { return div().into_any_element() };
         // The graph and its commit detail stay visible when the sidebar is hidden.
         if r.graph_wanted() {
-            self.send(Action::LoadGraph);
+            let top = self.graph_top_row().and_then(|i| Some(r.graph.as_ref()?.row(i)?.1.id));
+            self.send(Action::LoadGraph(top));
         }
         if r.history.is_none() && r.format_problem.is_none() && r.head.as_ref().and_then(|h| h.oid()).is_some() {
             self.send(Action::LoadHistoryPage(0));
@@ -375,6 +435,14 @@ impl AppView {
         let narrow = window.viewport_size().width < px(NARROW_W);
         let count = if updating && rows == 0 { 0 } else { rows + usize::from(more) };
         let summary = format!("{rows}{} commit{}", if more { "+" } else { "" }, if rows == 1 && !more { "" } else { "s" });
+        let found = g.search.as_ref().map(|s| match (s.results.len(), s.done) {
+            (0, false) => "Searching…".to_string(),
+            (0, true) => "No matches".to_string(),
+            (1, true) => "1 match".to_string(),
+            (n, true) => format!("{n} matches"),
+            (n, false) => format!("{n}+ matches"),
+        });
+        let no_match = g.search.as_ref().is_some_and(|s| s.results.is_empty());
         let header = h_flex()
             .flex_none()
             .w_full()
@@ -388,6 +456,26 @@ impl AppView {
             .child(div().flex_none().child(summary))
             .when(updating, |el| el.child(div().flex_none().text_color(p.faint).child("Updating…")))
             .child(div().flex_1())
+            .when_some(found, |el, found| {
+                el.child(div().flex_none().child(found))
+                    .child(
+                        kit::icon_button("graph-prev-match", Ico::ArrowUp, self.tip("Previous match"))
+                            .disabled(no_match)
+                            .on_click(cx.listener(|this, _, _, cx| this.step_graph_match(false, cx))),
+                    )
+                    .child(
+                        kit::icon_button("graph-next-match", Ico::ArrowDown, self.tip("Next match (Enter)"))
+                            .disabled(no_match)
+                            .on_click(cx.listener(|this, _, _, cx| this.step_graph_match(true, cx))),
+                    )
+            })
+            .child(
+                div()
+                    .flex_initial()
+                    .w(px(240.))
+                    .min_w(px(100.))
+                    .child(Input::new(&self.graph_search).small().cleanable(true).prefix(icon(Ico::Search).size(px(13.)).text_color(p.faint))),
+            )
             .when_some(head, |el, h| {
                 el.child(
                     kit::icon_button("graph-head", Ico::GitCommit, self.tip("Go to HEAD"))
@@ -405,13 +493,15 @@ impl AppView {
             .id("graph-list-wrap")
             .key_context(CTX_LIST)
             .track_focus(&self.list_focus)
-            .size_full()
+            .flex_1()
+            .min_h_0()
             .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, _| this.list_focus.focus(window)))
-            .child(header)
             .child(if count == 0 { kit::empty_state(Ico::GitFork, "No commits yet", None, p, m).into_any_element() } else { list.into_any_element() });
         let detail = self.render_commit_detail(false, window, cx);
         v_resizable("graph-split")
-            .child(resizable_panel().child(list_wrap))
+            // The header is outside the list's key context: Space, Home and
+            // the arrows belong to its search field there.
+            .child(resizable_panel().child(v_flex().size_full().child(header).child(list_wrap)))
             .child(
                 resizable_panel().size(px(300.)).size_range(px(120.)..px(900.)).child(v_flex().size_full().border_t_1().border_color(p.border).child(detail)),
             )
@@ -504,6 +594,8 @@ impl AppView {
         let author = g.walk.author(row.author).map(|a| a.name.clone()).unwrap_or_default();
         let summary = chunk.summary(&row).to_string();
         let merge = row.parent_count > 1;
+        let dim = g.search.as_ref().is_some_and(|s| !s.results.contains(row.walk_index as usize));
+        let faded = |el: Div| el.when(dim, |el| el.opacity(0.35));
         let fill = if selected { p.sel } else { p.s0 };
         let idx = i - chunk.start;
         let graph = canvas(|_, _, _| {}, move |bounds, _, window, _| paint_row(bounds, &chunk, idx, head, fill, p, window)).flex_none().w(graph_w).h_full();
@@ -547,10 +639,10 @@ impl AppView {
                 this.send(Action::SelectCommit(Some(oid)));
             }))
             .child(graph)
-            .child(middle)
-            .when(!narrow, |el| el.child(div().flex_none().w(px(120.)).truncate().text_size(m.small).text_color(p.muted).child(author)))
-            .child(div().flex_none().w(px(76.)).truncate().text_size(m.caption).text_color(p.faint).child(util::relative_time(row.time)))
-            .child(div().flex_none().w(px(56.)).font_family(mono).text_size(m.caption).text_color(p.faint).child(util::short(&hex).to_string()))
+            .child(faded(middle))
+            .when(!narrow, |el| el.child(faded(div().flex_none().w(px(120.)).truncate().text_size(m.small).text_color(p.muted).child(author))))
+            .child(faded(div().flex_none().w(px(76.)).truncate().text_size(m.caption).text_color(p.faint).child(util::relative_time(row.time))))
+            .child(faded(div().flex_none().w(px(56.)).font_family(mono).text_size(m.caption).text_color(p.faint).child(util::short(&hex).to_string())))
             .context_menu(move |menu, _, _| commit_menu_links(commit_menu_actions(menu, &view, &hex), &view, &hex, is_github))
             .into_any_element()
     }
