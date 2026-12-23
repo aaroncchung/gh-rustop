@@ -984,6 +984,22 @@ impl AppView {
                 .bg(hsla(0., 0., 0., if p.dark { 0.5 } else { 0.3 }))
                 .occlude()
                 .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.close_modal(window, cx)))
+                // Context menus open wherever a right-click lands, covered or
+                // not. Painted first, this handles one after the dialog has,
+                // and keeps it from the rows underneath.
+                .child(
+                    canvas(
+                        |_, _, _| {},
+                        |_, _, window, _| {
+                            window.on_mouse_event(|ev: &MouseDownEvent, phase, _, cx| {
+                                if phase.bubble() && ev.button == MouseButton::Right {
+                                    cx.stop_propagation();
+                                }
+                            });
+                        },
+                    )
+                    .absolute(),
+                )
                 .child(
                     v_flex()
                         .id("modal")

@@ -3289,7 +3289,7 @@ dependencies = [
 [[package]]
 name = "gpui"
 version = "0.2.2"
-source = "git+https://github.com/aaroncchung/gpui-patched?rev=7022c59#7022c59f1e58e740053f28be926c9120742aadcc"
+source = "git+https://github.com/aaroncchung/gpui-patched?rev=c25c233#c25c23301a971e0da3865907e3f1e03bcb7ac9e0"
 dependencies = [
  "anyhow",
  "as-raw-xcb-connection",
@@ -3384,7 +3384,7 @@ dependencies = [
 [[package]]
 name = "gpui-component"
 version = "0.5.1"
-source = "git+https://github.com/aaroncchung/gpui-patched?rev=7022c59#7022c59f1e58e740053f28be926c9120742aadcc"
+source = "git+https://github.com/aaroncchung/gpui-patched?rev=c25c233#c25c23301a971e0da3865907e3f1e03bcb7ac9e0"
 dependencies = [
  "aho-corasick",
  "anyhow",

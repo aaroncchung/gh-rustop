@@ -162,8 +162,11 @@ pub enum Action {
     },
 
     // ------------------------------------------------------------ graph
-    LoadGraph,
+    /// Builds the graph, or rebuilds an outdated one at least as far as the
+    /// commit given (the top one on screen), so the view can stay in place.
+    LoadGraph(Option<ObjectId>),
     LoadGraphMore,
+    SearchGraph(String),
     SetGraphOptions(crate::model::GraphOptions),
     CreateBranchFrom {
         name: String,

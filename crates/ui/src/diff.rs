@@ -6,16 +6,18 @@ use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::Arc;
 
+use gh_rustop_state::git::ObjectId;
 use gh_rustop_state::git::diff::{DiffContent, DiffText, FileDiff, LineKind, word_diff};
 use gh_rustop_state::{FileSel, ImagePair, LoadedDiff, Tab, diff_lines_fingerprint};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::button::Button;
-use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
+use gpui_component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_component::{ActiveTheme, Disableable, Selectable, Sizable, h_flex, v_flex};
 
 use crate::app_view::{AppView, on_menu};
 use crate::diff_row::{DiffCell, DiffRow, Gutter, Highlights};
+use crate::history::file_menu_links;
 use crate::keymap::{CTX_DIFF, DiffNextLine, DiffPrevLine, DiffToggleHunk, DiffToggleLine, FocusFileList};
 use crate::kit::{self, Ico};
 use crate::util;
@@ -265,6 +267,19 @@ pub fn step_cursor(order: &[usize], cur: Option<usize>, forward: bool) -> Option
     Some(if forward { order[(k + 1).min(order.len() - 1)] } else { order[k.saturating_sub(1)] })
 }
 
+/// Which side of a diff a line can be linked to on GitHub, and its number
+/// there: `true` for the old side. The new side of an uncommitted diff isn't
+/// on GitHub, so only its old lines count.
+fn linkable_line(kind: LineKind, old_no: Option<u32>, new_no: Option<u32>, uncommitted: bool) -> Option<(bool, u32)> {
+    match kind {
+        LineKind::HunkHeader => None,
+        LineKind::Delete => old_no.map(|n| (true, n)),
+        LineKind::Context if uncommitted => old_no.map(|n| (true, n)),
+        LineKind::Add if uncommitted => None,
+        LineKind::Context | LineKind::Add => new_no.map(|n| (false, n)),
+    }
+}
+
 /// Whether an image of this size (and frame count, for animated GIFs) is
 /// decoded for the preview (R-115). Unknown sizes are left to the decoder.
 pub fn preview_fits(dims: Option<(u64, u64)>, frames: u64) -> bool {
@@ -477,6 +492,40 @@ impl AppView {
         }
         let text = ld.diff.text()?.clone();
         Some((ld, text))
+    }
+
+    /// The commit, path and line number to link to for the diff line at `pos`.
+    fn link_at(&self, src: DiffSource, pos: Point<Pixels>) -> Option<(ObjectId, String, u32)> {
+        let ld = self.diff_for(src)?;
+        let text = ld.diff.text()?;
+        let (bounds, offset, width) = {
+            let s = self.diff_scroll.0.borrow();
+            let size = s.last_item_size?;
+            (s.base_handle.bounds(), s.base_handle.offset(), size.item.width.max(size.contents.width))
+        };
+        if !bounds.contains(&pos) || !self.diff_cache.is_for(&ld.diff) {
+            return None;
+        }
+        let at = pos - bounds.origin - offset;
+        let row = (at.y / self.metrics().diff_row) as usize;
+        let i = if self.diff_split {
+            let (old, new) = *self.diff_cache.split.get(row)?;
+            if at.x < width / 2. { old? } else { new? }
+        } else {
+            row
+        };
+        let l = text.lines.get(i)?;
+        let (old_side, line) = linkable_line(l.kind, l.old_no, l.new_no, src == DiffSource::Changes)?;
+        let old_path = || ld.old_path.clone().unwrap_or_else(|| ld.path.clone());
+        match src {
+            DiffSource::Changes => Some((self.head_revision()?, old_path(), line)),
+            DiffSource::History => {
+                let info = &self.repo()?.history.as_ref()?.detail.as_ref()?.info;
+                let commit = if old_side { info.parents.first()? } else { &info.id };
+                Some((ObjectId::from_hex(commit.as_bytes()).ok()?, if old_side { old_path() } else { ld.path.clone() }, line))
+            }
+            DiffSource::Stash => None,
+        }
     }
 
     /// The keyboard cursor's line, while it belongs to the diff on screen.
@@ -798,6 +847,10 @@ impl AppView {
                 }),
             )
             .child(list);
+        let view = cx.entity().downgrade();
+        if src == DiffSource::History {
+            return el.context_menu(move |menu, window, cx| line_menu_links(menu, &view, src, window, cx)).into_any_element();
+        }
         if !selectable {
             return el.into_any_element();
         }
@@ -813,16 +866,17 @@ impl AppView {
                 this.list_focus.focus(window);
                 cx.notify();
             }));
-        let view = cx.entity().downgrade();
         let path = ld.path.clone();
-        el.context_menu(move |menu, _window, _cx| {
+        el.context_menu(move |menu, window, cx| {
             let (p0, p1, p2) = (path.clone(), path.clone(), path.clone());
-            menu.item(PopupMenuItem::new("Stash selected lines…").on_click(on_menu(&view, move |v, w, cx| v.request_stash_selected(Some(p0.clone()), w, cx))))
+            let menu = menu
+                .item(PopupMenuItem::new("Stash selected lines…").on_click(on_menu(&view, move |v, w, cx| v.request_stash_selected(Some(p0.clone()), w, cx))))
                 .item(PopupMenuItem::new("Discard selected lines…").on_click(on_menu(&view, move |v, w, cx| v.request_discard_lines(p1.clone(), w, cx))))
                 .item(
                     PopupMenuItem::new("Open in editor")
                         .on_click(on_menu(&view, move |v, _, _| v.send(gh_rustop_state::Action::OpenInEditor(Some(p2.clone()))))),
-                )
+                );
+            line_menu_links(menu, &view, src, window, cx)
         })
         .into_any_element()
     }
@@ -1023,11 +1077,21 @@ impl AppView {
     }
 }
 
+/// Links to the diff line right-clicked, when it's in a commit on GitHub.
+fn line_menu_links(menu: PopupMenu, view: &WeakEntity<AppView>, src: DiffSource, window: &Window, cx: &App) -> PopupMenu {
+    let pos = window.mouse_position();
+    match view.read_with(cx, |v, _| v.link_at(src, pos)) {
+        Ok(Some((commit, path, line))) => file_menu_links(menu, view, commit, &path, Some(line), cx),
+        _ => menu,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     // Not `super::*`: gpui's `test` attribute would shadow the built-in one.
     use super::{
-        DiffCache, DragPoint, MAX_PREVIEW_PIXELS, Side, drag_lines, expand_tabs, gif_frame_count, preview_fits, remap, split_change_order, step_cursor,
+        DiffCache, DragPoint, MAX_PREVIEW_PIXELS, Side, drag_lines, expand_tabs, gif_frame_count, linkable_line, preview_fits, remap, split_change_order,
+        step_cursor,
     };
     use gh_rustop_state::git::diff::{DiffContent, FileDiff, RawStatus, parse_hunks};
     use std::sync::Arc;
@@ -1078,6 +1142,15 @@ mod tests {
         assert_eq!(drag_lines(None, p(1, Side::Unified), p(5, Side::Unified), kind), vec![2, 3, 4, 5]);
         // Rows past the end are ignored.
         assert_eq!(drag_lines(Some(&c.split), p(4, Side::Old), p(99, Side::Old), kind), vec![4]);
+    }
+
+    #[::core::prelude::v1::test]
+    fn links_only_to_lines_that_are_in_a_commit() {
+        let t = file_diff(PATCH).text().unwrap().clone();
+        let link = |i: usize, uncommitted| linkable_line(t.lines[i].kind, t.lines[i].old_no, t.lines[i].new_no, uncommitted);
+        // Lines: 0 @@, 1 ctx, 2 -a, 5 +A, 7 ctx (5 before, 4 after).
+        assert_eq!([0, 1, 2, 5, 7].map(|i| link(i, false)), [None, Some((false, 1)), Some((true, 2)), Some((false, 2)), Some((false, 4))]);
+        assert_eq!([0, 1, 2, 5, 7].map(|i| link(i, true)), [None, Some((true, 1)), Some((true, 2)), None, Some((true, 5))]);
     }
 
     // R-123: the keyboard cursor walks changed lines in on-screen order.

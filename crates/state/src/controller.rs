@@ -225,6 +225,8 @@ impl Controller {
                 history_diff_task: None,
                 stash_task: None,
                 file_read_task: None,
+                signature_task: None,
+                graph_search_cancel: None,
                 search_task: None,
                 search_cancel: None,
                 walk_all_cancel: None,
@@ -421,6 +423,9 @@ pub(crate) struct Engine {
     /// Reads the open stash's files or one file's diff.
     pub stash_task: Option<AbortHandle>,
     pub file_read_task: Option<AbortHandle>,
+    pub signature_task: Option<AbortHandle>,
+    /// Stops the graph search, and tells its results from another's.
+    pub graph_search_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     pub search_task: Option<AbortHandle>,
     pub search_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// Stops a running full history walk (R-140).
@@ -1046,8 +1051,9 @@ impl Engine {
                 self.select_tab(Tab::History);
                 self.select_commit_at(Some(id), Some(path));
             }
-            LoadGraph => self.load_graph(),
+            LoadGraph(anchor) => self.load_graph(anchor),
             LoadGraphMore => self.load_graph_more(),
+            SearchGraph(q) => self.search_graph(q),
             SetGraphOptions(o) => self.set_graph_options(o),
             CreateBranchFrom { name, oid, checkout } => self.create_branch_from(name, oid, checkout),
             CreateTag { name, oid } => self.create_tag(name, oid),
@@ -1657,6 +1663,50 @@ mod tests {
                 .is_ok()
         );
         rx.await.expect("engine ran the closure")
+    }
+
+    #[tokio::test]
+    async fn refs_that_change_during_a_graph_build_leave_it_stale() {
+        use crate::repos::RefsSnapshot;
+        use gh_rustop_git::refs::{self, RefLabel, RefLabelKind};
+
+        let (home, dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        for args in
+            [&["init", "-q", "-b", "main"][..], &["-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "first"]]
+        {
+            assert!(std::process::Command::new("git").current_dir(dir.path()).args(args).status().unwrap().success());
+        }
+        let paths = gh_rustop_git::repo::discover(dir.path()).unwrap();
+        let ctrl = controller(home.path());
+        let snapshot = {
+            let paths = paths.clone();
+            move || {
+                let r = refs::read_all(&paths).unwrap();
+                RefsSnapshot { head: r.head, branches: r.branches, tags: r.tags, remotes: r.remotes, labels: r.labels }
+            }
+        };
+        on_engine(&ctrl, move |e| {
+            e.state.selected = Some(1);
+            e.state.repo = Some(Box::new(RepoState::new(1, paths, "repo".into())));
+            e.apply_refs(snapshot(), Vec::new());
+            e.load_graph(None);
+            // The build finishes after this, and never sees the new branch.
+            let mut late = snapshot();
+            late.labels.by_commit.values_mut().next().unwrap().push(RefLabel { name: "late".into(), kind: RefLabelKind::Local });
+            e.apply_refs(late, Vec::new());
+        })
+        .await;
+        for stale in [true, false] {
+            let built = async {
+                while on_engine(&ctrl, |e| e.repo().unwrap().graph_build.is_some()).await {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), built).await.unwrap();
+            assert_eq!(on_engine(&ctrl, |e| e.repo().unwrap().graph.as_ref().unwrap().stale).await, stale);
+            // Nothing changes during the next build.
+            on_engine(&ctrl, |e| e.load_graph(None)).await;
+        }
     }
 
     // R-159: an answer reaches only the prompt it was given for, and only
