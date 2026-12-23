@@ -338,11 +338,13 @@ impl AppView {
     }
 
     /// Selects the next commit the search found, or the previous one. The
-    /// next one may need more rows laid out; after the last comes the first.
+    /// next one may need more rows laid out; after the last comes the first,
+    /// once the search is done.
     pub(crate) fn step_graph_match(&mut self, forward: bool, cx: &mut Context<Self>) {
         let Some(r) = self.repo() else { return };
         let Some(g) = r.graph.as_ref() else { return };
-        let Some(found) = g.search.as_ref().map(|s| &s.results) else { return };
+        let Some(search) = g.search.as_ref() else { return };
+        let found = &search.results;
         let is_match = |i: &usize| g.row(*i).is_some_and(|(_, row)| found.contains(row.walk_index as usize));
         let cur = r.history.as_ref().and_then(|h| h.selected).and_then(|s| g.find(&s));
         let id_at = |i: usize| g.row(i).map(|(_, row)| row.id);
@@ -351,7 +353,7 @@ impl AppView {
                 .find(is_match)
                 .and_then(id_at)
                 .or_else(|| found.find_from(g.rows.saturating_sub(LOOKAHEAD), |id| g.find(id).is_none()))
-                .or_else(|| (0..g.rows).find(is_match).and_then(id_at))
+                .or_else(|| (0..g.rows).find(|i| search.done && is_match(i)).and_then(id_at))
         } else {
             (0..cur.unwrap_or(0)).rev().find(is_match).and_then(id_at)
         };
@@ -477,10 +479,10 @@ impl AppView {
                     .child(Input::new(&self.graph_search).small().cleanable(true).prefix(icon(Ico::Search).size(px(13.)).text_color(p.faint))),
             )
             .when_some(head, |el, h| {
-                el.child(
-                    kit::icon_button("graph-head", Ico::GitCommit, self.tip("Go to HEAD"))
-                        .on_click(cx.listener(move |this, _, _, cx| this.graph_jump_to(h, cx))),
-                )
+                el.child(kit::icon_button("graph-head", Ico::GitCommit, self.tip("Go to HEAD")).on_click(cx.listener(move |this, _, window, cx| {
+                    this.list_focus.focus(window);
+                    this.graph_jump_to(h, cx);
+                })))
             });
         let list = uniform_list(
             "graph-list",

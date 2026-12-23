@@ -7,7 +7,7 @@ use gh_rustop_state::Action;
 use gh_rustop_state::git::ObjectId;
 use gh_rustop_state::git::diff::{RawEntry, RawStatus};
 use gh_rustop_state::git::history::{PAGE_SIZE, SignatureCheck, SignatureStatus};
-use gh_rustop_state::git::refs::RefLabelKind;
+use gh_rustop_state::git::refs::{Branch, RefLabelKind};
 use gh_rustop_state::platform::url;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -343,12 +343,17 @@ impl AppView {
         Some(format!("https://github.com/{owner}/{repo}/commit/{oid}"))
     }
 
-    /// Whether `commit` is known to be missing from its branch's upstream.
+    /// Whether `commit` is missing from its branch's upstream, or from every
+    /// remote branch when there is no upstream.
     fn is_unpushed(&self, commit: ObjectId) -> bool {
         let Some(r) = self.repo() else { return false };
-        r.history.as_ref().is_some_and(|h| h.unpushed.contains(&commit))
-            // History may not have loaded yet.
-            || (self.head_revision() == Some(commit) && r.current_branch_info().is_some_and(|b| b.ahead > 0))
+        if r.history.as_ref().is_some_and(|h| h.unpushed.contains(&commit) || h.unpublished.contains(&commit)) {
+            return true;
+        }
+        // History may not have loaded yet: go by the branches' tips.
+        let Some(b) = r.current_branch_info().filter(|_| self.head_revision() == Some(commit)) else { return false };
+        let pushed = |x: &Branch| x.oid == b.oid && (x.is_remote || (x.upstream.is_some() && x.ahead == 0));
+        b.ahead > 0 || (r.history.is_none() && b.upstream.is_none() && !r.branches.iter().any(pushed))
     }
 
     /// "Signed", and what Git made of the signature once it has checked it.

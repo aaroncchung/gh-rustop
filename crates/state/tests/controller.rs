@@ -2912,6 +2912,22 @@ fn repeated_searches_do_not_duplicate_results() {
     assert_eq!(unique.len(), 11);
 }
 
+#[test]
+fn commits_on_no_remote_branch_are_unpublished_until_there_is_an_upstream() {
+    let e = setup(Settings::default());
+    e.git(&["remote", "add", "origin", "https://example.invalid/x.git"]);
+    e.git(&["update-ref", "refs/remotes/origin/main", "HEAD"]);
+    e.git(&["switch", "-qc", "topic"]);
+    e.git(&["commit", "-q", "--allow-empty", "-m", "local"]);
+    let head = gh_rustop_git::ObjectId::from_hex(e.git(&["rev-parse", "HEAD"]).trim().as_bytes()).unwrap();
+    e.open();
+    e.ctrl.send(Action::SelectTab(Tab::History));
+    e.wait("unpublished", |s| history_of(s).is_some_and(|h| h.unpublished.iter().eq([&head]) && h.unpushed.is_empty()));
+    e.git(&["update-ref", "refs/remotes/origin/topic", "HEAD~1"]);
+    e.git(&["branch", "-q", "--set-upstream-to=origin/topic"]);
+    e.wait("unpushed", |s| history_of(s).is_some_and(|h| h.unpushed.iter().eq([&head]) && h.unpublished.is_empty()));
+}
+
 // R-118 / R-140: a full walk completes, and page loads still answer while
 // it runs.
 #[test]

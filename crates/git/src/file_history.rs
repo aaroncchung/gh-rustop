@@ -29,8 +29,9 @@ pub struct FileCommit {
     pub time: i64,
     pub summary: String,
     pub path: String,
-    /// Blame only: the commit before this one that has the file, and its
-    /// path there. None when this commit added the file.
+    /// The commit before this one that has the file, and its path there. In
+    /// blame, None when this commit added the file; in history, only set when
+    /// this commit deleted it.
     pub previous: Option<(ObjectId, String)>,
 }
 
@@ -66,7 +67,7 @@ impl FileQuery {
                         "-M",
                         "--name-status",
                         "-z",
-                        "--format=%x00%H%x00%an%x00%at%x00%s",
+                        "--format=%x00%H%x00%P%x00%an%x00%at%x00%s",
                     ])
                     .arg(format!("--max-count={}", limit.saturating_add(1)))
                     .arg(revision.to_string())
@@ -101,16 +102,21 @@ fn parse_log(output: &str, path: &str) -> Result<Vec<FileCommit>, GitError> {
             return Err(malformed());
         }
         let id = ObjectId::from_hex(fields.next().ok_or_else(malformed)?.as_bytes()).map_err(|_| malformed())?;
+        let parent = fields.next().ok_or_else(malformed)?.split(' ').next().and_then(|p| ObjectId::from_hex(p.as_bytes()).ok());
         let author = fields.next().ok_or_else(malformed)?.to_owned();
         let time = fields.next().ok_or_else(malformed)?.parse().map_err(|_| malformed())?;
         let summary = fields.next().ok_or_else(malformed)?.to_owned();
-        commits.push(FileCommit { id, author, time, summary, path: current.into(), previous: None });
+        let mut commit = FileCommit { id, author, time, summary, path: current.into(), previous: None };
         while let Some(status) = fields.next_if(|s| !s.is_empty()) {
             let old = fields.next().ok_or_else(malformed)?;
+            if status.trim_start() == "D" {
+                commit.previous = parent.map(|p| (p, old.to_owned()));
+            }
             if status.trim_start().starts_with(['R', 'C']) && fields.next().ok_or_else(malformed)? == current {
                 current = old;
             }
         }
+        commits.push(commit);
     }
     Ok(commits)
 }

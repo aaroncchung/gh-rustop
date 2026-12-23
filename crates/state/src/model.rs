@@ -201,7 +201,11 @@ pub struct HistoryState {
     /// A full walk (`End`, [`crate::Action::WalkAllHistory`]) is running.
     pub walking_all: bool,
     pub labels: Arc<RefLabels>,
+    /// Commits not on the branch's upstream (the ↑ marker, F3).
     pub unpushed: Arc<HashSet<ObjectId>>,
+    /// Without an upstream: commits not on any remote-tracking branch. The
+    /// list doesn't mark these.
+    pub unpublished: Arc<HashSet<ObjectId>>,
     pub search: Option<SearchState>,
     pub selected: Option<ObjectId>,
     pub detail: Option<CommitDetail>,

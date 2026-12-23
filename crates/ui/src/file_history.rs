@@ -30,7 +30,7 @@ impl AppView {
     pub fn open_file_history(&mut self, revision: ObjectId, path: String, blame: bool, window: &mut Window, cx: &mut Context<Self>) {
         let query = if blame { FileQuery::Blame { revision, path } } else { FileQuery::History { revision, path, limit: PAGE } };
         self.blame_back.clear();
-        self.blame_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        self.blame_scroll = UniformListScrollHandle::new();
         self.open_modal(Modal::File(query), window, cx);
     }
 
@@ -185,8 +185,14 @@ impl AppView {
                         let date = chrono::DateTime::from_timestamp(commit.time, 0).map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_default();
                         let hint = format!("{} · {} · {}\n{}\nOpen commit", commit.author, date, path, commit.summary);
                         let has_previous = commit.previous.is_some();
-                        // What a right-click links to: the line blamed, or the file at this commit.
-                        let link = if blame { (revision, shown.clone(), Some(i as u32 + 1)) } else { (id, path.clone(), None) };
+                        // What a right-click links to: the line blamed, or the file at this
+                        // commit (the one before, if this one deleted it).
+                        let link = if blame {
+                            (revision, shown.clone(), Some(i as u32 + 1))
+                        } else {
+                            let (id, path) = commit.previous.clone().unwrap_or_else(|| (id, path.clone()));
+                            (id, path, None)
+                        };
                         let view = cx.entity().downgrade();
                         kit::list_row(("file-revision", i), false, p, m)
                             .group("file-row")

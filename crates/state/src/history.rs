@@ -77,7 +77,8 @@ impl Engine {
                         done: false,
                         walking_all: false,
                         labels,
-                        unpushed: Arc::new(HashSet::new()),
+                        unpushed: Arc::default(),
+                        unpublished: Arc::default(),
                         search: None,
                         selected: None,
                         detail: None,
@@ -271,13 +272,20 @@ impl Engine {
         let Some(head) = r.head.as_ref().and_then(|h| h.oid()).and_then(oid) else { return };
         let upstream =
             r.current_branch_info().and_then(|b| b.upstream.as_ref()).and_then(|u| r.branches.iter().find(|x| &x.full_name == u)).and_then(|b| oid(&b.oid));
+        let has_upstream = upstream.is_some();
+        let remote = match upstream {
+            Some(up) => vec![up],
+            None => r.branches.iter().filter(|b| b.is_remote).filter_map(|b| oid(&b.oid)).collect(),
+        };
         let Some((id, generation, _)) = self.history_gen() else { return };
         let paths = r.paths.clone();
         self.spawn_blocking(
-            move || history::unpushed(&paths, head, upstream).unwrap_or_default(),
+            move || history::unpushed(&paths, head, remote).unwrap_or_default(),
             move |e, set| {
                 if let Some(h) = e.history_mut(id, generation) {
-                    h.unpushed = Arc::new(set);
+                    let (unpushed, unpublished) = if has_upstream { (set, HashSet::new()) } else { (HashSet::new(), set) };
+                    h.unpushed = Arc::new(unpushed);
+                    h.unpublished = Arc::new(unpublished);
                 }
             },
         );

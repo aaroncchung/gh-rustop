@@ -50,6 +50,21 @@ async fn file_history_follows_renames_and_blames_only_the_requested_snapshot() {
 }
 
 #[tokio::test]
+async fn file_history_points_a_deletion_at_the_commit_before() {
+    let f = Fixture::new().await;
+    f.write("keep", "x");
+    f.write("a b.txt", "one");
+    let added = f.commit_all("add").await;
+    f.git(&["rm", "-q", "a b.txt"]).await;
+    let revision = ObjectId::from_hex(f.commit_all("delete").await.as_bytes()).unwrap();
+    let q = FileQuery::History { revision, path: "a b.txt".into(), limit: 10 };
+    let FileResult::History { commits, .. } = q.read(&f.runner, f.wd()).await.unwrap() else { panic!() };
+    let previous = |i: usize| commits[i].previous.as_ref().map(|(id, path)| (id.to_string(), path.clone()));
+    assert_eq!(commits.iter().map(|c| c.summary.as_str()).collect::<Vec<_>>(), ["delete", "add"]);
+    assert_eq!((previous(0), previous(1)), (Some((added, "a b.txt".to_string())), None));
+}
+
+#[tokio::test]
 async fn blame_keeps_both_source_paths_when_a_merge_combines_two_renames() {
     let f = Fixture::new().await;
     f.write("a.txt", "first\nsecond\n");

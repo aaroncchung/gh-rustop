@@ -441,12 +441,12 @@ pub fn reset_drops_upstream_commits(paths: &RepoPaths, target: ObjectId, upstrea
     Ok(merge_base(&repo, base, target)? != Some(base))
 }
 
-/// Commits on `head` not on `upstream` (the ↑ marker, F3).
-pub fn unpushed(paths: &RepoPaths, head: ObjectId, upstream: Option<ObjectId>) -> Result<HashSet<ObjectId>, GitError> {
+/// Commits on `head` not on any of `remote`, the tips of remote-tracking
+/// branches.
+pub fn unpushed(paths: &RepoPaths, head: ObjectId, remote: Vec<ObjectId>) -> Result<HashSet<ObjectId>, GitError> {
     let repo = paths.open_gix()?;
     let mut set = HashSet::new();
-    let Some(up) = upstream else { return Ok(set) };
-    let walk = repo.rev_walk([head]).with_hidden([up]).all().map_err(|e| GitError::other(e.to_string()))?;
+    let walk = repo.rev_walk([head]).with_hidden(remote).all().map_err(|e| GitError::other(e.to_string()))?;
     for i in walk.take(10_000).flatten() {
         set.insert(i.id);
     }
