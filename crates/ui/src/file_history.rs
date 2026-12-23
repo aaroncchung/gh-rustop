@@ -7,11 +7,13 @@ use gh_rustop_state::git::file_history::{FileQuery, FileResult, PAGE};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::button::Button;
-use gpui_component::menu::{PopupMenu, PopupMenuItem};
+use gpui_component::menu::{ContextMenuExt, PopupMenu, PopupMenuItem};
 use gpui_component::{ActiveTheme, Sizable, h_flex};
 
 use crate::app_view::{AppView, on_menu};
 use crate::dialogs::Modal;
+use crate::history::file_menu_links;
+use crate::kit::Ico;
 use crate::{kit, util};
 
 impl AppView {
@@ -27,17 +29,39 @@ impl AppView {
 
     pub fn open_file_history(&mut self, revision: ObjectId, path: String, blame: bool, window: &mut Window, cx: &mut Context<Self>) {
         let query = if blame { FileQuery::Blame { revision, path } } else { FileQuery::History { revision, path, limit: PAGE } };
+        self.blame_back.clear();
+        self.blame_scroll = UniformListScrollHandle::new();
         self.open_modal(Modal::File(query), window, cx);
     }
 
+    /// Blames the file as it was before the commit that last changed line
+    /// `i`, at about the same place.
+    fn blame_before(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Modal::File(FileQuery::Blame { revision, path }) = self.modal.clone() else { return };
+        let Some(Ok(FileResult::Blame { lines, .. })) = self.file_result().map(Result::as_deref) else { return };
+        let Some(line) = lines.get(i) else { return };
+        let Some((previous, old_path)) = line.commit.previous.clone() else { return };
+        self.blame_scroll.scroll_to_item(line.line - 1, ScrollStrategy::Center);
+        self.blame_back.push((revision, path, i));
+        self.open_modal(Modal::File(FileQuery::Blame { revision: previous, path: old_path }), window, cx);
+    }
+
+    fn blame_go_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some((revision, path, i)) = self.blame_back.pop() else { return };
+        self.blame_scroll.scroll_to_item(i, ScrollStrategy::Center);
+        self.open_modal(Modal::File(FileQuery::Blame { revision, path }), window, cx);
+    }
+
+    /// `link` is a commit that has the file, and its path there.
     pub fn file_history_menu(
         &self,
         revision: Option<ObjectId>,
         path: String,
+        link: Option<(ObjectId, String)>,
         cx: &Context<Self>,
     ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + use<> {
         let view = cx.entity().downgrade();
-        move |mut menu, _, _| {
+        move |mut menu, _, cx| {
             if let Some(revision) = revision {
                 for (label, blame) in [("File history", false), ("Blame", true)] {
                     let path = path.clone();
@@ -45,7 +69,10 @@ impl AppView {
                         .item(PopupMenuItem::new(label).on_click(on_menu(&view, move |v, w, cx| v.open_file_history(revision, path.clone(), blame, w, cx))));
                 }
             }
-            menu
+            match &link {
+                Some((commit, path)) => file_menu_links(menu, &view, *commit, path, None, cx),
+                None => menu,
+            }
         }
     }
 
@@ -90,6 +117,9 @@ impl AppView {
         let mut footer = h_flex()
             .w_full()
             .gap_2()
+            .when(!self.blame_back.is_empty(), |el| {
+                el.child(Button::new("blame-back").small().label("Back").on_click(cx.listener(|v, _, w, cx| v.blame_go_back(w, cx))))
+            })
             .child(kit::segmented("file-view", &["File history", "Blame"], usize::from(blame), p, m, {
                 let path = path.clone();
                 move |i, w, cx| {
@@ -112,6 +142,7 @@ impl AppView {
                 if count == 0 {
                     message(if blame { "This file is empty." } else { "No commits found for this path." })
                 } else {
+                    let rows = self.file_rows(data.clone(), revision, path.clone(), count, blame, cx);
                     if more {
                         footer = footer.child(Button::new("older").small().label("Load older commits").on_click(cx.listener(move |v, _, w, cx| {
                             v.open_modal(Modal::File(FileQuery::History { revision, path: path.clone(), limit: count + PAGE }), w, cx);
@@ -122,14 +153,14 @@ impl AppView {
                             footer.child(div().text_size(m.small).text_color(p.muted).child(format!("{count} {unit}{}", if count == 1 { "" } else { "s" })));
                     }
                     let height = (window.viewport_size().height - px(260.)).clamp(px(100.), px(680.)).min(m.row * count as f32);
-                    div().h(height).bg(p.s0).child(self.file_rows(data.clone(), count, blame, cx)).into_any_element()
+                    div().h(height).bg(p.s0).child(rows).into_any_element()
                 }
             }
         };
         (title.into(), body, footer.into_any_element(), true)
     }
 
-    fn file_rows(&self, data: Arc<FileResult>, count: usize, blame: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn file_rows(&self, data: Arc<FileResult>, revision: ObjectId, shown: String, count: usize, blame: bool, cx: &mut Context<Self>) -> AnyElement {
         let p = self.palette(cx);
         let m = self.metrics();
         let mono = cx.theme().mono_font_family.clone();
@@ -153,7 +184,18 @@ impl AppView {
                         let path = commit.path.clone();
                         let date = chrono::DateTime::from_timestamp(commit.time, 0).map(|d| d.format("%Y-%m-%d").to_string()).unwrap_or_default();
                         let hint = format!("{} · {} · {}\n{}\nOpen commit", commit.author, date, path, commit.summary);
+                        let has_previous = commit.previous.is_some();
+                        // What a right-click links to: the line blamed, or the file at this
+                        // commit (the one before, if this one deleted it).
+                        let link = if blame {
+                            (revision, shown.clone(), Some(i as u32 + 1))
+                        } else {
+                            let (id, path) = commit.previous.clone().unwrap_or_else(|| (id, path.clone()));
+                            (id, path, None)
+                        };
+                        let view = cx.entity().downgrade();
                         kit::list_row(("file-revision", i), false, p, m)
+                            .group("file-row")
                             .text_size(m.small)
                             .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(hint.clone()).build(w, cx))
                             .on_click(cx.listener(move |v, _, w, cx| {
@@ -165,7 +207,16 @@ impl AppView {
                             .child(div().flex_none().w(px(if narrow { 76. } else { 134. })).truncate().text_color(p.muted).child(commit.author.clone()))
                             .when(!narrow, |el| el.child(div().w(px(76.)).flex_none().text_color(p.faint).child(date)))
                             .when_some(source, |el, line| {
-                                el.child(div().flex_none().w(px(40.)).text_right().font_family(mono.clone()).text_color(p.faint).child((i + 1).to_string()))
+                                let before = kit::icon_button(("blame-before", i), Ico::History, Some("Blame before this commit".into())).on_click(
+                                    cx.listener(move |v, _, w, cx| {
+                                        cx.stop_propagation();
+                                        v.blame_before(i, w, cx);
+                                    }),
+                                );
+                                let before =
+                                    div().flex_none().w(px(22.)).invisible().group_hover("file-row", |s| s.visible()).when(has_previous, |el| el.child(before));
+                                el.child(before)
+                                    .child(div().flex_none().w(px(40.)).text_right().font_family(mono.clone()).text_color(p.faint).child((i + 1).to_string()))
                                     .child(
                                         div()
                                             .flex_none()
@@ -176,13 +227,28 @@ impl AppView {
                                     )
                             })
                             .when(!blame, |el| el.child(div().flex_1().min_w_0().truncate().text_size(m.body).child(commit.summary.clone())))
+                            .context_menu(move |mut menu, _, cx| {
+                                if blame {
+                                    menu = menu.item(
+                                        PopupMenuItem::new("Blame before this commit")
+                                            .disabled(!has_previous)
+                                            .on_click(on_menu(&view, move |v, w, cx| v.blame_before(i, w, cx))),
+                                    );
+                                }
+                                let (commit, path, line) = &link;
+                                file_menu_links(menu, &view, *commit, path, *line, cx)
+                            })
                             .into_any_element()
                     })
                     .collect()
             }),
         )
         .when(!blame, |list| list.track_scroll(self.file_history_scroll.clone()))
-        .when(blame, |list| list.with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained).with_width_from_item(widest))
+        .when(blame, |list| {
+            list.track_scroll(self.blame_scroll.clone())
+                .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
+                .with_width_from_item(widest)
+        })
         .size_full()
         .into_any_element()
     }

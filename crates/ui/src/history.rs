@@ -6,8 +6,9 @@
 use gh_rustop_state::Action;
 use gh_rustop_state::git::ObjectId;
 use gh_rustop_state::git::diff::{RawEntry, RawStatus};
-use gh_rustop_state::git::history::PAGE_SIZE;
-use gh_rustop_state::git::refs::RefLabelKind;
+use gh_rustop_state::git::history::{PAGE_SIZE, SignatureCheck, SignatureStatus};
+use gh_rustop_state::git::refs::{Branch, RefLabelKind};
+use gh_rustop_state::platform::url;
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::input::Input;
@@ -30,6 +31,7 @@ struct RowData {
     author: String,
     time: i64,
     merge: bool,
+    signed: bool,
 }
 
 impl AppView {
@@ -56,7 +58,7 @@ impl AppView {
         let page = h.pages.pages.get(&(wi / PAGE_SIZE))?;
         let row = page.rows.get(wi % PAGE_SIZE)?;
         let author = h.walk.authors.lock().get(row.author).map(|a| a.name.clone()).unwrap_or_default();
-        Some(RowData { oid: row.id, summary: page.summary(row).to_string(), author, time: row.time, merge: row.parent_count > 1 })
+        Some(RowData { oid: row.id, summary: page.summary(row).to_string(), author, time: row.time, merge: row.parent_count > 1, signed: row.signed })
     }
 
     /// Whether row `i`'s page has loaded (R-118).
@@ -255,6 +257,17 @@ impl AppView {
                 .when(labels.len() > 2, |el| el.child(div().flex_none().text_size(m.caption).text_color(t.faint).child(format!("+{}", labels.len() - 2))))
             })
             .when(unpushed, |el| el.child(icon(Ico::ArrowUp).size(px(12.)).text_color(t.accent)))
+            .when(row.signed, |el| {
+                el.child(
+                    div()
+                        .id(("signed", i))
+                        .flex_none()
+                        .when_some(self.tip("Signed commit"), |el, tip| {
+                            el.tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(w, cx))
+                        })
+                        .child(icon(Ico::Shield).size(px(12.)).text_color(t.faint)),
+                )
+            })
             .child(div().flex_none().text_size(m.caption).text_color(t.faint).child(util::relative_time(row.time)));
         let view = cx.entity().downgrade();
         el.context_menu(move |menu, _, cx| {
@@ -317,12 +330,61 @@ impl AppView {
         .into_any_element()
     }
 
+    /// The GitHub repository links go to: `origin`, or another remote when
+    /// that isn't on GitHub.
+    fn link_repo(&self) -> Option<(String, String)> {
+        let remotes = self.repo()?.github_remotes();
+        let remote = remotes.iter().find(|x| x.name == "origin").or(remotes.first())?;
+        url::owner_repo_of(remote.fetch_url.as_deref()?)
+    }
+
     pub(crate) fn commit_web_url(&self, oid: &str) -> Option<String> {
-        let r = self.repo()?;
-        let remote = r.remotes.iter().find(|x| x.name == "origin").or_else(|| r.remotes.first())?;
-        let url = remote.fetch_url.as_deref()?;
-        let (owner, repo) = gh_rustop_state::platform::url::owner_repo_of(url)?;
+        let (owner, repo) = self.link_repo()?;
         Some(format!("https://github.com/{owner}/{repo}/commit/{oid}"))
+    }
+
+    /// Whether `commit` is missing from its branch's upstream, or from every
+    /// remote branch when there is no upstream.
+    fn is_unpushed(&self, commit: ObjectId) -> bool {
+        let Some(r) = self.repo() else { return false };
+        if r.history.as_ref().is_some_and(|h| h.unpushed.contains(&commit) || h.unpublished.contains(&commit)) {
+            return true;
+        }
+        // History may not have loaded yet: go by the branches' tips.
+        let Some(b) = r.current_branch_info().filter(|_| self.head_revision() == Some(commit)) else { return false };
+        let pushed = |x: &Branch| x.oid == b.oid && (x.is_remote || (x.upstream.is_some() && x.ahead == 0));
+        b.ahead > 0 || (r.history.is_none() && b.upstream.is_none() && !r.branches.iter().any(pushed))
+    }
+
+    /// "Signed", and what Git made of the signature once it has checked it.
+    fn signature_chip(&self, check: Option<&SignatureCheck>, p: kit::Palette) -> impl IntoElement + use<> {
+        let (label, ico, color, detail) = match check.map(|c| c.status) {
+            None => ("Signed", Ico::Shield, p.muted, "Checking the signature…"),
+            Some(SignatureStatus::Good) => ("Verified", Ico::ShieldCheck, p.ok, "Valid signature"),
+            Some(SignatureStatus::Untrusted) => ("Signed", Ico::Shield, p.muted, "Valid signature, but the key isn't one you've marked as trusted"),
+            Some(SignatureStatus::Expired) => ("Signed, expired", Ico::Shield, p.warn, "Valid signature, but it or its key has expired"),
+            Some(SignatureStatus::Revoked) => ("Signed, key revoked", Ico::Shield, p.bad, "Made with a key that was revoked"),
+            Some(SignatureStatus::Bad) => ("Bad signature", Ico::Shield, p.bad, "The commit doesn't match its signature"),
+            Some(SignatureStatus::Unchecked) => {
+                ("Signed", Ico::Shield, p.muted, "Git couldn't check the signature. The signer's key may be missing, or no allowed signers file is set up")
+            }
+        };
+        let mut tip = detail.to_string();
+        if let Some(c) = check {
+            for (what, value) in [("By", &c.signer), ("Key", &c.key)] {
+                if !value.is_empty() {
+                    tip.push_str(&format!("\n{what}: {value}"));
+                }
+            }
+        }
+        h_flex()
+            .id("signature-chip")
+            .flex_none()
+            .gap_1()
+            .text_color(color)
+            .when_some(self.tip(tip), |el, t| el.tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(t.clone()).build(w, cx)))
+            .child(icon(ico).size(px(12.)))
+            .child(label)
     }
 
     pub fn render_history_main(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
@@ -400,6 +462,7 @@ impl AppView {
                             .child(util::short(&info.id).to_string())
                             .child(icon(Ico::Copy).size(px(11.))),
                     )
+                    .when(info.signed, |el| el.child(self.signature_chip(d.signature.as_ref(), p)))
                     .when(info.parents.len() > 1, |el| {
                         el.child(
                             div()
@@ -412,6 +475,7 @@ impl AppView {
             );
         let row_h = m.row;
         let revision = h.selected;
+        let parent = info.parents.first().and_then(|p| ObjectId::from_hex(p.as_bytes()).ok());
         let file_list = uniform_list(
             "commit-files",
             files.len(),
@@ -422,10 +486,12 @@ impl AppView {
                     .filter_map(|i| {
                         let f = files.get(i)?;
                         let path = if f.new_path.is_empty() { f.old_path.clone() } else { f.new_path.clone() };
+                        // A deleted file is only in the commit before.
+                        let link = if f.status == RawStatus::Deleted { parent } else { revision }.map(|c| (c, path.clone()));
                         Some(
                             raw_file_row(("commit-file", i), f, sel == Some(i), p, m)
                                 .on_click(cx.listener(move |this, _, _, _| this.send(Action::SelectCommitFile(i))))
-                                .context_menu(this.file_history_menu(revision, path, cx))
+                                .context_menu(this.file_history_menu(revision, path, link, cx))
                                 .into_any_element(),
                         )
                     })
@@ -489,6 +555,26 @@ pub(crate) fn commit_menu_actions(menu: PopupMenu, view: &WeakEntity<AppView>, o
         v.send(Action::SelectCommit(ObjectId::from_hex(g.as_bytes()).ok()));
         v.open_modal(Modal::Reword { oid: g.clone() }, w, cx)
     })))
+}
+
+/// Copy permalink and View on GitHub for a file, or one line of it, at
+/// `commit`. Adds nothing when the repository isn't on GitHub.
+pub(crate) fn file_menu_links(menu: PopupMenu, view: &WeakEntity<AppView>, commit: ObjectId, path: &str, line: Option<u32>, cx: &App) -> PopupMenu {
+    let link = view.read_with(cx, |v, _| {
+        let (owner, repo) = v.link_repo()?;
+        Some((url::permalink(&owner, &repo, &commit.to_string(), path, line), v.is_unpushed(commit)))
+    });
+    let Ok(Some((link, unpushed))) = link else { return menu };
+    let to_line = line.map(|n| format!(" to line {n}")).unwrap_or_default();
+    let note = if unpushed { " (works once pushed)" } else { "" };
+    let copy = link.clone();
+    menu.item(
+        PopupMenuItem::new(format!("Copy permalink{to_line}{note}")).on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))),
+    )
+    .item(
+        PopupMenuItem::new(line.map_or("View on GitHub".to_string(), |n| format!("View line {n} on GitHub")))
+            .on_click(move |_, _, cx| util::open_safe_url(cx, &link)),
+    )
 }
 
 /// Copy SHA and, for GitHub repositories, View on GitHub.

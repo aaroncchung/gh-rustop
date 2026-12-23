@@ -502,6 +502,7 @@ impl Engine {
         self.compare_gen += 1;
         self.fetch_after_refs = None;
         self.cancel_history_background();
+        self.cancel_graph_search();
         self.prompt_queue.retain(|(_, repo_id)| repo_id.is_none());
         if self.state.prompt_repo.is_some() {
             self.take_prompt();
@@ -514,6 +515,7 @@ impl Engine {
             self.file_read_task.take(),
             self.diff_task.take(),
             self.history_diff_task.take(),
+            self.signature_task.take(),
             self.stash_task.take(),
             self.refs_task.take(),
         ]
@@ -952,7 +954,7 @@ impl Engine {
                 let keep = options.current_only.then(|| r.graph_current_names());
                 let filtered = crate::graph::filter_labels(&labels, options, keep.as_deref());
                 if let Some(g) = r.graph.as_mut() {
-                    g.stale |= head_changed || *g.labels != filtered;
+                    g.stale |= head_changed || *g.labels != filtered || g.default_branch != r.default_branch;
                 }
             }
         }

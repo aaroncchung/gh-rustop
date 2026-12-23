@@ -225,6 +225,8 @@ impl Controller {
                 history_diff_task: None,
                 stash_task: None,
                 file_read_task: None,
+                signature_task: None,
+                graph_search_cancel: None,
                 search_task: None,
                 search_cancel: None,
                 walk_all_cancel: None,
@@ -421,6 +423,9 @@ pub(crate) struct Engine {
     /// Reads the open stash's files or one file's diff.
     pub stash_task: Option<AbortHandle>,
     pub file_read_task: Option<AbortHandle>,
+    pub signature_task: Option<AbortHandle>,
+    /// Stops the graph search, and tells its results from another's.
+    pub graph_search_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     pub search_task: Option<AbortHandle>,
     pub search_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     /// Stops a running full history walk (R-140).
@@ -1046,8 +1051,9 @@ impl Engine {
                 self.select_tab(Tab::History);
                 self.select_commit_at(Some(id), Some(path));
             }
-            LoadGraph => self.load_graph(),
+            LoadGraph(anchor) => self.load_graph(anchor),
             LoadGraphMore => self.load_graph_more(),
+            SearchGraph(q) => self.search_graph(q),
             SetGraphOptions(o) => self.set_graph_options(o),
             CreateBranchFrom { name, oid, checkout } => self.create_branch_from(name, oid, checkout),
             CreateTag { name, oid } => self.create_tag(name, oid),

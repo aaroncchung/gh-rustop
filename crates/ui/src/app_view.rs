@@ -38,6 +38,7 @@ pub struct AppView {
     pub saving_key: bool,
     pub description: Entity<InputState>,
     pub history_search: Entity<InputState>,
+    pub graph_search: Entity<InputState>,
     pub modal_filter: Entity<InputState>,
     pub field_a: Entity<InputState>,
     pub field_b: Entity<InputState>,
@@ -83,6 +84,10 @@ pub struct AppView {
     pub(crate) lines_picked_cache: Option<(Arc<Vec<bool>>, Arc<gh_rustop_state::git::diff::FileDiff>, (usize, usize))>,
     pub history_scroll: UniformListScrollHandle,
     pub file_history_scroll: UniformListScrollHandle,
+    pub blame_scroll: UniformListScrollHandle,
+    /// The blames "Blame before this commit" was used on, each with the line
+    /// it was used from.
+    pub blame_back: Vec<(gh_rustop_state::git::ObjectId, String, usize)>,
     /// R-118: `End` was pressed for this history generation; `true` once
     /// the walk is done and the last row's page was requested.
     pub history_end_pending: Option<(u64, bool)>,
@@ -165,6 +170,7 @@ impl AppView {
         let summary = input(window, cx, "Summary (required)");
         let description = cx.new(|cx| InputState::new(window, cx).multi_line(true).auto_grow(3, 10).placeholder("Description"));
         let history_search = input(window, cx, "Search by message, author or SHA");
+        let graph_search = input(window, cx, "Message, author or SHA");
         let modal_filter = input(window, cx, "Filter");
         let field_a = input(window, cx, "");
         let field_b = input(window, cx, "");
@@ -192,6 +198,14 @@ impl AppView {
                 let q = s.read(cx).value().to_string();
                 this.ctrl.send(Action::SearchHistory(q));
             }
+        }));
+        subs.push(cx.subscribe_in(&graph_search, window, |this: &mut Self, s, ev: &InputEvent, _, cx| match ev {
+            InputEvent::Change => {
+                let q = s.read(cx).value().to_string();
+                this.ctrl.send(Action::SearchGraph(q));
+            }
+            InputEvent::PressEnter { .. } => this.step_graph_match(true, cx),
+            _ => {}
         }));
         for st in [field_a.clone(), field_b.clone(), field_c.clone()] {
             subs.push(cx.subscribe_in(&st, window, |this: &mut Self, _, ev: &InputEvent, window, cx| {
@@ -278,6 +292,7 @@ impl AppView {
             saving_key: false,
             description,
             history_search,
+            graph_search,
             modal_filter,
             field_a,
             field_b,
@@ -313,6 +328,8 @@ impl AppView {
             lines_picked_cache: None,
             history_scroll: UniformListScrollHandle::new(),
             file_history_scroll: UniformListScrollHandle::new(),
+            blame_scroll: UniformListScrollHandle::new(),
+            blame_back: Vec::new(),
             history_end_pending: None,
             graph_scroll: UniformListScrollHandle::new(),
             graph_jump: None,
@@ -390,6 +407,7 @@ impl AppView {
             self.selected_stash = None;
             self.opened_stash = None;
             self.graph_jump = None;
+            Self::set_input_if_changed(&self.graph_search.clone(), String::new(), window, cx);
             self.collapsed.clear();
             self.collapse_gen += 1;
             self.tree_cache = None;
@@ -484,6 +502,7 @@ impl AppView {
                 crate::history::EndStep::Jump => self.history_end_pending = None,
             }
         }
+        self.keep_graph_scroll(&old);
         if self.graph_jump.is_some() {
             self.continue_graph_jump();
         }
@@ -911,7 +930,9 @@ impl Render for AppView {
             (&self.description, Panel::Changes),
         ]
         .into_iter()
-        .any(|(input, shown_in)| side != Some(shown_in) && input.read(cx).focus_handle(cx).is_focused(window));
+        .any(|(input, shown_in)| side != Some(shown_in) && input.read(cx).focus_handle(cx).is_focused(window))
+            // In the main pane, so it doesn't depend on the sidebar.
+            || ((shown != Panel::Graph || self.repo().is_none_or(|r| r.graph.is_none())) && self.graph_search.read(cx).focus_handle(cx).is_focused(window));
         let hidden_list_focused = !has_list && self.list_focus.is_focused(window);
         if hidden_input_focused || hidden_list_focused || (!has_diff && self.diff_focus.is_focused(window)) {
             self.focus.focus(window);

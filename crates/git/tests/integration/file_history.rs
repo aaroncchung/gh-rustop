@@ -39,6 +39,29 @@ async fn file_history_follows_renames_and_blames_only_the_requested_snapshot() {
     assert_eq!(lines[1].text, "\tchanged");
     assert_eq!(lines[2].commit.id.to_string(), first);
     assert_eq!(lines[2].text, "three");
+
+    // Blame before a line's commit: the file as it was, under its name then.
+    assert!(lines[0].commit.previous.is_none(), "the first commit added the file");
+    assert_eq!(lines[1].line, 2);
+    let (revision, path) = lines[1].commit.previous.clone().unwrap();
+    assert_eq!((revision.to_string(), path.as_str()), (f.git(&["rev-parse", &format!("{last}~1")]).await.trim().to_string(), name));
+    let FileResult::Blame { lines, .. } = FileQuery::Blame { revision, path }.read(&f.runner, f.wd()).await.unwrap() else { panic!() };
+    assert_eq!((lines[1].text.as_str(), lines[1].commit.id.to_string()), ("\ttwo", first));
+}
+
+#[tokio::test]
+async fn file_history_points_a_deletion_at_the_commit_before() {
+    let f = Fixture::new().await;
+    f.write("keep", "x");
+    f.write("a b.txt", "one");
+    let added = f.commit_all("add").await;
+    f.git(&["rm", "-q", "a b.txt"]).await;
+    let revision = ObjectId::from_hex(f.commit_all("delete").await.as_bytes()).unwrap();
+    let q = FileQuery::History { revision, path: "a b.txt".into(), limit: 10 };
+    let FileResult::History { commits, .. } = q.read(&f.runner, f.wd()).await.unwrap() else { panic!() };
+    let previous = |i: usize| commits[i].previous.as_ref().map(|(id, path)| (id.to_string(), path.clone()));
+    assert_eq!(commits.iter().map(|c| c.summary.as_str()).collect::<Vec<_>>(), ["delete", "add"]);
+    assert_eq!((previous(0), previous(1)), (Some((added, "a b.txt".to_string())), None));
 }
 
 #[tokio::test]

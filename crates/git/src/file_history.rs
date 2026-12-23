@@ -29,11 +29,17 @@ pub struct FileCommit {
     pub time: i64,
     pub summary: String,
     pub path: String,
+    /// The commit before this one that has the file, and its path there. In
+    /// blame, None when this commit added the file; in history, only set when
+    /// this commit deleted it.
+    pub previous: Option<(ObjectId, String)>,
 }
 
 #[derive(Debug)]
 pub struct BlameLine {
     pub commit: Arc<FileCommit>,
+    /// The line's number in `commit`, from 1.
+    pub line: usize,
     pub text: String,
 }
 
@@ -61,7 +67,7 @@ impl FileQuery {
                         "-M",
                         "--name-status",
                         "-z",
-                        "--format=%x00%H%x00%an%x00%at%x00%s",
+                        "--format=%x00%H%x00%P%x00%an%x00%at%x00%s",
                     ])
                     .arg(format!("--max-count={}", limit.saturating_add(1)))
                     .arg(revision.to_string())
@@ -96,16 +102,21 @@ fn parse_log(output: &str, path: &str) -> Result<Vec<FileCommit>, GitError> {
             return Err(malformed());
         }
         let id = ObjectId::from_hex(fields.next().ok_or_else(malformed)?.as_bytes()).map_err(|_| malformed())?;
+        let parent = fields.next().ok_or_else(malformed)?.split(' ').next().and_then(|p| ObjectId::from_hex(p.as_bytes()).ok());
         let author = fields.next().ok_or_else(malformed)?.to_owned();
         let time = fields.next().ok_or_else(malformed)?.parse().map_err(|_| malformed())?;
         let summary = fields.next().ok_or_else(malformed)?.to_owned();
-        commits.push(FileCommit { id, author, time, summary, path: current.into() });
+        let mut commit = FileCommit { id, author, time, summary, path: current.into(), previous: None };
         while let Some(status) = fields.next_if(|s| !s.is_empty()) {
             let old = fields.next().ok_or_else(malformed)?;
+            if status.trim_start() == "D" {
+                commit.previous = parent.map(|p| (p, old.to_owned()));
+            }
             if status.trim_start().starts_with(['R', 'C']) && fields.next().ok_or_else(malformed)? == current {
                 current = old;
             }
         }
+        commits.push(commit);
     }
     Ok(commits)
 }
@@ -139,6 +150,13 @@ async fn blame(runner: &GitRunner, wd: &Path, rev: &str, path: &str) -> Result<V
     Ok(lines)
 }
 
+fn unquote_path(path: &str) -> Result<String, GitError> {
+    if !path.starts_with('"') {
+        return Ok(path.to_owned());
+    }
+    Ok(String::from_utf8_lossy(&unquote_c(path.as_bytes()).ok_or_else(malformed)?.0).into_owned())
+}
+
 fn parse_blame(output: &str) -> Result<Vec<BlameLine>, GitError> {
     let mut commits = HashMap::<ObjectId, Arc<FileCommit>>::new();
     let mut lines = Vec::new();
@@ -146,13 +164,15 @@ fn parse_blame(output: &str) -> Result<Vec<BlameLine>, GitError> {
     while let Some(header) = input.next() {
         let mut fields = header.split_whitespace();
         let id = ObjectId::from_hex(fields.next().ok_or_else(malformed)?.as_bytes()).map_err(|_| malformed())?;
-        if fields.nth(1).and_then(|s| s.parse().ok()) != Some(lines.len() + 1) {
+        let line: usize = fields.next().and_then(|s| s.parse().ok()).ok_or_else(malformed)?;
+        if fields.next().and_then(|s| s.parse().ok()) != Some(lines.len() + 1) {
             return Err(malformed());
         }
         let mut author = None;
         let mut time = None;
         let mut summary = "";
         let mut path = None;
+        let mut previous = None;
         let text = loop {
             let line = input.next().ok_or_else(malformed)?;
             if let Some(text) = line.strip_prefix('\t') {
@@ -164,31 +184,40 @@ fn parse_blame(output: &str) -> Result<Vec<BlameLine>, GitError> {
                     "author-time" => time = value.parse().ok(),
                     "summary" => summary = value,
                     "filename" => path = Some(value),
+                    "previous" => previous = value.split_once(' '),
                     _ => {}
                 }
             }
         };
         // Porcelain omits repeated commit metadata, even across non-adjacent groups.
         if let Some(path) = path {
-            let path = if path.starts_with('"') {
-                String::from_utf8_lossy(&unquote_c(path.as_bytes()).ok_or_else(malformed)?.0).into_owned()
-            } else {
-                path.to_owned()
+            let path = unquote_path(path)?;
+            let previous = match previous {
+                Some((id, path)) => Some((ObjectId::from_hex(id.as_bytes()).map_err(|_| malformed())?, unquote_path(path)?)),
+                None => None,
             };
             if let Some(commit) = commits.get_mut(&id) {
                 // A merge can blame two paths from one commit. Keep the earlier lines' path intact.
-                if commit.path != path {
-                    Arc::make_mut(commit).path = path;
+                if commit.path != path || commit.previous != previous {
+                    let commit = Arc::make_mut(commit);
+                    (commit.path, commit.previous) = (path, previous);
                 }
             } else {
                 commits.insert(
                     id,
-                    Arc::new(FileCommit { id, author: author.ok_or_else(malformed)?.into(), time: time.ok_or_else(malformed)?, summary: summary.into(), path }),
+                    Arc::new(FileCommit {
+                        id,
+                        author: author.ok_or_else(malformed)?.into(),
+                        time: time.ok_or_else(malformed)?,
+                        summary: summary.into(),
+                        path,
+                        previous,
+                    }),
                 );
             }
         }
         let commit = commits.get(&id).ok_or_else(malformed)?.clone();
-        lines.push(BlameLine { commit, text: text.to_owned() });
+        lines.push(BlameLine { commit, line, text: text.to_owned() });
     }
     Ok(lines)
 }

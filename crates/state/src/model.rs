@@ -10,7 +10,7 @@ use gh_rustop_git::backup::Backup;
 use gh_rustop_git::conflict::{OperationKind, Resolution, SideNames};
 use gh_rustop_git::diff::{DiffText, FileDiff, RawEntry};
 use gh_rustop_git::graph::{GRAPH_CHUNK, GraphChunk, GraphRow, GraphWalk};
-use gh_rustop_git::history::{HistoryPage, HistoryWalk};
+use gh_rustop_git::history::{HistoryPage, HistoryWalk, SignatureCheck};
 use gh_rustop_git::ops::{MergePreview, StashEntry};
 use gh_rustop_git::progress::Progress;
 use gh_rustop_git::refs::{Branch, Head, RefLabels, Remote, Tag};
@@ -119,6 +119,8 @@ pub struct CommitDetail {
     pub files: Arc<Vec<RawEntry>>,
     pub selected_file: Option<usize>,
     pub diff: Option<LoadedDiff>,
+    /// A signed commit's signature, once Git has checked it.
+    pub signature: Option<SignatureCheck>,
 }
 
 /// What the stash on screen holds.
@@ -199,7 +201,11 @@ pub struct HistoryState {
     /// A full walk (`End`, [`crate::Action::WalkAllHistory`]) is running.
     pub walking_all: bool,
     pub labels: Arc<RefLabels>,
+    /// Commits not on the branch's upstream (the ↑ marker, F3).
     pub unpushed: Arc<HashSet<ObjectId>>,
+    /// Without an upstream: commits not on any remote-tracking branch. The
+    /// list doesn't mark these.
+    pub unpublished: Arc<HashSet<ObjectId>>,
     pub search: Option<SearchState>,
     pub selected: Option<ObjectId>,
     pub detail: Option<CommitDetail>,
@@ -240,12 +246,25 @@ pub struct GraphState {
     pub stale: bool,
     /// The refs the graph was built from, for the row labels.
     pub labels: Arc<RefLabels>,
+    /// The default branch when this was built, for its colour.
+    pub default_branch: Option<String>,
+    pub search: Option<SearchState>,
 }
 
 impl GraphState {
     pub fn row(&self, i: usize) -> Option<(&Arc<GraphChunk>, &GraphRow)> {
         let c = self.chunks.get(i / GRAPH_CHUNK)?;
         Some((c, c.rows.get(i - c.start)?))
+    }
+
+    /// Appends rows from [`GraphWalk::next_chunk`].
+    pub(crate) fn add_chunk(&mut self, chunk: Option<GraphChunk>, done: bool) {
+        self.done |= done;
+        if let Some(c) = chunk.filter(|c| c.start == self.rows) {
+            self.rows += c.rows.len();
+            self.lanes = self.lanes.max(c.lanes);
+            Arc::make_mut(&mut self.chunks).push(Arc::new(c));
+        }
     }
 
     /// The row of a commit, if it's laid out yet.
@@ -285,6 +304,19 @@ impl SearchResults {
             return None;
         }
         self.buf.read().get(i).copied()
+    }
+
+    /// Whether the commit at walk index `i` matches. Matches are found, and
+    /// so kept, in walk order.
+    pub fn contains(&self, i: usize) -> bool {
+        self.buf.read()[..self.len].binary_search_by_key(&i, |m| m.0).is_ok()
+    }
+
+    /// The first match at or after walk index `from` that `want` accepts.
+    pub fn find_from(&self, from: usize, want: impl Fn(&ObjectId) -> bool) -> Option<ObjectId> {
+        let buf = self.buf.read();
+        let found = &buf[..self.len];
+        found[found.partition_point(|m| m.0 < from)..].iter().map(|m| m.1).find(want)
     }
 
     pub fn to_vec(&self) -> Vec<(usize, ObjectId)> {

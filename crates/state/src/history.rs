@@ -77,7 +77,8 @@ impl Engine {
                         done: false,
                         walking_all: false,
                         labels,
-                        unpushed: Arc::new(HashSet::new()),
+                        unpushed: Arc::default(),
+                        unpublished: Arc::default(),
                         search: None,
                         selected: None,
                         detail: None,
@@ -271,13 +272,20 @@ impl Engine {
         let Some(head) = r.head.as_ref().and_then(|h| h.oid()).and_then(oid) else { return };
         let upstream =
             r.current_branch_info().and_then(|b| b.upstream.as_ref()).and_then(|u| r.branches.iter().find(|x| &x.full_name == u)).and_then(|b| oid(&b.oid));
+        let has_upstream = upstream.is_some();
+        let remote = match upstream {
+            Some(up) => vec![up],
+            None => r.branches.iter().filter(|b| b.is_remote).filter_map(|b| oid(&b.oid)).collect(),
+        };
         let Some((id, generation, _)) = self.history_gen() else { return };
         let paths = r.paths.clone();
         self.spawn_blocking(
-            move || history::unpushed(&paths, head, upstream).unwrap_or_default(),
+            move || history::unpushed(&paths, head, remote).unwrap_or_default(),
             move |e, set| {
                 if let Some(h) = e.history_mut(id, generation) {
-                    h.unpushed = Arc::new(set);
+                    let (unpushed, unpublished) = if has_upstream { (set, HashSet::new()) } else { (HashSet::new(), set) };
+                    h.unpushed = Arc::new(unpushed);
+                    h.unpublished = Arc::new(unpublished);
                 }
             },
         );
@@ -310,6 +318,9 @@ impl Engine {
         h.selected = c;
         h.multi.clear();
         h.detail = None;
+        if let Some(task) = self.signature_task.take() {
+            task.abort();
+        }
         let diff_gen = self.begin_history_diff_read();
         let Some(c) = c else { return };
         let Some(r) = self.repo() else { return };
@@ -336,12 +347,42 @@ impl Engine {
                             Some(path) => files.iter().position(|f| f.new_path == path).or_else(|| files.iter().position(|f| f.old_path == path)),
                             None => (!files.is_empty()).then_some(0),
                         };
-                        h.detail = Some(CommitDetail { info, files: Arc::new(files), selected_file: None, diff: None });
+                        let signed = info.signed;
+                        h.detail = Some(CommitDetail { info, files: Arc::new(files), selected_file: None, diff: None, signature: None });
                         if let Some(i) = first {
                             e.select_commit_file(i);
                         }
+                        if signed {
+                            e.check_signature(c);
+                        }
                     }
                     Err(err) => e.error("Couldn't load the commit", &err),
+                }
+            },
+        ));
+    }
+
+    /// Has Git verify the selected commit's signature. Waits a moment first:
+    /// it starts GPG or SSH, which moving through the list shouldn't.
+    fn check_signature(&mut self, c: ObjectId) {
+        let Some((id, generation, _)) = self.history_gen() else { return };
+        let Some(r) = self.repo() else { return };
+        let wd = r.paths.workdir.clone();
+        let runner = self.runner.clone();
+        self.signature_task = Some(self.spawn(
+            async move {
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                history::check_signature(&runner, &wd, &c.to_string()).await
+            },
+            move |e, r| {
+                let Some(h) = e.history_mut(id, generation).filter(|h| h.selected == Some(c)) else { return };
+                match r {
+                    Ok(s) => {
+                        if let Some(d) = h.detail.as_mut() {
+                            d.signature = Some(s);
+                        }
+                    }
+                    Err(err) => tracing::warn!(error = %err.message, "signature check failed"),
                 }
             },
         ));

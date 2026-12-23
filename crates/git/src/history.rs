@@ -6,6 +6,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
@@ -17,6 +18,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::errors::GitError;
 use crate::repo::RepoPaths;
+use crate::runner::GitRunner;
 
 pub const PAGE_SIZE: usize = 500;
 
@@ -33,6 +35,8 @@ pub struct CommitRow {
     pub summary_start: u32,
     pub summary_end: u32,
     pub parent_count: u8,
+    /// See [`is_signed`].
+    pub signed: bool,
 }
 
 #[derive(Debug)]
@@ -230,7 +234,15 @@ impl HistoryWalk {
             if let Ok(m) = c.message() {
                 arena.push_str(&m.summary().to_str_lossy());
             }
-            rows.push(CommitRow { id, author, time, summary_start: s, summary_end: arena.len() as u32, parent_count: c.parent_ids().count().min(255) as u8 });
+            rows.push(CommitRow {
+                id,
+                author,
+                time,
+                summary_start: s,
+                summary_end: arena.len() as u32,
+                parent_count: c.parent_ids().count().min(255) as u8,
+                signed: is_signed(&c.data),
+            });
         }
         let interned: Vec<u32> = {
             let mut authors = self.authors.lock();
@@ -429,12 +441,12 @@ pub fn reset_drops_upstream_commits(paths: &RepoPaths, target: ObjectId, upstrea
     Ok(merge_base(&repo, base, target)? != Some(base))
 }
 
-/// Commits on `head` not on `upstream` (the ↑ marker, F3).
-pub fn unpushed(paths: &RepoPaths, head: ObjectId, upstream: Option<ObjectId>) -> Result<HashSet<ObjectId>, GitError> {
+/// Commits on `head` not on any of `remote`, the tips of remote-tracking
+/// branches.
+pub fn unpushed(paths: &RepoPaths, head: ObjectId, remote: Vec<ObjectId>) -> Result<HashSet<ObjectId>, GitError> {
     let repo = paths.open_gix()?;
     let mut set = HashSet::new();
-    let Some(up) = upstream else { return Ok(set) };
-    let walk = repo.rev_walk([head]).with_hidden([up]).all().map_err(|e| GitError::other(e.to_string()))?;
+    let walk = repo.rev_walk([head]).with_hidden(remote).all().map_err(|e| GitError::other(e.to_string()))?;
     for i in walk.take(10_000).flatten() {
         set.insert(i.id);
     }
@@ -458,6 +470,59 @@ pub struct CommitInfo {
     pub summary: String,
     pub body: String,
     pub message: String,
+    /// See [`is_signed`].
+    pub signed: bool,
+}
+
+/// Whether a raw commit object carries a signature (GPG, SSH or X.509).
+/// Says nothing about whether it's valid: see [`check_signature`].
+fn is_signed(commit: &[u8]) -> bool {
+    let headers = commit.find(b"\n\n").map_or(commit, |end| &commit[..end]);
+    // Also `gpgsig-sha256`. A signed tag merged by the commit is in its
+    // `mergetag` header, whose further lines all start with a space.
+    headers.find(b"\ngpgsig").is_some()
+}
+
+/// What Git makes of a commit's signature.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignatureStatus {
+    Good,
+    /// Valid, but the key isn't trusted (GPG) or listed in the allowed
+    /// signers file (SSH).
+    Untrusted,
+    /// Valid, but the signature or its key has expired.
+    Expired,
+    Revoked,
+    Bad,
+    /// The key, the allowed signers file or the program to check it with is
+    /// missing.
+    Unchecked,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SignatureCheck {
+    pub status: SignatureStatus,
+    /// Empty when unknown.
+    pub signer: String,
+    pub key: String,
+}
+
+/// Has Git verify a signed commit, with the user's own GPG or SSH setup.
+pub async fn check_signature(runner: &GitRunner, wd: &Path, commit: &str) -> Result<SignatureCheck, GitError> {
+    let out = runner.cmd(wd).args(["log", "-1", "--no-show-signature", "--format=%G?%x00%GS%x00%GK", commit, "--"]).run().await?;
+    let text = out.stdout_str();
+    let mut fields = text.trim_end_matches(['\r', '\n']).split('\0');
+    let status = match fields.next().unwrap_or_default() {
+        "G" => SignatureStatus::Good,
+        "U" => SignatureStatus::Untrusted,
+        "X" | "Y" => SignatureStatus::Expired,
+        "R" => SignatureStatus::Revoked,
+        "B" => SignatureStatus::Bad,
+        // E, or N for an SSH signature without an allowed signers file.
+        _ => SignatureStatus::Unchecked,
+    };
+    let mut field = || fields.next().unwrap_or_default().trim().to_string();
+    Ok(SignatureCheck { status, signer: field(), key: field() })
 }
 
 pub fn commit_info(paths: &RepoPaths, id: &str) -> Result<CommitInfo, GitError> {
@@ -490,6 +555,7 @@ pub fn commit_info_of(repo: &gix::Repository, oid: ObjectId) -> Result<CommitInf
         summary,
         body,
         message,
+        signed: is_signed(&c.data),
     })
 }
 

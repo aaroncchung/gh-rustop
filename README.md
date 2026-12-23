@@ -18,8 +18,9 @@ See [SPEC.md](SPEC.md) for the full specification.
 - **Diffs:** unified or split, syntax colours, word highlights, expand
   context, large-diff guard, image previews.
 - **History:** virtualised list over a streaming walk, search, commit
-  details, rename-aware file history and line-by-line blame. Use the file
-  icon in History or right-click a file to inspect its committed version.
+  details with signature checks, rename-aware file history and line-by-line
+  blame, including the blame before a given commit. Use the file icon in
+  History or right-click a file to inspect its committed version.
   Create branch/tag, checkout, revert, reset, reword, squash,
   reorder and cherry-pick, each with **Undo** backed by backup refs.
 - **Branches:** switch (leave or bring your changes), create, rename,
@@ -33,7 +34,7 @@ See [SPEC.md](SPEC.md) for the full specification.
   including forks.
 - **Links:** `x-github-client://` "Open in Desktop" links and
   `gh-rustop open <path-or-url>`; never clones or takes over the URL scheme
-  without asking.
+  without asking. Right-click a file or a line to copy its GitHub permalink.
 - Command palette (`Ctrl+Shift+P`), configurable shortcuts (`keymap.toml`),
   light/dark/system theme.
 
