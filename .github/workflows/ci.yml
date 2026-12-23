@@ -1,6 +1,6 @@
 name: CI
 
-# Least-privilege default token scope (R-61); only the tag-gated `release` job
+# Least-privilege default token scope (R-61); only `publish` in release.yml
 # elevates to `contents: write`.
 permissions:
   contents: read
@@ -8,7 +8,6 @@ permissions:
 on:
   push:
     branches: [main]
-    tags: ["v*"]
     paths-ignore:
       - "**/*.md"
       - "bench/results/**"
@@ -17,6 +16,7 @@ on:
       - "**/*.md"
       - "bench/results/**"
   workflow_dispatch:
+  workflow_call:
 
 concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}
@@ -463,10 +463,11 @@ jobs:
             target
           key: Windows-ctrl-v4-${{ steps.rust.outputs.cachekey }}-${{ steps.deps.outputs.key }}
 
+  # Runs for every commit on main so that release.yml only has to publish the
+  # result, and alongside the checks: release.yml requires the whole run to pass.
   package:
     name: package (${{ matrix.os }})
-    needs: [fmt, linux, windows-clippy, windows-tests, windows-controller]
-    if: startsWith(github.ref, 'refs/tags/v')
+    if: github.event_name == 'push'
     strategy:
       matrix:
         os: [ubuntu-24.04, windows-2025]
@@ -475,24 +476,13 @@ jobs:
       - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5
         with:
           persist-credentials: false
-      - name: Verify release tag matches Cargo.toml version
-        shell: bash
-        run: |
-          tag_ver="${GITHUB_REF_NAME#v}"
-          cargo_ver="$(sed -n '/^\[workspace\.package\]/,/^\[/{s/^version *= *"\([^"]*\)".*/\1/p;}' Cargo.toml)"
-          if [ -z "$cargo_ver" ]; then
-            echo "Could not read [workspace.package].version from Cargo.toml" >&2
-            exit 1
-          fi
-          if [ "$tag_ver" != "$cargo_ver" ]; then
-            echo "Release tag ($GITHUB_REF_NAME -> $tag_ver) does not match Cargo.toml version ($cargo_ver)" >&2
-            exit 1
-          fi
       - name: Exclude build directories from Windows Defender
         if: runner.os == 'Windows'
         shell: pwsh
         run: |
-          Add-MpPreference -ExclusionPath "$env:GITHUB_WORKSPACE", "$env:USERPROFILE\.cargo", "$env:TEMP", "$env:RUNNER_TEMP" -ErrorAction SilentlyContinue
+          # The workspace disk is much faster than C:, which halves the cache restore.
+          "CARGO_HOME=$env:RUNNER_WORKSPACE\cargo" >> $env:GITHUB_ENV
+          Add-MpPreference -ExclusionPath "$env:RUNNER_WORKSPACE", "$env:USERPROFILE\.cargo", "$env:TEMP", "$env:RUNNER_TEMP" -ErrorAction SilentlyContinue
           Set-MpPreference -DisableRealtimeMonitoring $true -ErrorAction SilentlyContinue
       - name: Stabilize vendored crate mtimes
         if: runner.os == 'Linux'
@@ -517,16 +507,16 @@ jobs:
         uses: actions/cache/restore@caa296126883cff596d87d8935842f9db880ef25 # v5
         with:
           path: |
-            ~/.cargo/bin/cargo-deb
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/registry/src
-            ~/.cargo/git/db
-            ~/.cargo/git/checkouts
+            ${{ env.CARGO_HOME }}/bin/cargo-deb
+            ${{ env.CARGO_HOME }}/registry/index
+            ${{ env.CARGO_HOME }}/registry/cache
+            ${{ env.CARGO_HOME }}/registry/src
+            ${{ env.CARGO_HOME }}/git/db
+            ${{ env.CARGO_HOME }}/git/checkouts
             target
-          key: ${{ runner.os }}-package-v3-${{ steps.rust.outputs.cachekey }}-${{ steps.deps.outputs.key }}
+          key: ${{ runner.os }}-package-v4-${{ steps.rust.outputs.cachekey }}-${{ steps.deps.outputs.key }}
           restore-keys: |
-            ${{ runner.os }}-package-v3-${{ steps.rust.outputs.cachekey }}-
+            ${{ runner.os }}-package-v4-${{ steps.rust.outputs.cachekey }}-
       - name: Linux build dependencies
         if: runner.os == 'Linux'
         run: |
@@ -558,7 +548,8 @@ jobs:
           if (-not (Test-Path target\release\gh_rustop.pdb)) {
             throw "Expected target\release\gh_rustop.pdb to be emitted (R-127)"
           }
-          $ver = $env:GITHUB_REF_NAME -replace '^v', ''
+          $ver = (cargo metadata --no-deps --format-version 1 | ConvertFrom-Json).packages.Where({ $_.name -eq 'gh-rustop' }).version
+          if (-not $ver) { throw "Could not read the gh-rustop version" }
           $iscc = Get-Command iscc -ErrorAction SilentlyContinue
           $isccPath = if ($iscc) { $iscc.Source } else { "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" }
           if (-not (Test-Path $isccPath)) {
@@ -589,7 +580,7 @@ jobs:
           path: dist/*
           if-no-files-found: error
       - name: Prune Cargo cache before save
-        if: (success() || failure()) && steps.cache.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
         shell: bash
         run: |
           rm -rf target/release/build/gh-rustop target/release/build/gh-rustop-* target/release/build/xtask target/debian
@@ -597,42 +588,14 @@ jobs:
           cargo_home=$(cygpath -u "${CARGO_HOME:-$HOME/.cargo}" 2>/dev/null || printf '%s' "${CARGO_HOME:-$HOME/.cargo}")
           rm -f "$cargo_home/credentials.toml"
       - uses: actions/cache/save@caa296126883cff596d87d8935842f9db880ef25 # v5
-        if: (success() || failure()) && steps.cache.outputs.cache-hit != 'true'
+        if: github.ref == 'refs/heads/main' && steps.cache.outputs.cache-hit != 'true'
         with:
           path: |
-            ~/.cargo/bin/cargo-deb
-            ~/.cargo/registry/index
-            ~/.cargo/registry/cache
-            ~/.cargo/registry/src
-            ~/.cargo/git/db
-            ~/.cargo/git/checkouts
+            ${{ env.CARGO_HOME }}/bin/cargo-deb
+            ${{ env.CARGO_HOME }}/registry/index
+            ${{ env.CARGO_HOME }}/registry/cache
+            ${{ env.CARGO_HOME }}/registry/src
+            ${{ env.CARGO_HOME }}/git/db
+            ${{ env.CARGO_HOME }}/git/checkouts
             target
-          key: ${{ runner.os }}-package-v3-${{ steps.rust.outputs.cachekey }}-${{ steps.deps.outputs.key }}
-
-  release:
-    name: publish GitHub Release
-    needs: [package]
-    if: startsWith(github.ref, 'refs/tags/v')
-    permissions:
-      contents: write
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
-        with:
-          path: release-artifacts
-          merge-multiple: true
-      - name: Attach release packages and checksums
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAG: ${{ github.ref_name }}
-        run: |
-          mapfile -t files < <(find release-artifacts -type f | sort)
-          if [ ${#files[@]} -eq 0 ]; then
-            echo "No release artifacts found" >&2
-            exit 1
-          fi
-          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
-            gh release upload "$TAG" "${files[@]}" --clobber --repo "$GITHUB_REPOSITORY"
-          else
-            gh release create "$TAG" "${files[@]}" --verify-tag --title "$TAG" --generate-notes --repo "$GITHUB_REPOSITORY"
-          fi
+          key: ${{ runner.os }}-package-v4-${{ steps.rust.outputs.cachekey }}-${{ steps.deps.outputs.key }}

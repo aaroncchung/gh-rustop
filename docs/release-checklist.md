@@ -3,6 +3,9 @@
 Run before tagging each release (SPEC §12, "Manual"). Tick every row on both
 operating systems unless it says otherwise.
 
+Push the `v*` tag as soon as the commit is on `main`. There's no need to wait for
+CI: the release waits for that run and publishes its packages.
+
 ## Build
 
 - [ ] `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` pass on Ubuntu and Windows

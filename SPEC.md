@@ -781,7 +781,7 @@ x-github-client://openRepo/<https-remote-url>[?branch=<b>][&pr=<n>][&filepath=<p
 ### 11.4 Builds
 
 - GitHub Actions on `windows-2025` and `ubuntu-24.04` runs `fmt`, `clippy -D warnings`, tests and packaging.
-- Builds a release artefact for each tag, with a checksum for each.
+- Every commit on `main` is packaged alongside its checks, with a checksum for each file. A tag publishes those packages once that run has passed. If there's no passing run for the tagged commit, the tag builds and tests it first.
 - Release profile: `lto = "fat"`, `codegen-units = 1`, `panic = "abort"` (set per profile; there is one binary), `strip = "debuginfo"`.
   - On Ubuntu, `strip = "debuginfo"` keeps the symbol table, so crash-report backtraces (§10) show function names instead of bare addresses. `strip = true` would remove it.
   - On Windows (MSVC), function names come from the `.pdb` file. CI keeps it for each release so crash reports can be symbolicated.
