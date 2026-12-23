@@ -93,11 +93,11 @@ pub static STATUS_APPLIED: std::sync::atomic::AtomicU64 = std::sync::atomic::Ato
 
 /// What one refresh of refs reads (blocking, via gix).
 pub(crate) struct RefsSnapshot {
-    head: Option<Head>,
-    branches: Vec<Branch>,
-    tags: Vec<Tag>,
-    remotes: Vec<Remote>,
-    labels: RefLabels,
+    pub head: Option<Head>,
+    pub branches: Vec<Branch>,
+    pub tags: Vec<Tag>,
+    pub remotes: Vec<Remote>,
+    pub labels: RefLabels,
 }
 
 impl Engine {
@@ -919,7 +919,7 @@ impl Engine {
         ));
     }
 
-    fn apply_refs(&mut self, snap: RefsSnapshot, stashes: Vec<ops::StashEntry>) {
+    pub(crate) fn apply_refs(&mut self, snap: RefsSnapshot, stashes: Vec<ops::StashEntry>) {
         let store = self.store.clone();
         let Some(r) = self.state.repo.as_deref_mut() else { return };
         let labels_changed = r.history.as_ref().map(|h| *h.labels != snap.labels).unwrap_or(false);
@@ -947,15 +947,9 @@ impl Engine {
         let def_branch = self.default_branch();
         if let Some(r) = self.state.repo.as_deref_mut() {
             r.default_branch = def_branch;
-            // M-32: compare against labels filtered with the graph's own
-            // options so an active filter (e.g. tags/remotes off or Current
-            // only) doesn't trigger a rebuild from chunk 0 on every refresh.
-            if let Some(options) = r.graph.as_ref().map(|g| g.options) {
-                let keep = options.current_only.then(|| r.graph_current_names());
-                let filtered = crate::graph::filter_labels(&labels, options, keep.as_deref());
-                if let Some(g) = r.graph.as_mut() {
-                    g.stale |= head_changed || *g.labels != filtered || g.default_branch != r.default_branch;
-                }
+            r.check_graph_refs(&labels, head_changed);
+            if let Some(b) = r.graph_build.as_mut() {
+                b.refs = Some(labels);
             }
         }
         if remotes_changed {

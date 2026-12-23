@@ -62,6 +62,23 @@ impl RepoState {
         names
     }
 
+    /// Marks the graph stale when `labels` or the default branch differ from
+    /// what it was built from. Labels are compared as the graph's own options
+    /// filter them (M-32), so an active filter (e.g. tags/remotes off or
+    /// Current only) doesn't trigger a rebuild on every refresh.
+    pub(crate) fn check_graph_refs(&mut self, labels: &refs::RefLabels, head_changed: bool) {
+        let Some(options) = self.graph.as_ref().map(|g| g.options) else { return };
+        let keep = options.current_only.then(|| self.graph_current_names());
+        let filtered = filter_labels(labels, options, keep.as_deref());
+        if let Some(g) = self.graph.as_mut() {
+            g.stale |= head_changed || *g.labels != filtered || g.default_branch != self.default_branch;
+        }
+    }
+
+    fn head_id(&self) -> Option<ObjectId> {
+        self.head.as_ref().and_then(|h| h.oid()).and_then(|o| ObjectId::from_hex(o.as_bytes()).ok())
+    }
+
     /// Whether a local branch is included in the current Graph scope.
     pub fn graph_includes_local(&self, b: &Branch) -> bool {
         if b.is_remote {
@@ -94,14 +111,14 @@ impl Engine {
         let id = r.id;
         let paths = r.paths.clone();
         let options = r.graph_options;
-        let head = r.head.as_ref().and_then(|h| h.oid()).and_then(|o| ObjectId::from_hex(o.as_bytes()).ok());
+        let head = r.head_id();
         let keep = options.current_only.then(|| r.graph_current_names());
         let default_branch = r.default_branch.clone();
         let limit = r.graph.as_ref().map_or(0, |g| g.rows) + ANCHOR_LIMIT;
         let fetch_prs = r.is_github && r.prs.fetched_at.is_none() && !r.prs.loading;
         let generation = self.id();
         if let Some(r) = self.repo_mut() {
-            r.graph_build = Some(generation);
+            r.graph_build = Some(GraphBuild { generation, refs: None });
         }
         self.spawn_blocking(
             move || -> Result<_, GitError> {
@@ -135,12 +152,15 @@ impl Engine {
                 Ok(g)
             },
             move |e, res| {
-                let Some(r) = e.repo_mut_if(id).filter(|r| r.graph_build == Some(generation)) else { return };
-                r.graph_build = None;
+                let Some(r) = e.repo_mut_if(id) else { return };
+                let Some(build) = r.graph_build.take_if(|b| b.generation == generation) else { return };
                 match res {
                     Ok(g) => {
                         r.graph_error = None;
                         let query = r.graph.replace(g).and_then(|old| old.search).map(|s| s.query);
+                        if let Some(labels) = build.refs {
+                            r.check_graph_refs(&labels, r.head_id() != head);
+                        }
                         e.search_graph(query.unwrap_or_default());
                     }
                     Err(err) => {
