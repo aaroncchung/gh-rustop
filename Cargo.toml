@@ -4,7 +4,7 @@ members = ["crates/*", "xtask"]
 default-members = ["crates/app"]
 
 [workspace.package]
-version = "0.2.28"
+version = "0.2.29"
 edition = "2024"
 license = "MIT"
 
@@ -97,8 +97,9 @@ debug = false
 # longer defines on Linux. vendor/xattr is 0.2.3 with that one constant fixed.
 xattr = { path = "vendor/xattr" }
 # gpui 0.2.2 and gpui-component 0.5.1 with CPU/memory patches (demand-driven
-# Windows VSync, DXGI trim, cursor blink stops on blur, shared element ids, ...).
+# Windows VSync, DXGI trim, cursor blink stops on blur, shared element ids, ...)
+# and a fix for tooltips drawing over menus.
 # The repo's first commit is the unmodified crates.io source; the rest are the
 # patches.
-gpui = { git = "https://github.com/aaroncchung/gpui-patched", rev = "7022c59" }
-gpui-component = { git = "https://github.com/aaroncchung/gpui-patched", rev = "7022c59" }
+gpui = { git = "https://github.com/aaroncchung/gpui-patched", rev = "c25c233" }
+gpui-component = { git = "https://github.com/aaroncchung/gpui-patched", rev = "c25c233" }

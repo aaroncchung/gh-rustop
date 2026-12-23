@@ -457,8 +457,8 @@ pub struct RepoState {
     pub graph_options: GraphOptions,
     /// Why the graph couldn't be built; cleared when the refs change.
     pub graph_error: Option<String>,
-    /// The generation of the graph build in flight.
-    pub graph_build: Option<u64>,
+    /// The graph build in flight.
+    pub graph_build: Option<GraphBuild>,
     /// The stash the Stashes panel shows; None while the panel is closed.
     pub stash_view: Option<StashView>,
     pub conflicts: Option<ConflictState>,
@@ -1023,6 +1023,13 @@ mod fingerprint_tests {
         assert_ne!(diff_lines_fingerprint(&small), diff_lines_fingerprint(&big));
         assert_ne!(diff_lines_fingerprint(&small), diff_lines_fingerprint(&edited));
     }
+}
+
+#[derive(Debug, Clone)]
+pub struct GraphBuild {
+    pub generation: u64,
+    /// The latest refs read since it started, which it may have missed.
+    pub refs: Option<Arc<RefLabels>>,
 }
 
 impl RepoState {

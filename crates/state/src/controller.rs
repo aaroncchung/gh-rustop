@@ -1665,6 +1665,50 @@ mod tests {
         rx.await.expect("engine ran the closure")
     }
 
+    #[tokio::test]
+    async fn refs_that_change_during_a_graph_build_leave_it_stale() {
+        use crate::repos::RefsSnapshot;
+        use gh_rustop_git::refs::{self, RefLabel, RefLabelKind};
+
+        let (home, dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        for args in
+            [&["init", "-q", "-b", "main"][..], &["-c", "user.name=T", "-c", "user.email=t@example.com", "commit", "-q", "--allow-empty", "-m", "first"]]
+        {
+            assert!(std::process::Command::new("git").current_dir(dir.path()).args(args).status().unwrap().success());
+        }
+        let paths = gh_rustop_git::repo::discover(dir.path()).unwrap();
+        let ctrl = controller(home.path());
+        let snapshot = {
+            let paths = paths.clone();
+            move || {
+                let r = refs::read_all(&paths).unwrap();
+                RefsSnapshot { head: r.head, branches: r.branches, tags: r.tags, remotes: r.remotes, labels: r.labels }
+            }
+        };
+        on_engine(&ctrl, move |e| {
+            e.state.selected = Some(1);
+            e.state.repo = Some(Box::new(RepoState::new(1, paths, "repo".into())));
+            e.apply_refs(snapshot(), Vec::new());
+            e.load_graph(None);
+            // The build finishes after this, and never sees the new branch.
+            let mut late = snapshot();
+            late.labels.by_commit.values_mut().next().unwrap().push(RefLabel { name: "late".into(), kind: RefLabelKind::Local });
+            e.apply_refs(late, Vec::new());
+        })
+        .await;
+        for stale in [true, false] {
+            let built = async {
+                while on_engine(&ctrl, |e| e.repo().unwrap().graph_build.is_some()).await {
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            };
+            tokio::time::timeout(Duration::from_secs(10), built).await.unwrap();
+            assert_eq!(on_engine(&ctrl, |e| e.repo().unwrap().graph.as_ref().unwrap().stale).await, stale);
+            // Nothing changes during the next build.
+            on_engine(&ctrl, |e| e.load_graph(None)).await;
+        }
+    }
+
     // R-159: an answer reaches only the prompt it was given for, and only
     // while its repo is still selected.
     #[tokio::test]
