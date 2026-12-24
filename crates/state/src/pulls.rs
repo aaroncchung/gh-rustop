@@ -42,8 +42,9 @@ pub enum PrChange {
     },
     /// Posts a line comment on its own, outside any review.
     CommentOnLine(DraftComment),
-    /// Submits the drafts with a verdict.
+    /// Submits the drafts with a verdict on the commit the user saw.
     Review {
+        head_oid: String,
         verdict: ReviewVerdict,
         body: String,
     },
@@ -276,6 +277,8 @@ impl Engine {
                 let at = path.and_then(|p| files.entries.iter().position(|f| f.new_path == p)).unwrap_or(0);
                 v.files = Some(Arc::new(files));
                 if !same || v.diff.is_none() {
+                    // Comments on the old diff's lines would name the new commit.
+                    v.diff = None;
                     e.select_pr_file(at);
                 }
             },
@@ -321,19 +324,25 @@ impl Engine {
         self.store.answer(repo_id, key).ok().flatten().and_then(|s| serde_json::from_str(&s).ok()).unwrap_or_default()
     }
 
-    /// Changes the stored drafts of a PR, and the ones on screen if it's open.
+    /// Changes the stored drafts of a PR, and the ones on screen if it's
+    /// open. Those change even when saving fails, so no text is lost.
     fn update_drafts(&mut self, repo_id: RepoId, key: &str, f: impl FnOnce(&mut Vec<DraftComment>)) -> Result<(), String> {
         let mut drafts = self.stored_drafts(repo_id, key);
-        f(&mut drafts);
-        let json = if drafts.is_empty() { None } else { Some(serde_json::to_string(&drafts).map_err(|e| e.to_string())?) };
-        self.store.set_answer(repo_id, key, json.as_deref()).map_err(|e| e.to_string())?;
+        let mut shown = None;
         if let Some(r) = self.repo_mut_if(repo_id)
             && let Some(owner_repo) = r.prs.owner_repo.clone()
-            && let Some(v) = r.prs.view.as_mut().filter(|v| drafts_key(&owner_repo, v.pr.number) == key)
         {
+            shown = r.prs.view.as_mut().filter(|v| drafts_key(&owner_repo, v.pr.number) == key);
+        }
+        if let Some(v) = &shown {
+            drafts = v.drafts.to_vec();
+        }
+        f(&mut drafts);
+        let json = if drafts.is_empty() { None } else { Some(serde_json::to_string(&drafts).map_err(|e| e.to_string())?) };
+        if let Some(v) = shown {
             v.drafts = Arc::new(drafts);
         }
-        Ok(())
+        self.store.set_answer(repo_id, key, json.as_deref()).map_err(|e| e.to_string())
     }
 
     /// Adds `add` to the review being written on PR `number`, replacing `remove`.
@@ -350,7 +359,7 @@ impl Engine {
             }
         });
         if let Err(err) = res {
-            self.error_text("Couldn't save the comment", &err, None);
+            self.error_text("Couldn't save your review comments", &format!("{err}. The change is only kept while this pull request stays open."), None);
         }
     }
 
@@ -701,7 +710,7 @@ async fn send_change(
         PrChange::Reply { first, body } => gh.reply_to_thread(owner, name, d.number, first, &body).await,
         PrChange::SetResolved { thread, resolved } => gh.set_thread_resolved(&thread, resolved).await,
         PrChange::CommentOnLine(c) => gh.comment_on_line(owner, name, d.number, &c).await,
-        PrChange::Review { verdict, body } => {
+        PrChange::Review { head_oid, verdict, body } => {
             // Already sent when this runs again with a fresh token.
             let sent = posted.lock().clone();
             let drafts: Vec<&DraftComment> = drafts.iter().filter(|c| !sent.contains(c)).collect();
@@ -709,7 +718,7 @@ async fn send_change(
             // written on, so comments on older ones go first, on their own.
             let mut older: Vec<&str> = Vec::new();
             for c in &drafts {
-                if c.head_oid != d.head_oid && !older.contains(&c.head_oid.as_str()) {
+                if c.head_oid != head_oid && !older.contains(&c.head_oid.as_str()) {
                     older.push(&c.head_oid);
                 }
             }
@@ -718,9 +727,9 @@ async fn send_change(
                 gh.submit_review(&d.id, oid, ReviewVerdict::Comment, "", &group).await?;
                 posted.lock().extend(group);
             }
-            let current: Vec<DraftComment> = drafts.iter().filter(|c| c.head_oid == d.head_oid).copied().cloned().collect();
+            let current: Vec<DraftComment> = drafts.iter().filter(|c| c.head_oid == head_oid).copied().cloned().collect();
             if older.is_empty() || verdict != ReviewVerdict::Comment || !body.is_empty() || !current.is_empty() {
-                gh.submit_review(&d.id, &d.head_oid, verdict, &body, &current).await?;
+                gh.submit_review(&d.id, &head_oid, verdict, &body, &current).await?;
                 posted.lock().extend(current);
             }
             Ok(())
@@ -744,6 +753,11 @@ async fn send_change(
 async fn delete_remote_backed_up(ctx: &OpCtx, b: &MergedBranch, net: &[(String, String)]) -> Result<(), GitError> {
     let (remote, branch, merged) = (b.remote.as_str(), b.branch.as_str(), b.oid.as_str());
     let push_url = check_push_urls(ctx, remote, None, "").await?;
+    // A remote can fetch from the PR's repository but push to a fork of it.
+    let fetch_url = ctx.runner.cmd(ctx.wd()).args(["remote", "get-url", "--", remote]).run().await?.stdout_trimmed();
+    if push_url != fetch_url && url::owner_repo_of(&push_url).is_none_or(|(o, n)| (o, n) != (b.owner.clone(), b.name.clone())) {
+        return Err(GitError::other(format!("'{remote}' pushes to another repository than the pull request's, so {branch} was kept.")));
+    }
     let src = format!("refs/heads/{branch}");
     let Some(fetched) = ops::fetch_ref_isolated(&ctx.runner, ctx.wd(), &push_url, &src, "branch-delete", net).await? else { return Ok(()) };
     let result = async {
@@ -925,20 +939,61 @@ mod tests {
         assert!(ctrl.wait_for(WAIT, |s| view(s).is_some_and(|v| v.detail.is_some())).await);
         assert_eq!(view(&ctrl.snapshot()).unwrap().drafts[..], [draft(1, &old), draft(2, &head)]);
 
-        let review = || Action::ChangePullRequest { number: 7, change: PrChange::Review { verdict: ReviewVerdict::Approve, body: "ok".into() } };
-        ctrl.send(review());
+        let review = |head_oid: &str| Action::ChangePullRequest {
+            number: 7,
+            change: PrChange::Review { head_oid: head_oid.into(), verdict: ReviewVerdict::Approve, body: "ok".into() },
+        };
+        ctrl.send(review(&head));
         assert!(ctrl.wait_for(WAIT, |s| view(s).is_some_and(|v| v.answered == 1)).await);
         let s = ctrl.snapshot();
         assert_eq!(view(&s).unwrap().post_error.as_deref(), Some("Something broke"));
         assert_eq!(view(&s).unwrap().drafts[..], [draft(2, &head)], "only what GitHub accepted is gone");
 
-        ctrl.send(review());
+        ctrl.send(review(&head));
         assert!(ctrl.wait_for(WAIT, |s| view(s).is_some_and(|v| v.answered == 2)).await);
         let s = ctrl.snapshot();
         assert_eq!((view(&s).unwrap().post_error.as_deref(), view(&s).unwrap().drafts.len()), (None, 0));
+        // One that began before the last push is on the commit it began on.
+        ctrl.send(review(&old));
+        assert!(ctrl.wait_for(WAIT, |s| view(s).is_some_and(|v| v.answered == 3)).await);
+        assert_eq!(requests.lock().pop().unwrap()["variables"]["input"]["commitOID"], json!(old));
         let sent: Vec<Value> = requests.lock().iter().map(|r| r["variables"]["input"].clone()).collect();
         let summary: Vec<_> = sent.iter().map(|i| (i["commitOID"].clone(), i["event"].clone(), i["threads"][0]["line"].clone())).collect();
         assert_eq!(summary, [(json!(old), json!("COMMENT"), json!(1)), (json!(head), json!("APPROVE"), json!(2)), (json!(head), json!("APPROVE"), json!(2))]);
+    }
+
+    #[tokio::test]
+    async fn a_draft_that_cannot_be_saved_stays_on_screen() {
+        let (home, repo, remote) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (ctrl, _, head) = open_pr(home.path(), repo.path(), remote.path(), |_, _| None).await;
+        // Nothing can be stored for a repository that isn't in the database.
+        on_engine(&ctrl, |e| e.store.remove_repo(e.state.selected.unwrap()).unwrap()).await;
+        for line in [1, 2] {
+            ctrl.send(Action::ChangeReviewDrafts { number: 7, remove: None, add: Some(draft(line, &head)) });
+        }
+        assert!(ctrl.wait_for(WAIT, |s| !s.errors.is_empty()).await);
+        ctrl.flush().await;
+        assert_eq!(view(&ctrl.snapshot()).unwrap().drafts[..], [draft(1, &head), draft(2, &head)]);
+    }
+
+    #[tokio::test]
+    async fn merging_keeps_a_forks_branch_of_the_same_name() {
+        let (home, repo, remote) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (ctrl, _, head) = open_pr(home.path(), repo.path(), remote.path(), |query, _| {
+            let count = json!({ "data": { "repository": { "pullRequests": { "totalCount": 0 } } } });
+            query.contains("totalCount").then_some(("200 OK", count))
+        })
+        .await;
+        let fork = tempfile::tempdir().unwrap();
+        git(fork.path(), &["clone", "-q", "--bare", remote.path().to_str().unwrap(), "."]);
+        git(repo.path(), &["remote", "set-url", "--push", "origin", fork.path().to_str().unwrap()]);
+        let change = PrChange::Merge { head_oid: head, method: MergeMethod::Merge, delete_branch: true };
+        ctrl.send(Action::ChangePullRequest { number: 7, change });
+        assert!(ctrl.wait_for(WAIT, |s| !s.errors.is_empty()).await);
+        assert!(format!("{:?}", ctrl.snapshot().errors).contains("pushes to another repository"), "{:?}", ctrl.snapshot().errors);
+        for dir in [fork.path(), remote.path()] {
+            assert!(!git(dir, &["branch", "--list", "feature"]).is_empty());
+        }
     }
 
     #[tokio::test]

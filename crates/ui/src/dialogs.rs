@@ -108,7 +108,10 @@ pub enum Modal {
     CoAuthors,
     Update,
     // About the pull request on screen.
-    PrReview,
+    /// `head_oid` is the commit the user saw.
+    PrReview {
+        head_oid: String,
+    },
     /// `head_oid` is the commit the user saw.
     PrMerge {
         head_oid: String,
@@ -125,7 +128,7 @@ pub enum Modal {
 
 impl Modal {
     pub fn is_pr(&self) -> bool {
-        matches!(self, Modal::PrReview | Modal::PrMerge { .. } | Modal::PrEdit { .. } | Modal::PrClose | Modal::PrLabels | Modal::PrReviewers)
+        matches!(self, Modal::PrReview { .. } | Modal::PrMerge { .. } | Modal::PrEdit { .. } | Modal::PrClose | Modal::PrLabels | Modal::PrReviewers)
     }
 
     /// Modals that act on the repo selected when they opened (R-159). They
@@ -152,7 +155,7 @@ impl Modal {
             | Modal::StashSelected { .. }
             | Modal::ConfirmAbort
             | Modal::ConfirmReset { .. }
-            | Modal::PrReview
+            | Modal::PrReview { .. }
             | Modal::PrMerge { .. }
             | Modal::PrEdit { .. }
             | Modal::PrClose
@@ -273,7 +276,7 @@ impl AppView {
         }
         match &m {
             Modal::PrLabels | Modal::PrReviewers => focus_filter = true,
-            Modal::PrReview => {
+            Modal::PrReview { .. } => {
                 let text = self.kept_review_text();
                 clear(&self.body.clone(), &text, window, cx);
                 focus_body = true;
@@ -436,7 +439,7 @@ impl AppView {
             if matches!(self.modal, Modal::File(_)) {
                 self.send_modal_repo_action(Action::ReadFileHistory(None));
             }
-            if self.modal == Modal::PrReview {
+            if matches!(self.modal, Modal::PrReview { .. }) {
                 self.keep_review_text(cx);
             }
             self.summary_key = None;
@@ -833,7 +836,7 @@ impl AppView {
                 }
             }
             // They close once GitHub accepts the change.
-            Modal::PrReview | Modal::PrMerge { .. } | Modal::PrEdit { .. } | Modal::PrClose => {
+            Modal::PrReview { .. } | Modal::PrMerge { .. } | Modal::PrEdit { .. } | Modal::PrClose => {
                 close = false;
                 self.confirm_pr_modal(a, window, cx);
             }
@@ -1129,7 +1132,7 @@ impl AppView {
         h_flex().gap_2().child(self.cancel_button(cx)).children(ok).into_any_element()
     }
 
-    pub(crate) fn labeled(&self, label: &str, input: &Entity<gpui_component::input::InputState>) -> Div {
+    fn labeled(&self, label: &str, input: &Entity<gpui_component::input::InputState>) -> Div {
         v_flex().gap_1().child(div().text_sm().child(label.to_string())).child(Input::new(input))
     }
 
@@ -1141,7 +1144,7 @@ impl AppView {
             Modal::None | Modal::Clone => return None,
             Modal::Palette | Modal::RepoSwitcher | Modal::Branches(_) | Modal::CherryPickTo { .. } | Modal::CoAuthors => return None,
             Modal::PrLabels | Modal::PrReviewers => return None,
-            Modal::PrReview | Modal::PrMerge { .. } | Modal::PrEdit { .. } | Modal::PrClose => {
+            Modal::PrReview { .. } | Modal::PrMerge { .. } | Modal::PrEdit { .. } | Modal::PrClose => {
                 let (title, body, ok) = self.render_pr_modal(cx)?;
                 (title, body, self.footer(ok, cx), true)
             }

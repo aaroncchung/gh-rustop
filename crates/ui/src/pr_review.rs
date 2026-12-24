@@ -148,6 +148,8 @@ pub struct PrUi {
     pub method: usize,
     /// The labels or reviewers ticked.
     pub picks: Vec<String>,
+    /// The ones that were when the picker opened.
+    pub picks_before: Vec<String>,
     /// What a new PR merges into.
     pub base: String,
     /// The new PR already selected.
@@ -181,6 +183,7 @@ impl PrUi {
             verdict: ReviewVerdict::Comment,
             method: 0,
             picks: Vec::new(),
+            picks_before: Vec::new(),
             base: String::new(),
             created_seen: None,
         }
@@ -376,7 +379,7 @@ impl AppView {
             }
             Sent::Text(t) => self.close_editor(&t, window, cx),
             Sent::Dialog if self.modal.is_pr() => {
-                if matches!(self.modal, crate::dialogs::Modal::PrReview) {
+                if matches!(self.modal, crate::dialogs::Modal::PrReview { .. }) {
                     self.body.update(cx, |s, cx| s.set_value("", window, cx));
                 }
                 self.close_local_modal(window, cx);

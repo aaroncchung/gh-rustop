@@ -235,6 +235,7 @@ impl AppView {
         let head = pr.head_owner.as_ref().filter(|_| pr.is_cross_repository).map(|o| format!("{o}:{}", pr.head_ref)).unwrap_or_else(|| pr.head_ref.clone());
         let url = pr.url.clone();
         let head_oid = d.map(|d| d.head_oid.clone());
+        let review_oid = head_oid.clone().unwrap_or_default();
         let actions = h_flex()
             .flex_none()
             .gap_2()
@@ -253,7 +254,7 @@ impl AppView {
                     .when(open && d.is_some_and(|d| !d.is_author), |b| b.primary())
                     .label(if drafts > 0 { format!("Review ({drafts})…") } else { "Review…".into() })
                     .disabled(d.is_none())
-                    .on_click(cx.listener(|this, _, w, cx| this.open_modal(Modal::PrReview, w, cx))),
+                    .on_click(cx.listener(move |this, _, w, cx| this.open_modal(Modal::PrReview { head_oid: review_oid.clone() }, w, cx))),
             )
             .when_some(head_oid.filter(|_| open), |el, head_oid| {
                 el.child(

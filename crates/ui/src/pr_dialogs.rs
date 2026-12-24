@@ -107,13 +107,14 @@ impl AppView {
         self.pr.failed = None;
         let Some(d) = self.pr_detail() else { return };
         match m {
-            Modal::PrReview => self.pr.verdict = ReviewVerdict::Comment,
+            Modal::PrReview { .. } => self.pr.verdict = ReviewVerdict::Comment,
             Modal::PrMerge { .. } => self.pr.method = 0,
             Modal::PrLabels => self.pr.picks = d.labels.iter().map(|l| l.id.clone()).collect(),
             Modal::PrReviewers => self.pr.picks = d.reviewers.iter().map(reviewer_key).collect(),
             _ => {}
         }
         if matches!(m, Modal::PrLabels | Modal::PrReviewers) {
+            self.pr.picks_before.clone_from(&self.pr.picks);
             self.send_modal_repo_action(Action::LoadPrChoices);
         }
     }
@@ -149,10 +150,9 @@ impl AppView {
 
     /// Sends the labels or reviewers that were ticked.
     pub(crate) fn save_pr_choices(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(d) = self.pr_detail() else { return };
         let labels = self.modal == Modal::PrLabels;
-        let before: Vec<String> = if labels { d.labels.iter().map(|l| l.id.clone()).collect() } else { d.reviewers.iter().map(reviewer_key).collect() };
-        let (add, remove) = changes(&before, &self.pr.picks);
+        // Not what it has now: others may have changed that meanwhile.
+        let (add, remove) = changes(&self.pr.picks_before, &self.pr.picks);
         if add.is_empty() && remove.is_empty() {
             return self.close_local_modal(window, cx);
         }
@@ -166,11 +166,11 @@ impl AppView {
     }
 
     /// Whether the review can be sent as it is.
-    fn review_ready(&self, d: &PrDetail, cx: &App) -> bool {
+    fn review_ready(&self, d: &PrDetail, head_oid: &str, cx: &App) -> bool {
         let says_something = !self.body.read(cx).value().trim().is_empty();
         let drafts = self.pr_view().map_or(0, |v| v.drafts.len());
         match self.pr.verdict {
-            ReviewVerdict::Approve => can_judge(d),
+            ReviewVerdict::Approve => can_judge(d) && head_oid == d.head_oid,
             ReviewVerdict::RequestChanges => can_judge(d) && (says_something || drafts > 0),
             ReviewVerdict::Comment => says_something || drafts > 0,
         }
@@ -181,7 +181,7 @@ impl AppView {
         let (Some(d), false) = (self.pr_detail(), self.pr_busy()) else { return };
         let body = self.body.read(cx).value().trim().to_string();
         let change = match self.modal.clone() {
-            Modal::PrReview if self.review_ready(&d, cx) => PrChange::Review { verdict: self.pr.verdict, body },
+            Modal::PrReview { head_oid } if self.review_ready(&d, &head_oid, cx) => PrChange::Review { head_oid, verdict: self.pr.verdict, body },
             Modal::PrMerge { head_oid } if merge_blocker(&d).is_none() => {
                 let Some(method) = d.merge_methods.get(self.pr.method).copied() else { return };
                 PrChange::Merge { head_oid, method, delete_branch: self.flag && !d.is_cross_repository }
@@ -206,9 +206,18 @@ impl AppView {
         let error = self.pr.error(&Sent::Dialog);
         let note = |s: String| div().text_size(m.small).text_color(p.muted).child(s);
         let (title, body, ok): (SharedString, Div, Button) = match self.modal.clone() {
-            Modal::PrReview => {
-                let ready = self.review_ready(&d, cx);
-                (format!("Review #{}", d.number).into(), self.render_review_form(&d, cx), self.ok_button("ok", "Submit review", cx).disabled(!ready))
+            Modal::PrReview { head_oid } => {
+                let ready = self.review_ready(&d, &head_oid, cx);
+                let stale = self.pr.verdict == ReviewVerdict::Approve && head_oid != d.head_oid;
+                let body = self.render_review_form(&d, sending, cx).when(stale, |el| {
+                    el.child(
+                        div()
+                            .text_size(m.small)
+                            .text_color(p.warn)
+                            .child("New commits were pushed since you opened this. Close it and look at them before you approve."),
+                    )
+                });
+                (format!("Review #{}", d.number).into(), body, self.ok_button("ok", "Submit review", cx).disabled(!ready))
             }
             Modal::PrMerge { head_oid } => {
                 let blocker = merge_blocker(&d);
@@ -244,7 +253,10 @@ impl AppView {
                 (format!("Merge #{}", d.number).into(), body, ok)
             }
             Modal::PrEdit { .. } => {
-                let body = v_flex().gap_3().child(self.labeled("Title", &self.field_a)).child(self.labeled("Description", &self.body));
+                let body = v_flex()
+                    .gap_3()
+                    .child(v_flex().gap_1().child(div().text_sm().child("Title")).child(Input::new(&self.field_a).disabled(sending)))
+                    .child(v_flex().gap_1().child(div().text_sm().child("Description")).child(Input::new(&self.body).disabled(sending)));
                 let empty = self.field_a.read(cx).value().trim().is_empty();
                 (format!("Edit #{}", d.number).into(), body, self.ok_button("ok", "Save", cx).disabled(empty))
             }
@@ -266,7 +278,7 @@ impl AppView {
         }))
     }
 
-    fn render_review_form(&mut self, d: &PrDetail, cx: &mut Context<Self>) -> Div {
+    fn render_review_form(&mut self, d: &PrDetail, sending: bool, cx: &mut Context<Self>) -> Div {
         let p = self.palette(cx);
         let m = self.metrics();
         let note = |s: &'static str| div().text_size(m.small).text_color(p.muted).child(s);
@@ -307,7 +319,7 @@ impl AppView {
                     "It isn't open, so you can only comment on it."
                 }))
             })
-            .child(Input::new(&self.body))
+            .child(Input::new(&self.body).disabled(sending))
             .child(match drafts.len() {
                 0 => note("To comment on a line, click its number in the Files tab."),
                 1 => note("1 line comment is posted with it:"),
