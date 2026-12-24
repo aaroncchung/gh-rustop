@@ -344,7 +344,7 @@ impl AppView {
         let m = self.metrics();
         let view = cx.entity().downgrade();
         let (bases, base) = (form.bases.clone(), self.pr.base.clone());
-        let url = form.compare_url.clone();
+        let url = form.compare_url(&base);
         let pick = Button::new("pr-base-branch").small().label(base.clone()).dropdown_caret(true).disabled(form.busy).dropdown_menu(move |menu, _, _| {
             bases.iter().fold(menu.max_h(px(280.)).scrollable(true), |menu, b| {
                 let name = b.clone();

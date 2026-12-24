@@ -170,7 +170,7 @@ impl Engine {
             }
             return;
         }
-        if let Some(task) = self.pr_files_task.take() {
+        for task in [self.pr_files_task.take(), self.pr_diff_task.take()].into_iter().flatten() {
             task.abort();
         }
         let id = self.id();
@@ -247,10 +247,13 @@ impl Engine {
     fn load_pr_files(&mut self) {
         let Some((r, v, _)) = self.pr_view() else { return };
         let (Some(d), Some(remote)) = (v.detail.clone(), r.prs.base_remote.clone()) else { return };
+        let (id, wd) = (v.id, r.paths.workdir.clone());
         if v.files.as_ref().is_some_and(|f| f.base_oid == d.base_oid && f.head_oid == d.head_oid) {
+            if let Some(v) = self.pr_view_mut(id) {
+                v.files_error = None;
+            }
             return;
         }
-        let (id, wd) = (v.id, r.paths.workdir.clone());
         let (runner, guard) = self.helper_runner(NETWORK);
         let net = self.network_config();
         if let Some(task) = self.pr_files_task.take() {
@@ -299,17 +302,19 @@ impl Engine {
             }
             v.selected_file = Some(i);
         }
-        if let Some(task) = self.pr_files_task.take() {
+        if let Some(task) = self.pr_diff_task.take() {
             task.abort();
         }
-        self.pr_files_task = Some(self.spawn(
+        let of = files.clone();
+        self.pr_diff_task = Some(self.spawn(
             async move {
                 let diff = read_file_diff(&runner, &wd, &files.head_oid, Some(&files.merge_base), &files.entries[i], &diffs).await;
                 drop(guard);
                 diff
             },
             move |e, res| {
-                let Some(v) = e.pr_view_mut(id).filter(|v| v.selected_file == Some(i)) else { return };
+                let current = |v: &&mut PrView| v.selected_file == Some(i) && v.files.as_ref().is_some_and(|f| Arc::ptr_eq(f, &of));
+                let Some(v) = e.pr_view_mut(id).filter(current) else { return };
                 match res {
                     Ok(d) => v.diff = Some(d),
                     Err(err) => e.error("Couldn't load the diff", &err),
@@ -542,6 +547,8 @@ impl Engine {
                 r.prs.closed_loading = false;
                 match res {
                     Ok(list) if same_account => {
+                        // The open ones may not have loaded.
+                        r.prs.owner_repo = Some(format!("{}/{}", base.0, base.1));
                         r.prs.closed = Some(Arc::new(list));
                         r.prs.closed_error = None;
                     }
@@ -581,9 +588,9 @@ impl Engine {
             .and_then(|s| s.trim().strip_prefix(&format!("ref: refs/remotes/{base_remote}/")).map(String::from))
             .unwrap_or_else(|| "main".into());
         let branch = info.upstream_branch.clone().unwrap_or(info.name.clone());
-        let compare_url = url::compare_url(&owner, &name, &base, head_owner.as_deref(), &branch);
         // Signed out, GitHub's own page still works.
         if self.token.is_none() {
+            let compare_url = url::compare_url(&owner, &name, &base, head_owner.as_deref(), &branch);
             if let Err(err) = gh_rustop_platform::launch::open_url(&compare_url) {
                 self.error_text("Couldn't open the browser", &err.to_string(), None);
             }
@@ -613,7 +620,6 @@ impl Engine {
             head,
             bases,
             unpushed: info.ahead,
-            compare_url,
             draft: NewPullRequest { base: base.clone(), ..Default::default() },
             busy: false,
             error: None,
@@ -748,6 +754,15 @@ async fn send_change(
     }
 }
 
+/// Whether `push_url` is `owner/name` on GitHub. A URL that doesn't say,
+/// such as one with an SSH host alias, has to be the one the PRs came from.
+fn pushes_to(push_url: &str, fetch_url: &str, owner: &str, name: &str) -> bool {
+    match url::owner_repo_of(push_url) {
+        Some((o, n)) => o == owner && n == name,
+        None => push_url == fetch_url,
+    }
+}
+
 /// Deletes `branch` from `remote` after backing it up, only while it's still
 /// the commit that was merged.
 async fn delete_remote_backed_up(ctx: &OpCtx, b: &MergedBranch, net: &[(String, String)]) -> Result<(), GitError> {
@@ -755,7 +770,7 @@ async fn delete_remote_backed_up(ctx: &OpCtx, b: &MergedBranch, net: &[(String, 
     let push_url = check_push_urls(ctx, remote, None, "").await?;
     // A remote can fetch from the PR's repository but push to a fork of it.
     let fetch_url = ctx.runner.cmd(ctx.wd()).args(["remote", "get-url", "--", remote]).run().await?.stdout_trimmed();
-    if push_url != fetch_url && url::owner_repo_of(&push_url).is_none_or(|(o, n)| (o, n) != (b.owner.clone(), b.name.clone())) {
+    if !pushes_to(&push_url, &fetch_url, &b.owner, &b.name) {
         return Err(GitError::other(format!("'{remote}' pushes to another repository than the pull request's, so {branch} was kept.")));
     }
     let src = format!("refs/heads/{branch}");
@@ -994,6 +1009,36 @@ mod tests {
         for dir in [fork.path(), remote.path()] {
             assert!(!git(dir, &["branch", "--list", "feature"]).is_empty());
         }
+    }
+
+    #[test]
+    fn a_branch_is_only_deleted_from_the_pull_requests_repository() {
+        let (ours, ssh, fork) = ("https://github.com/O/r.git", "git@github.com:o/r.git", "https://github.com/me/r.git");
+        assert!(pushes_to(ours, ours, "o", "r"));
+        assert!(pushes_to(ssh, ours, "o", "r"));
+        assert!(!pushes_to(fork, ours, "o", "r"));
+        // The remote was changed after the pull requests loaded.
+        assert!(!pushes_to(fork, fork, "o", "r"));
+        assert!(pushes_to("git@work:o/r.git", "git@work:o/r.git", "o", "r"));
+        assert!(!pushes_to("git@work:me/r.git", ours, "o", "r"));
+    }
+
+    #[tokio::test]
+    async fn picking_a_file_does_not_stop_new_commits_from_loading() {
+        let (home, repo, remote) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        let (ctrl, _, _) = open_pr(home.path(), repo.path(), remote.path(), |_, _| None).await;
+        git(remote.path(), &["checkout", "-q", "feature"]);
+        let newer = commit(remote.path(), "a.txt", "1\n2\n3\n4\n", "more");
+        let head = newer.clone();
+        on_engine(&ctrl, move |e| {
+            let v = e.repo_mut().unwrap().prs.view.as_mut().unwrap();
+            Arc::make_mut(v.detail.as_mut().unwrap()).head_oid = head;
+            e.load_pr_files();
+            e.select_pr_file(0);
+        })
+        .await;
+        let loaded = |s: &AppState| view(s).is_some_and(|v| v.diff.is_some() && v.files.as_ref().is_some_and(|f| f.head_oid == newer));
+        assert!(ctrl.wait_for(WAIT, loaded).await, "{:?}", view(&ctrl.snapshot()));
     }
 
     #[tokio::test]

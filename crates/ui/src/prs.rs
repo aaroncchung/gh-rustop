@@ -3,7 +3,7 @@
 //! with it and its checks. Its conversation is in `pr_review.rs`.
 
 use gh_rustop_state::gh::{CheckState, PrDetail, PrStatus, PrTransition, PullRequest, ReviewState};
-use gh_rustop_state::{Action, PrChange};
+use gh_rustop_state::{Action, PrChange, PrView};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::button::{Button, ButtonVariants};
@@ -183,7 +183,9 @@ impl AppView {
         let Some(pr) = self.shown_pr().cloned() else {
             return state("No pull request selected", None).into_any_element();
         };
-        let (detail, error) = self.pr_view().map(|v| (v.detail.clone(), v.error.clone())).unwrap_or_default();
+        // Files from before the latest commits stay when those can't be read.
+        let stale = |v: &PrView| v.files.as_ref().and(v.files_error.clone());
+        let (detail, error) = self.pr_view().map(|v| (v.detail.clone(), v.error.clone().or_else(|| stale(v)))).unwrap_or_default();
         let header = self.render_pr_header(&pr, detail.as_deref(), cx);
         let tabs = self.render_pr_tabs(&pr, detail.as_deref(), cx);
         let retry = Button::new("pr-retry").small().label("Try again").on_click(cx.listener(|this, _, _, _| this.send(Action::RefreshPullRequests)));
@@ -234,7 +236,9 @@ impl AppView {
         };
         let head = pr.head_owner.as_ref().filter(|_| pr.is_cross_repository).map(|o| format!("{o}:{}", pr.head_ref)).unwrap_or_else(|| pr.head_ref.clone());
         let url = pr.url.clone();
-        let head_oid = d.map(|d| d.head_oid.clone());
+        // The commit the user saw: the diff can still be of an older one.
+        let seen = self.pr_view().and_then(|v| v.files.as_ref()).map(|f| f.head_oid.clone());
+        let head_oid = d.map(|d| seen.unwrap_or_else(|| d.head_oid.clone()));
         let review_oid = head_oid.clone().unwrap_or_default();
         let actions = h_flex()
             .flex_none()

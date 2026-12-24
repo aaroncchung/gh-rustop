@@ -225,6 +225,7 @@ impl Controller {
                 history_diff_task: None,
                 stash_task: None,
                 pr_files_task: None,
+                pr_diff_task: None,
                 file_read_task: None,
                 signature_task: None,
                 graph_search_cancel: None,
@@ -423,8 +424,11 @@ pub(crate) struct Engine {
     pub history_diff_task: Option<AbortHandle>,
     /// Reads the open stash's files or one file's diff.
     pub stash_task: Option<AbortHandle>,
-    /// Reads the open PR's files or one file's diff.
+    /// Reads the open PR's files.
     pub pr_files_task: Option<AbortHandle>,
+    /// Reads one file's diff. Separate, so picking a file doesn't stop new
+    /// commits from loading.
+    pub pr_diff_task: Option<AbortHandle>,
     pub file_read_task: Option<AbortHandle>,
     pub signature_task: Option<AbortHandle>,
     /// Stops the graph search, and tells its results from another's.

@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use gh_rustop_state::gh::{DraftComment, PrDetail, Side as PrSide};
 use gh_rustop_state::git::diff::{DiffText, FileDiff, LineKind, RawEntry};
-use gh_rustop_state::{Action, LoadedDiff};
+use gh_rustop_state::{Action, LoadedDiff, PrFiles};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
 use gpui_component::resizable::{resizable_panel, v_resizable};
@@ -17,7 +17,7 @@ use crate::diff::{DiffDrag, DiffSource, DragPoint, Side, SplitRow};
 use crate::diff_row::Gutter;
 use crate::history::raw_file_row;
 use crate::kit::{self, Ico, icon};
-use crate::pr_review::{Target, place, thread_line};
+use crate::pr_review::{Target, thread_line};
 use crate::shell::Panel;
 
 /// How wide threads and text boxes in the diff get.
@@ -63,6 +63,10 @@ fn entry_path(e: &RawEntry) -> &str {
     if e.new_path.is_empty() { &e.old_path } else { &e.new_path }
 }
 
+fn is_listed(files: &PrFiles, path: &str) -> bool {
+    files.entries.iter().any(|e| entry_path(e) == path)
+}
+
 /// The diff's `rows`, with each of `extra` under the line it's about. What
 /// has no line in the diff goes on top.
 fn diff_items(text: &DiffText, rows: usize, row_of: impl Fn(usize) -> usize, extra: Vec<(Option<(PrSide, u32)>, DiffItem)>) -> Vec<DiffItem> {
@@ -93,8 +97,8 @@ fn diff_items(text: &DiffText, rows: usize, row_of: impl Fn(usize) -> usize, ext
 /// or on top (`Some(None)`) when new commits replaced the version it's about,
 /// so what's typed doesn't disappear. `listed`: the PR still changes its file.
 fn box_place(c: &DraftComment, path: &str, head: &str, listed: bool) -> Option<Option<(PrSide, u32)>> {
-    let current = c.head_oid == head;
-    (c.path == path || !current && !listed).then(|| current.then_some((c.side, c.line)))
+    let here = c.path == path;
+    (here || !listed).then(|| (here && c.head_oid == head).then_some((c.side, c.line)))
 }
 
 /// The side and lines a drag in the gutter covers. A comment is about one
@@ -145,11 +149,12 @@ impl AppView {
             };
         };
         if files.entries.is_empty() {
-            return state("This pull request has no changes", None);
+            let empty = state("This pull request has no changes", None);
+            return self.under_open_box(&files, None, empty, window, cx);
         }
         // The files may have loaded after the thread was picked.
         if let Some(path) = self.pr.jump.as_ref().and_then(|id| d.threads.iter().find(|t| t.id == *id)).map(|t| t.path.clone()) {
-            if files.entries.iter().any(|e| entry_path(e) == path) {
+            if is_listed(&files, &path) {
                 self.select_pr_path(&path);
             } else {
                 self.pr.jump = None;
@@ -162,6 +167,7 @@ impl AppView {
             *comments.entry(path.clone()).or_default() += 1;
         }
         let n = files.entries.len();
+        let all = files.clone();
         let list = uniform_list(
             "pr-files",
             n,
@@ -199,10 +205,38 @@ impl AppView {
         )
         .size_full();
         let list_h = px((n as f32 * f32::from(m.row) + 8.).min(180.));
-        let diff = if v.is_some_and(|v| v.diff.is_some()) { self.render_diff(DiffSource::PullRequest, window, cx) } else { state("Loading…", None) };
+        let diff = match v.and_then(|v| v.diff.clone()) {
+            Some(ld) => {
+                let diff = self.render_diff(DiffSource::PullRequest, window, cx);
+                let has_rows = !ld.index_only && ld.images.is_none() && ld.diff.text().is_some();
+                if has_rows { diff } else { self.under_open_box(&all, Some(&ld.path), diff, window, cx) }
+            }
+            None => state("Loading…", None),
+        };
         v_resizable("pr-split")
             .child(resizable_panel().size(list_h).size_range(px(40.)..px(480.)).child(div().size_full().py_1().child(list)))
             .child(resizable_panel().child(div().size_full().border_t_1().border_color(p.border).child(diff)))
+            .into_any_element()
+    }
+
+    /// `body`, which has no lines, with the text box that would be under one
+    /// above it: new commits can leave a file without a text diff.
+    fn under_open_box(&mut self, files: &PrFiles, path: Option<&str>, body: AnyElement, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let item = self.pr_view().zip(self.pr.writing.clone()).and_then(|(v, target)| {
+            let (about, item) = match target {
+                Target::Lines(c) => (c.path, DiffItem::Write),
+                Target::Draft(draft) => (v.drafts.contains(&draft).then(|| draft.path.clone())?, DiffItem::Draft { draft, writing: true }),
+                Target::Reply(id) => (v.detail.as_ref()?.threads.iter().find(|t| t.id == id)?.path.clone(), DiffItem::Thread { id, writing: true }),
+                Target::Comment | Target::Review => return None,
+            };
+            (path == Some(&*about) || !is_listed(files, &about)).then_some(item)
+        });
+        let Some(item) = item else { return body };
+        let card = self.render_diff_card(&item, window, cx);
+        v_flex()
+            .size_full()
+            .child(div().flex_none().w_full().px_3().py_2().child(div().w_full().max_w(CARD_W).child(card)))
+            .child(div().flex_1().min_h_0().child(body))
             .into_any_element()
     }
 
@@ -219,11 +253,15 @@ impl AppView {
             return;
         }
         let here = |c: &DraftComment| c.path == ld.path && c.head_oid == files.head_oid;
-        let box_at = |c: &DraftComment| box_place(c, &ld.path, &files.head_oid, files.entries.iter().any(|e| entry_path(e) == c.path));
+        let box_at = |c: &DraftComment| box_place(c, &ld.path, &files.head_oid, is_listed(&files, &c.path));
         let mut extra: Vec<(Option<(PrSide, u32)>, DiffItem)> = Vec::new();
-        for t in key.detail.threads.iter().filter(|t| t.path == ld.path && !t.outdated) {
+        for t in key.detail.threads.iter() {
             let writing = key.writing.as_ref() == Some(&Target::Reply(t.id.clone()));
-            extra.push((thread_line(t), DiffItem::Thread { id: t.id.clone(), writing }));
+            let here = t.path == ld.path;
+            // One being replied to stays, on top, like the boxes below.
+            if here && !t.outdated || writing && (here || !is_listed(&files, &t.path)) {
+                extra.push((thread_line(t).filter(|_| here), DiffItem::Thread { id: t.id.clone(), writing }));
+            }
         }
         for c in key.drafts.iter() {
             let writing = key.writing.as_ref() == Some(&Target::Draft(c.clone()));
@@ -356,7 +394,9 @@ impl AppView {
             }
             DiffItem::Draft { draft, writing: false } => {
                 let (number, d1, d2) = (detail.number, draft.clone(), draft.clone());
-                let id = |what: &str| SharedString::from(format!("{what} {}", place(&draft.path, draft.start_line, Some(draft.line))));
+                // Not the line: there can be more than one on it.
+                let ix = self.pr_view().and_then(|v| v.drafts.iter().position(|d| d == draft)).unwrap_or_default();
+                let id = |what: &str| SharedString::from(format!("{what} {ix}"));
                 let body = self.render_markdown(&id("draft"), &draft.body, window, cx);
                 card()
                     .child(
@@ -475,6 +515,8 @@ mod tests {
         // Still in the PR: it's in that file's diff.
         assert_eq!(box_place(&c, "b", "new", true), None);
         assert_eq!(box_place(&c, "b", "new", false), Some(None));
+        // Another base can take the file out without new commits.
+        assert_eq!(box_place(&c, "b", "old", false), Some(None));
     }
 
     #[::core::prelude::v1::test]

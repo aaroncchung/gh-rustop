@@ -596,7 +596,8 @@ impl AppView {
         let p = self.palette(cx);
         let m = self.metrics();
         let id = |what: &str| SharedString::from(format!("{what} {}", t.id));
-        let open = !t.resolved || self.pr.expanded.contains(&t.id);
+        let writing = matches!(&self.pr.writing, Some(Target::Reply(id)) if *id == t.id);
+        let open = !t.resolved || writing || self.pr.expanded.contains(&t.id);
         let line = t.line.or(t.original_line);
         let tag = |text: &'static str, color: Hsla| div().flex_none().text_color(color).child(text);
         let (tid, path) = (t.id.clone(), t.path.clone());

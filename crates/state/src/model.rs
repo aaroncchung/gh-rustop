@@ -497,12 +497,18 @@ pub struct PrForm {
     pub bases: Vec<String>,
     /// Commits that aren't pushed, so wouldn't be part of it.
     pub unpushed: u32,
-    /// GitHub's own page for it.
-    pub compare_url: String,
     /// What the fields start with, then what the user sent.
     pub draft: NewPullRequest,
     pub busy: bool,
     pub error: Option<String>,
+}
+
+impl PrForm {
+    /// GitHub's own page for it, merging into `base`.
+    pub fn compare_url(&self, base: &str) -> String {
+        let (owner, branch) = self.head.split_once(':').map_or((None, &*self.head), |(o, b)| (Some(o), b));
+        url::compare_url(&self.owner, &self.name, base, owner, branch)
+    }
 }
 
 impl PrState {
