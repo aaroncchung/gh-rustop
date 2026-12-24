@@ -20,6 +20,7 @@ use crate::diff_row::{DiffCell, DiffRow, Gutter, Highlights};
 use crate::history::file_menu_links;
 use crate::keymap::{CTX_DIFF, DiffNextLine, DiffPrevLine, DiffToggleHunk, DiffToggleLine, FocusFileList};
 use crate::kit::{self, Ico};
+use crate::shell::Panel;
 use crate::util;
 
 /// Word highlights aren't computed for line pairs longer than this.
@@ -38,6 +39,8 @@ pub enum DiffSource {
     History,
     /// A stash's file in the Stashes panel.
     Stash,
+    /// A pull request's file: lines can be commented on.
+    PullRequest,
 }
 
 /// One split-view row: (old side line, new side line), as unified indices.
@@ -57,7 +60,7 @@ pub struct DiffCache {
     pub partner: Arc<HashMap<usize, usize>>,
     pub widest: usize,
     /// The split row holding `widest`.
-    widest_row: usize,
+    pub widest_row: usize,
     /// Per-line selection flags for "all changed lines" and "none".
     all_changes: Arc<Vec<bool>>,
     no_changes: Arc<Vec<bool>>,
@@ -214,16 +217,16 @@ pub struct DragPoint {
 /// A gutter drag in progress, tied to the file and diff it started on so it
 /// can never be applied to another one (R-46).
 pub struct DiffDrag {
-    path: String,
-    diff: Arc<FileDiff>,
-    split: bool,
-    anchor: DragPoint,
-    last: DragPoint,
-    on: bool,
+    pub path: String,
+    pub diff: Arc<FileDiff>,
+    pub split: bool,
+    pub anchor: DragPoint,
+    pub last: DragPoint,
+    pub on: bool,
 }
 
 impl DiffDrag {
-    fn covers(&self, at: DragPoint) -> bool {
+    pub fn covers(&self, at: DragPoint) -> bool {
         let (lo, hi) = (self.anchor.pos.min(self.last.pos), self.anchor.pos.max(self.last.pos));
         (lo..=hi).contains(&at.pos) && (at.side == Side::Unified || self.anchor.side == at.side || self.last.side == at.side)
     }
@@ -465,6 +468,7 @@ impl AppView {
             DiffSource::Changes => r.diff.clone(),
             DiffSource::History => r.history.as_ref()?.detail.as_ref()?.diff.clone(),
             DiffSource::Stash => r.stash_view.as_ref()?.diff.clone(),
+            DiffSource::PullRequest => r.prs.view.as_ref()?.diff.clone(),
         }
     }
 
@@ -524,7 +528,7 @@ impl AppView {
                 let commit = if old_side { info.parents.first()? } else { &info.id };
                 Some((ObjectId::from_hex(commit.as_bytes()).ok()?, if old_side { old_path() } else { ld.path.clone() }, line))
             }
-            DiffSource::Stash => None,
+            DiffSource::Stash | DiffSource::PullRequest => None,
         }
     }
 
@@ -623,7 +627,11 @@ impl AppView {
             match &ld.diff.content {
                 DiffContent::Text(text) => {
                     let text = text.clone();
-                    self.render_text_diff(src, &ld, &text, window, cx)
+                    if src == DiffSource::PullRequest {
+                        self.render_pr_diff(&ld, &text, window, cx)
+                    } else {
+                        self.render_text_diff(src, &ld, &text, window, cx)
+                    }
                 }
                 DiffContent::Binary => self.diff_state(Ico::File, "Binary file", "Binary files aren't shown.", cx),
                 DiffContent::Empty => {
@@ -651,6 +659,7 @@ impl AppView {
                         .label("Load diff")
                         .when(src == DiffSource::History, |b| b.disabled(true).tooltip("Large commit diffs aren't loaded in History"))
                         .when(src == DiffSource::Stash, |b| b.disabled(true).tooltip("Large diffs aren't loaded in Stashes"))
+                        .when(src == DiffSource::PullRequest, |b| b.disabled(true).tooltip("Large diffs aren't loaded in Pull requests"))
                         .on_click(cx.listener(|this, _, _, _| this.send(gh_rustop_state::Action::LoadLargeDiff))),
                 )
                 .into_any_element(),
@@ -677,8 +686,9 @@ impl AppView {
         let revision = match src {
             DiffSource::Changes => self.head_revision(),
             DiffSource::History => self.repo().and_then(|r| r.history.as_ref()?.selected),
-            DiffSource::Stash => None,
+            DiffSource::Stash | DiffSource::PullRequest => None,
         };
+        let selected_pr_file = self.pr_view().and_then(|v| v.selected_file).filter(|_| src == DiffSource::PullRequest);
         let history_path = if changes { ld.old_path.clone().unwrap_or_else(|| path.clone()) } else { path.clone() };
         let hunks = text.map(|t| t.hunks.len()).unwrap_or(0);
         let name = match &ld.old_path {
@@ -731,6 +741,9 @@ impl AppView {
                     s.diffs.hide_whitespace = !s.diffs.hide_whitespace;
                     this.send(gh_rustop_state::Action::UpdateSettings(Box::new(s)));
                     this.send(gh_rustop_state::Action::RefreshStatus);
+                    if let Some(i) = selected_pr_file {
+                        this.send(gh_rustop_state::Action::SelectPrFile(i));
+                    }
                 })),
             )
             .when(changes && text.is_some(), |el| {
@@ -815,9 +828,9 @@ impl AppView {
                     .map(|ix| {
                         if this.diff_split {
                             let (a, b) = this.diff_cache.split.get(ix).copied().unwrap_or((None, None));
-                            this.render_split_row(&ld, &text, ix, a, b, sel.as_deref().map(|v| &v[..]), cx)
+                            this.render_split_row(&ld, &text, ix, a, b, sel.as_deref().map(|v| &v[..]), cx).into_any_element()
                         } else {
-                            this.render_unified_row(&ld, &text, ix, sel.as_deref().map(|v| &v[..]), cx)
+                            this.render_unified_row(&ld, &text, ix, sel.as_deref().map(|v| &v[..]), cx).into_any_element()
                         }
                     })
                     .collect()
@@ -937,7 +950,7 @@ impl AppView {
     /// lines picks them.
     fn gutter(&self, text: &DiffText, i: usize, at: DragPoint, sel: Option<&[bool]>, numbers: Vec<Option<u32>>, cx: &App) -> Gutter {
         let p = self.palette(cx);
-        let Some(sel) = sel else { return Gutter { numbers, ..Default::default() } };
+        let Some(sel) = sel else { return self.comment_gutter(text, i, at, numbers, cx) };
         let l = &text.lines[i];
         // A drag only shows on the diff and layout it started on (R-46).
         let drag = self.diff_drag.as_ref().filter(|d| d.split == self.diff_split && self.is_changes_diff(&d.path, &d.diff));
@@ -959,6 +972,7 @@ impl AppView {
             bg: (self.diff_cursor_line() == Some(i)).then(|| p.accent.opacity(0.22)),
             hover_bg: Some(p.s3.opacity(0.6)),
             pick: (l.kind != LineKind::Context).then_some((i, at)),
+            plus: None,
         }
     }
 
@@ -968,6 +982,9 @@ impl AppView {
     }
 
     pub(crate) fn start_drag(&mut self, i: usize, at: DragPoint, cx: &mut Context<Self>) {
+        if self.panel() == Panel::PullRequests {
+            return self.start_line_drag(at, cx);
+        }
         let Some((ld, text)) = self.changes_text() else { return };
         let Some(sel) = self.line_selection(&ld, &text) else { return };
         let l = &text.lines[i];
@@ -983,7 +1000,8 @@ impl AppView {
 
     /// The mouse moved over another gutter with the button down.
     pub(crate) fn drag_to(&mut self, at: DragPoint, cx: &mut Context<Self>) {
-        if let Some(d) = self.diff_drag.as_mut().filter(|d| d.last != at) {
+        let drag = if self.panel() == Panel::PullRequests { &mut self.pr.drag } else { &mut self.diff_drag };
+        if let Some(d) = drag.as_mut().filter(|d| d.last != at) {
             d.last = at;
             cx.notify();
         }
@@ -1006,13 +1024,20 @@ impl AppView {
         }
     }
 
-    fn diff_row(&self, cells: Vec<Option<DiffCell>>, cx: &mut Context<Self>) -> AnyElement {
-        let p = self.palette(cx);
-        let (view, height) = (cx.weak_entity(), self.metrics().diff_row);
-        DiffRow { view, height, cells, faint: p.faint, muted: p.muted, blank: p.s2.opacity(0.4), divider: p.border }.into_any_element()
+    /// Word highlights for a row of the diff.
+    pub(crate) fn ensure_row_words(&mut self, text: &DiffText, row: usize) {
+        let lines = if self.diff_split { self.diff_cache.split.get(row).copied().unwrap_or_default() } else { (Some(row), None) };
+        self.diff_cache.ensure_words(text, [lines.0, lines.1].into_iter().flatten());
     }
 
-    fn render_unified_row(&self, ld: &LoadedDiff, text: &DiffText, i: usize, sel: Option<&[bool]>, cx: &mut Context<Self>) -> AnyElement {
+    fn diff_row(&self, cells: Vec<Option<DiffCell>>, cx: &mut Context<Self>) -> DiffRow {
+        let p = self.palette(cx);
+        let (view, height) = (cx.weak_entity(), self.metrics().diff_row);
+        let (scroll_x, min_width) = (px(0.), px(0.));
+        DiffRow { view, height, cells, faint: p.faint, muted: p.muted, blank: p.s2.opacity(0.4), divider: p.border, scroll_x, min_width }
+    }
+
+    pub(crate) fn render_unified_row(&self, ld: &LoadedDiff, text: &DiffText, i: usize, sel: Option<&[bool]>, cx: &mut Context<Self>) -> DiffRow {
         let l = text.lines[i];
         let header = l.kind == LineKind::HunkHeader;
         let (line, highlights) = if header { (text.line_str(i).to_string().into(), Vec::new()) } else { self.line_text(ld, text, i, cx) };
@@ -1034,7 +1059,7 @@ impl AppView {
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn render_split_row(
+    pub(crate) fn render_split_row(
         &self,
         ld: &LoadedDiff,
         text: &DiffText,
@@ -1043,7 +1068,7 @@ impl AppView {
         b: Option<usize>,
         sel: Option<&[bool]>,
         cx: &mut Context<Self>,
-    ) -> AnyElement {
+    ) -> DiffRow {
         // Hunk header spans both columns.
         if let (Some(h), None) = (a, b)
             && text.lines[h].kind == LineKind::HunkHeader

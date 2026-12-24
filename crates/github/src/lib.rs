@@ -3,6 +3,10 @@
 //! GitHub API and OAuth requests use `api.github.com` and `github.com`.
 //! Avatar requests use `avatars.githubusercontent.com` (§9.2).
 
+mod pulls;
+
+pub use pulls::*;
+
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
@@ -189,11 +193,19 @@ pub struct Check {
     pub app: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PrStatus {
+    Open,
+    Closed,
+    Merged,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PullRequest {
     pub number: u64,
     pub title: String,
     pub url: String,
+    pub status: PrStatus,
     pub is_draft: bool,
     pub author: Option<String>,
     pub author_avatar: Option<String>,
@@ -263,18 +275,19 @@ const MAX_PR_PAGES: usize = 20;
 const MAX_CHECK_PAGES: usize = 10;
 /// Path segments of per-PR check data. GraphQL errors confined under these
 /// (e.g. a fine-grained token without Checks/Actions read) leave the PR list
-/// usable; the affected PRs' checks are reported as unknown (R-113).
-const CHECK_PATH_SEGMENTS: [&str; 4] = ["commits", "statusCheckRollup", "checkSuite", "workflowRun"];
+/// usable; the affected PRs' checks are reported as unknown (R-113). A
+/// requested team that the token can't read is left out the same way.
+const OPTIONAL_PATH_SEGMENTS: [&str; 5] = ["commits", "statusCheckRollup", "checkSuite", "workflowRun", "requestedReviewer"];
 /// Marker set by `graphql_data` on a PR node whose check rollup failed to load.
 const CHECKS_UNAVAILABLE: &str = "__ghRustopChecksUnavailable";
 
 const PR_QUERY: &str = r#"
-query($owner: String!, $name: String!, $cursor: String) {
+query($owner: String!, $name: String!, $cursor: String, $states: [PullRequestState!] = [OPEN], $first: Int = 100) {
   repository(owner: $owner, name: $name) {
-    pullRequests(states: OPEN, first: 100, after: $cursor, orderBy: {field: UPDATED_AT, direction: DESC}) {
+    pullRequests(states: $states, first: $first, after: $cursor, orderBy: {field: UPDATED_AT, direction: DESC}) {
       pageInfo { hasNextPage endCursor }
       nodes {
-        number title url isDraft createdAt updatedAt reviewDecision
+        number title url state isDraft createdAt updatedAt reviewDecision
         author { login avatarUrl }
         headRefName baseRefName headRefOid
         headRepository { nameWithOwner url sshUrl }
@@ -608,11 +621,20 @@ impl GitHub {
 
     /// Open PRs with draft, review and check data, including all pages of check contexts.
     pub async fn pull_requests(&self, owner: &str, repo: &str) -> Result<Vec<PullRequest>> {
-        pull_request_pages(owner, repo, |query, vars| self.graphql(query, vars)).await
+        pull_request_pages(json!({ "owner": owner, "name": repo }), MAX_PR_PAGES, |query, vars| self.graphql(query, vars)).await
+    }
+
+    /// The 30 closed and merged PRs that changed last. Asked for more, with
+    /// their checks, GitHub times out.
+    pub async fn closed_pull_requests(&self, owner: &str, repo: &str) -> Result<Vec<PullRequest>> {
+        let vars = json!({ "owner": owner, "name": repo, "states": ["CLOSED", "MERGED"], "first": 30 });
+        pull_request_pages(vars, 1, |query, vars| self.graphql(query, vars)).await
     }
 
     async fn graphql(&self, query: &str, variables: Value) -> Result<Value> {
-        let body = json!({ "query": format!("{query}\n{CHECK_CONTEXTS}"), "variables": variables });
+        // GitHub refuses a query with a fragment it doesn't use.
+        let checks = if query.contains("...CheckContexts") { CHECK_CONTEXTS } else { "" };
+        let body = json!({ "query": format!("{query}\n{checks}"), "variables": variables });
         let resp = Self::check(self.req(reqwest::Method::POST, "/graphql").json(&body).send().await.map_err(net)?).await?;
         let headers = resp.headers().clone();
         graphql_data(resp.json().await.map_err(net)?, &headers)
@@ -776,9 +798,16 @@ fn rate_limit_reset_at(status: StatusCode, headers: &header::HeaderMap, now: i64
     retry_at.max(quota_reset).unwrap_or(0)
 }
 
+/// GitHub's `message`, with the reasons a validation error lists beside it.
+fn error_message(body: &Value) -> Option<String> {
+    let message = body["message"].as_str()?;
+    let details: Vec<&str> =
+        body["errors"].as_array().into_iter().flatten().filter_map(|e| e.as_str().or_else(|| e["message"].as_str())).filter(|m| !m.is_empty()).collect();
+    Some(if details.is_empty() { message.to_string() } else { format!("{message}: {}", details.join("; ")) })
+}
+
 pub fn classify(status: StatusCode, headers: &header::HeaderMap, body: &str) -> ApiError {
-    let message =
-        serde_json::from_str::<Value>(body).ok().and_then(|v| v["message"].as_str().map(str::to_string)).unwrap_or_else(|| body.chars().take(200).collect());
+    let message = serde_json::from_str::<Value>(body).ok().and_then(|v| error_message(&v)).unwrap_or_else(|| body.chars().take(200).collect());
     if let Some(sso) = header_value(headers, "x-github-sso") {
         if let Some((_, url)) = sso.split_once("url=") {
             return ApiError::SsoRequired { url: url.trim().to_string() };
@@ -900,7 +929,7 @@ fn graphql_data(mut response: Value, headers: &header::HeaderMap) -> Result<Valu
 
 /// The error's path if it lies strictly under per-PR check data.
 fn check_error_path(error: &Value) -> Option<&Vec<Value>> {
-    error["path"].as_array().filter(|path| path.iter().any(|seg| seg.as_str().is_some_and(|seg| CHECK_PATH_SEGMENTS.contains(&seg))))
+    error["path"].as_array().filter(|path| path.iter().any(|seg| seg.as_str().is_some_and(|seg| OPTIONAL_PATH_SEGMENTS.contains(&seg))))
 }
 
 fn graphql_error(errors: &[Value]) -> ApiError {
@@ -927,15 +956,15 @@ fn graphql_page<'a>(connection: &'a Value, resource: &str, cursors: &mut HashSet
     Ok((nodes, next))
 }
 
-async fn pull_request_pages<F>(owner: &str, repo: &str, mut graphql: impl FnMut(&'static str, Value) -> F) -> Result<Vec<PullRequest>>
+async fn pull_request_pages<F>(mut vars: Value, max_pages: usize, mut graphql: impl FnMut(&'static str, Value) -> F) -> Result<Vec<PullRequest>>
 where
     F: Future<Output = Result<Value>>,
 {
     let mut out = Vec::new();
     let mut cursors = HashSet::new();
-    let mut cursor = None;
-    for _ in 0..MAX_PR_PAGES {
-        let data = graphql(PR_QUERY, json!({ "owner": owner, "name": repo, "cursor": cursor })).await?;
+    vars["cursor"] = Value::Null;
+    for _ in 0..max_pages {
+        let data = graphql(PR_QUERY, vars.clone()).await?;
         let (nodes, next) = graphql_page(&data["repository"]["pullRequests"], "pull requests", &mut cursors)?;
         for node in nodes {
             let mut pr = parse_pr(node);
@@ -945,7 +974,7 @@ where
             out.push(pr);
         }
         let Some(next) = next else { return Ok(out) };
-        cursor = Some(next);
+        vars["cursor"] = next.into();
     }
     // R-112: very large repositories (e.g. nixpkgs) keep the most recently
     // updated PRs instead of failing the whole list.
@@ -1101,6 +1130,14 @@ fn parse_checks(nodes: &[Value]) -> Vec<Check> {
     checks
 }
 
+fn pr_status(state: &Value) -> PrStatus {
+    match state.as_str() {
+        Some("CLOSED") => PrStatus::Closed,
+        Some("MERGED") => PrStatus::Merged,
+        _ => PrStatus::Open,
+    }
+}
+
 pub fn parse_pr(n: &Value) -> PullRequest {
     let s = |v: &Value| v.as_str().map(str::to_string);
     let rollup = pr_rollup(n);
@@ -1111,6 +1148,7 @@ pub fn parse_pr(n: &Value) -> PullRequest {
         number: n["number"].as_u64().unwrap_or(0),
         title: s(&n["title"]).unwrap_or_default(),
         url: s(&n["url"]).unwrap_or_default(),
+        status: pr_status(&n["state"]),
         is_draft: n["isDraft"].as_bool().unwrap_or(false),
         author: s(&n["author"]["login"]),
         author_avatar: s(&n["author"]["avatarUrl"]),
@@ -1321,7 +1359,7 @@ mod tests {
         ]
         .into_iter();
 
-        let prs = pull_request_pages("o", "r", graphql_fixture(&mut replies)).await.unwrap();
+        let prs = pull_request_pages(json!({"owner": "o", "name": "r"}), MAX_PR_PAGES, graphql_fixture(&mut replies)).await.unwrap();
         assert!(replies.next().is_none());
         assert_eq!(prs.iter().map(|pr| pr.number).collect::<Vec<_>>(), [42, 43]);
         assert_eq!(prs[0].checks.len(), 101);
@@ -1342,7 +1380,7 @@ mod tests {
             )
         }));
         let mut replies = replies.into_iter();
-        let err = pull_request_pages("o", "r", graphql_fixture(&mut replies)).await.unwrap_err();
+        let err = pull_request_pages(json!({"owner": "o", "name": "r"}), MAX_PR_PAGES, graphql_fixture(&mut replies)).await.unwrap_err();
         assert!(replies.next().is_none());
         assert!(matches!(err, ApiError::Other { status: 200, message } if message == "Incomplete checks for pull request #42: page limit reached"));
     }
@@ -1354,7 +1392,7 @@ mod tests {
             let pr = json!({"number": page as u64 + 1});
             (json!({"owner": "o", "name": "r", "cursor": cursor}), pull_requests_response(vec![pr], Some(&(page + 1).to_string())))
         });
-        let prs = pull_request_pages("o", "r", graphql_fixture(&mut replies)).await.unwrap();
+        let prs = pull_request_pages(json!({"owner": "o", "name": "r"}), MAX_PR_PAGES, graphql_fixture(&mut replies)).await.unwrap();
         assert!(replies.next().is_none());
         assert_eq!(prs.len(), MAX_PR_PAGES);
         assert_eq!(prs.last().unwrap().number, MAX_PR_PAGES as u64);
@@ -1407,7 +1445,7 @@ mod tests {
              "path": ["repository", "pullRequests", "nodes", 1, "commits", "nodes", 0, "commit", "statusCheckRollup", "contexts", "nodes", 0, "checkSuite"]}
         ]);
         let mut replies = [(json!({"owner": "o", "name": "r", "cursor": null}), response)].into_iter();
-        let prs = pull_request_pages("o", "r", graphql_fixture(&mut replies)).await.unwrap();
+        let prs = pull_request_pages(json!({"owner": "o", "name": "r"}), MAX_PR_PAGES, graphql_fixture(&mut replies)).await.unwrap();
         assert!(replies.next().is_none());
         assert_eq!(prs.len(), 2);
         assert_eq!(prs[0].checks_state, Some(CheckState::Unknown), "unreadable checks must never look passing");
@@ -1476,6 +1514,11 @@ mod tests {
         h.insert("x-github-sso", "required; url=https://github.com/orgs/x/sso?authorization_request=abc".parse().unwrap());
         assert!(matches!(classify(StatusCode::FORBIDDEN, &h, "{}"), ApiError::SsoRequired { url } if url.ends_with("abc")));
         assert!(matches!(classify(StatusCode::UNAUTHORIZED, &header::HeaderMap::new(), ""), ApiError::Unauthorized));
+        let body = r#"{"message": "Validation Failed", "errors": [{"code": "custom", "message": "A pull request already exists for o:b."}, "Other"]}"#;
+        assert!(matches!(
+            classify(StatusCode::UNPROCESSABLE_ENTITY, &header::HeaderMap::new(), body),
+            ApiError::Other { status: 422, message } if message == "Validation Failed: A pull request already exists for o:b.; Other"
+        ));
     }
 
     #[test]

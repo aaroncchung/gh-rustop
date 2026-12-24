@@ -93,6 +93,9 @@ impl AppView {
     }
 
     pub fn file_picker_message(&self) -> String {
+        if self.modal.is_pr() {
+            return self.pr_choices_message();
+        }
         if matches!(self.modal, Modal::File(_)) {
             match self.file_result() {
                 None => return "Loading files…".into(),

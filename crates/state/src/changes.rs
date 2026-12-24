@@ -1311,7 +1311,8 @@ async fn undo_backup_op(ctx: &OpCtx, b: &Backup, restore: bool, dirty: bool) -> 
         let r = &b.refs[0];
         let Some(old) = &r.old else { return Err(GitError::other("Nothing to restore.")) };
         let base = r.name.rsplit('/').next().unwrap_or("restored");
-        let name = format!("{base}-before-force-push-{}", &b.id[..15.min(b.id.len())]);
+        let why = if b.action == "Delete branch" { "restored" } else { "before-force-push" };
+        let name = format!("{base}-{why}-{}", &b.id[..15.min(b.id.len())]);
         ops::create_branch(&ctx.runner, ctx.wd(), &name, Some(old), false).await?;
         return Ok(format!("Created branch {name} at the old commit"));
     }

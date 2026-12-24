@@ -224,6 +224,7 @@ impl Controller {
                 diff_task: None,
                 history_diff_task: None,
                 stash_task: None,
+                pr_files_task: None,
                 file_read_task: None,
                 signature_task: None,
                 graph_search_cancel: None,
@@ -422,6 +423,8 @@ pub(crate) struct Engine {
     pub history_diff_task: Option<AbortHandle>,
     /// Reads the open stash's files or one file's diff.
     pub stash_task: Option<AbortHandle>,
+    /// Reads the open PR's files or one file's diff.
+    pub pr_files_task: Option<AbortHandle>,
     pub file_read_task: Option<AbortHandle>,
     pub signature_task: Option<AbortHandle>,
     /// Stops the graph search, and tells its results from another's.
@@ -1189,6 +1192,13 @@ impl Engine {
             RerunFailedChecks(n) => self.rerun_failed_checks(n),
             SetPrBaseRemote { repo_id, remote } => self.set_pr_base_remote(repo_id, remote),
             CreatePullRequest => self.create_pull_request(),
+            SubmitNewPullRequest(new) => self.submit_new_pull_request(new),
+            ShowClosedPullRequests(closed) => self.show_closed_pull_requests(closed),
+            OpenPullRequest { number, files } => self.open_pull_request(number, files),
+            SelectPrFile(i) => self.select_pr_file(i),
+            ChangeReviewDrafts { number, remove, add } => self.change_review_drafts(number, remove, add),
+            LoadPrChoices => self.load_pr_choices(),
+            ChangePullRequest { number, change } => self.change_pull_request(number, change),
 
             OpenLink(u) => self.open_link(u),
             ConfirmAddFoundRepo => self.confirm_add_found_repo(),
@@ -1569,11 +1579,11 @@ pub(crate) fn now() -> i64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::sync::atomic::AtomicBool;
 
-    fn controller(dir: &Path) -> Controller {
+    pub(crate) fn controller(dir: &Path) -> Controller {
         let dirs = AppDirs { config: dir.join("config"), data: dir.join("data"), cache: dir.join("cache") };
         Controller::start_on(
             tokio::runtime::Handle::current(),
@@ -1616,6 +1626,7 @@ mod tests {
             number: 1,
             title: "Fork PR".into(),
             url: "https://github.com/o/r/pull/1".into(),
+            status: gh_rustop_github::PrStatus::Open,
             is_draft: false,
             author: None,
             author_avatar: None,
@@ -1653,7 +1664,7 @@ mod tests {
     }
 
     /// Runs `f` on the engine and returns its result.
-    async fn on_engine<T: Send + 'static>(ctrl: &Controller, f: impl FnOnce(&mut Engine) -> T + Send + 'static) -> T {
+    pub(crate) async fn on_engine<T: Send + 'static>(ctrl: &Controller, f: impl FnOnce(&mut Engine) -> T + Send + 'static) -> T {
         let (tx, rx) = tokio::sync::oneshot::channel();
         assert!(
             ctrl.tx
@@ -2018,6 +2029,7 @@ mod tests {
             number: 1,
             title: "PR".into(),
             url: "https://github.com/o/r/pull/1".into(),
+            status: gh_rustop_github::PrStatus::Open,
             is_draft: false,
             author: None,
             author_avatar: None,
@@ -2289,11 +2301,12 @@ mod tests {
         assert_eq!(s.repo.as_ref().unwrap().prs.base_override, None);
     }
 
-    fn test_pr(number: u64, head_oid: Option<&str>) -> gh_rustop_github::PullRequest {
+    pub(crate) fn test_pr(number: u64, head_oid: Option<&str>) -> gh_rustop_github::PullRequest {
         gh_rustop_github::PullRequest {
             number,
             title: format!("PR {number}"),
             url: format!("https://github.com/o/r/pull/{number}"),
+            status: gh_rustop_github::PrStatus::Open,
             is_draft: false,
             author: None,
             author_avatar: None,
@@ -2475,7 +2488,7 @@ mod tests {
         assert_eq!(prompts, vec![true, false, false]);
     }
 
-    async fn spawn_mock_oauth_server(
+    pub(crate) async fn spawn_mock_oauth_server(
         handler: impl Fn(String, String) -> (&'static str, String) + Send + Sync + 'static,
     ) -> (String, tokio::task::JoinHandle<()>) {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};

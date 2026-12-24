@@ -30,8 +30,10 @@ See [SPEC.md](SPEC.md) for the full specification.
 - **Conflicts:** banner with Continue/Abort/Skip, use-a-side, merge tool,
   in-app commit-message editor for Git.
 - **GitHub:** Device Flow or token sign-in (token kept in the system
-  keychain), clone list, pull requests with checks and re-run, PR checkout
-  including forks.
+  keychain), clone list, PR checkout including forks, checks with re-run.
+- **Pull requests:** create, review (line comments, replies, approve or request
+  changes), merge, close, and edit the title, description, labels and
+  reviewers.
 - **Links:** `x-github-client://` "Open in Desktop" links and
   `gh-rustop open <path-or-url>`; never clones or takes over the URL scheme
   without asking. Right-click a file or a line to copy its GitHub permalink.

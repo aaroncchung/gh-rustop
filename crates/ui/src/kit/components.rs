@@ -24,6 +24,11 @@ pub fn icon_button(id: impl Into<ElementId>, i: Ico, tip: Option<SharedString>) 
     }
 }
 
+/// A small button that only shows its label.
+pub fn text_button(id: impl Into<ElementId>, label: &'static str) -> Button {
+    Button::new(id).ghost().xsmall().label(label)
+}
+
 /// A side panel's header: a small-caps title, then the caller's actions.
 pub fn panel_header(title: &'static str, p: Palette, m: Metrics) -> Div {
     h_flex()

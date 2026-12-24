@@ -845,7 +845,7 @@ impl AppView {
                         "c-pr",
                         Ico::GitPullRequest,
                         "Create a pull request".into(),
-                        "Opens GitHub to propose these changes.",
+                        "Propose these changes to the repository.",
                         Button::new("cb-pr").small().label("Create").on_click(cx.listener(|this, _, _, _| this.send(Action::CreatePullRequest))),
                     ))
                 })

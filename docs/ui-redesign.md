@@ -138,8 +138,8 @@ Rules every component follows
 - Main area: a commit tab, a detail header (summary, body, author, SHA chip, parents, +/−), the commit's files (resizable, about 30 % at most), and its diff.
 
 **Pull requests** (`Ctrl+3`)
-- Side panel: open PRs (number, title, author, checks badge). The current branch's PR is pinned at the top.
-- Main area: the selected PR's checks list (what the Checks dialog shows today) with Check out and Open in browser buttons.
+- Side panel: open PRs (number, title, author, checks badge), or the closed ones. The current branch's PR is pinned at the top.
+- Main area: a header with Check out, Review, Merge, Open on GitHub and a ⋯ menu, then Conversation, Files and Checks tabs. Files is the file list over the diff, with comment threads under their lines.
 - For a repo that isn't on GitHub, the rail item is greyed out with a tooltip explaining why.
 
 **Branches** (`Ctrl+4`, new panel, built only from existing actions)
