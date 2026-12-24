@@ -512,9 +512,12 @@ impl PrForm {
 }
 
 impl PrState {
-    /// PR `number` of either list.
+    /// PR `number` of either list. The one on screen goes first: the other
+    /// may be from before the PR was closed or reopened.
     pub fn find(&self, number: u64) -> Option<&PullRequest> {
-        self.list.iter().chain(self.closed.iter().flat_map(|l| l.iter())).find(|p| p.number == number)
+        let (open, closed) = (&self.list[..], self.closed.as_ref().map_or(&[][..], |l| &l[..]));
+        let (first, then) = if self.show_closed { (closed, open) } else { (open, closed) };
+        first.iter().chain(then).find(|p| p.number == number)
     }
 }
 
@@ -1066,6 +1069,18 @@ mod tests {
         ("upstream", "https://github.com/Parent/Tool.git"),
         ("gh-rustop-fork-bob", "https://github.com/bob/tool.git"),
     ];
+
+    #[test]
+    fn a_pull_request_in_both_lists_is_the_one_on_screen() {
+        use gh_rustop_github::PrStatus;
+        let mut prs = super::PrState { list: vec![pr(1, None, "fix", false)].into(), ..Default::default() };
+        let mut merged = pr(1, None, "fix", false);
+        merged.status = PrStatus::Merged;
+        prs.closed = Some(vec![merged].into());
+        assert_eq!(prs.find(1).unwrap().status, PrStatus::Open);
+        prs.show_closed = true;
+        assert_eq!(prs.find(1).unwrap().status, PrStatus::Merged);
+    }
 
     // R-41: two forks with a `fix` branch each; the header shows the PR
     // from the fork the branch tracks, never the other one.

@@ -928,6 +928,12 @@ mod tests {
         s.repo.as_ref()?.prs.view.as_ref()
     }
 
+    /// Waits for the fetch after a merge. On Windows, killing it while it
+    /// starts a process can leave that suspended, and the test never ends.
+    async fn until_idle(ctrl: &Controller) {
+        assert!(ctrl.wait_for(WAIT, |s| s.repo.as_ref().is_some_and(|r| r.busy.is_none())).await);
+    }
+
     #[tokio::test]
     async fn reads_the_diff_without_a_checkout_and_keeps_drafts_until_they_are_posted() {
         let (home, repo, remote) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
@@ -1010,6 +1016,7 @@ mod tests {
         for dir in [fork.path(), remote.path()] {
             assert!(!git(dir, &["branch", "--list", "feature"]).is_empty());
         }
+        until_idle(&ctrl).await;
     }
 
     #[test]
@@ -1077,6 +1084,7 @@ mod tests {
             assert_eq!(git(remote.path(), &["branch", "--list", "feature"]).is_empty(), !stacked);
             let kept = git(repo.path(), &["for-each-ref", "--format=%(objectname)", "refs/gh-rustop/"]);
             assert_eq!(kept, if stacked { "" } else { &head });
+            until_idle(&ctrl).await;
         }
     }
 

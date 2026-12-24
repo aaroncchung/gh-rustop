@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use gh_rustop_state::gh::{MergeMethod, MergeState, NewPullRequest, PrDetail, PrStatus, PrTransition, ReviewVerdict, Reviewer};
+use gh_rustop_state::gh::{DraftComment, MergeMethod, MergeState, NewPullRequest, PrDetail, PrStatus, PrTransition, ReviewVerdict, Reviewer};
 use gh_rustop_state::{Action, PrChange, PrForm};
 use gpui::prelude::FluentBuilder;
 use gpui::*;
@@ -16,7 +16,7 @@ use gpui_component::{Disableable, Sizable, h_flex, v_flex};
 use crate::app_view::{AppView, on_menu};
 use crate::dialogs::Modal;
 use crate::kit::{self, Ico};
-use crate::pr_review::{Sent, place};
+use crate::pr_review::{Sent, Target, place};
 use crate::util;
 
 const VERDICTS: [(ReviewVerdict, &str); 3] =
@@ -165,8 +165,19 @@ impl AppView {
         self.send_pr_change(change, Sent::Dialog, cx);
     }
 
+    /// The review comment whose text box is open with changes that aren't
+    /// saved: posting the review would post the old text and lose them.
+    fn unsaved_draft(&self, cx: &App) -> Option<DraftComment> {
+        let Some(Target::Draft(d)) = &self.pr.writing else { return None };
+        let changed = self.pr.editor.read(cx).value().trim() != d.body;
+        (changed && self.pr_view()?.drafts.contains(d)).then(|| d.clone())
+    }
+
     /// Whether the review can be sent as it is.
     fn review_ready(&self, d: &PrDetail, head_oid: &str, cx: &App) -> bool {
+        if self.unsaved_draft(cx).is_some() {
+            return false;
+        }
         let says_something = !self.body.read(cx).value().trim().is_empty();
         let drafts = self.pr_view().map_or(0, |v| v.drafts.len());
         match self.pr.verdict {
@@ -209,7 +220,12 @@ impl AppView {
             Modal::PrReview { head_oid } => {
                 let ready = self.review_ready(&d, &head_oid, cx);
                 let stale = self.pr.verdict == ReviewVerdict::Approve && head_oid != d.head_oid;
-                let body = self.render_review_form(&d, sending, cx).when(stale, |el| {
+                let unsaved = self.unsaved_draft(cx).map(|c| {
+                    let place = place(util::file_name(&c.path), c.start_line, Some(c.line));
+                    let text = format!("You're still editing your comment on {place}. Save or cancel that in the Files tab first.");
+                    div().text_size(m.small).text_color(p.warn).child(text)
+                });
+                let body = self.render_review_form(&d, sending, cx).children(unsaved).when(stale, |el| {
                     el.child(
                         div()
                             .text_size(m.small)
