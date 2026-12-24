@@ -12,9 +12,9 @@ use gh_rustop_platform::ipc::HelperPermissions;
 use gh_rustop_platform::{keychain, launch, url};
 use gh_rustop_store::RepoId;
 
+use crate::PublishOptions;
 use crate::controller::Engine;
 use crate::model::*;
-use crate::{Action, PublishOptions};
 
 const ENDPOINT: &str = "github.com";
 
@@ -209,7 +209,7 @@ where
     }
 }
 
-fn rate_limit_message(wait: Duration) -> String {
+pub(crate) fn rate_limit_message(wait: Duration) -> String {
     let mins = wait.as_secs().div_ceil(60).max(1);
     format!("GitHub's API rate limit was reached. Try again in {mins} minute{}.", if mins == 1 { "" } else { "s" })
 }
@@ -430,13 +430,13 @@ impl Engine {
     /// Whether a GitHub call should refresh the token before it runs: it
     /// wasn't already retried, and a refresh is running or the token expires
     /// within `CREDENTIAL_REFRESH_LEAD_SECS`.
-    fn refresh_first(&self, retried: bool) -> bool {
+    pub(crate) fn refresh_first(&self, retried: bool) -> bool {
         !retried && (self.refresh_in_flight || self.auth.as_ref().is_some_and(|a| a.needs_refresh(crate::controller::now(), CREDENTIAL_REFRESH_LEAD_SECS)))
     }
 
     /// Whether a GitHub call that failed with `err` should refresh the token
     /// and run once more.
-    fn refresh_after(&self, retried: bool, err: Option<&ApiError>) -> bool {
+    pub(crate) fn refresh_after(&self, retried: bool, err: Option<&ApiError>) -> bool {
         !retried && matches!(err, Some(ApiError::Unauthorized)) && self.auth.as_ref().is_some_and(StoredAuth::can_refresh)
     }
 
@@ -1081,7 +1081,7 @@ impl Engine {
 
     /// F7's base for the selected repo (R-42). While whether `upstream` is
     /// `origin`'s fork parent isn't known, that's `origin`.
-    fn pr_base(&self) -> Option<(String, String, String)> {
+    pub(crate) fn pr_base(&self) -> Option<(String, String, String)> {
         self.pr_base_choice(self.repo()?.id).map(PrBase::resolved)
     }
 
@@ -1275,6 +1275,7 @@ impl Engine {
             self.retry_pull_requests_after_refresh(id, user);
             return;
         }
+        let loaded = res.is_ok();
         match res {
             Ok(list) => {
                 // R-108: a new push gets new check runs, which may be
@@ -1288,6 +1289,11 @@ impl Engine {
                 r.prs.owner_repo = Some(owner_repo);
                 r.prs.fetched_at = Some(Instant::now());
                 r.prs.error = None;
+                if let Some(v) = r.prs.view.as_mut()
+                    && let Some(pr) = r.prs.list.iter().find(|p| p.number == v.pr.number)
+                {
+                    v.pr = Arc::new(pr.clone());
+                }
             }
             Err(ApiError::RateLimited { .. }) => {
                 r.prs.error = Some(rate_limit_message(wait));
@@ -1297,6 +1303,12 @@ impl Engine {
                 if matches!(err, ApiError::Unauthorized | ApiError::SsoRequired { .. }) {
                     self.api_error("Couldn't load pull requests", &err);
                 }
+            }
+        }
+        if loaded {
+            self.load_pr_detail();
+            if self.repo().is_some_and(|r| r.prs.show_closed) {
+                self.load_closed_pull_requests();
             }
         }
     }
@@ -1581,37 +1593,6 @@ impl Engine {
         }
     }
 
-    /// Opens GitHub's compare page, publishing the branch first (F7).
-    pub fn create_pull_request(&mut self) {
-        let Some(r) = self.repo() else { return };
-        let Some(info) = r.current_branch_info().cloned() else { return };
-        if info.upstream.is_none() {
-            self.publish_branch(Some(Action::CreatePullRequest));
-            return;
-        }
-        let Some((owner, name, base_remote)) = self.pr_base() else {
-            self.error_text("Couldn't create a pull request", "This repository isn't on GitHub.", None);
-            return;
-        };
-        let up_remote = info.upstream_remote.clone().unwrap_or_default();
-        let head_owner = if up_remote != base_remote {
-            r.remotes.iter().find(|x| x.name == up_remote).and_then(|x| x.fetch_url.as_deref().and_then(url::owner_repo_of)).map(|(o, _)| o)
-        } else {
-            None
-        };
-        // Base: the base remote's default branch.
-        let head_file = r.paths.common_dir.join("refs/remotes").join(&base_remote).join("HEAD");
-        let base = std::fs::read_to_string(head_file)
-            .ok()
-            .and_then(|s| s.trim().strip_prefix(&format!("ref: refs/remotes/{base_remote}/")).map(String::from))
-            .unwrap_or_else(|| "main".into());
-        let head = info.upstream_branch.clone().unwrap_or(info.name.clone());
-        let u = url::compare_url(&owner, &name, &base, head_owner.as_deref(), &head);
-        if let Err(err) = launch::open_url(&u) {
-            self.error_text("Couldn't open the browser", &err.to_string(), None);
-        }
-    }
-
     /// F2: warn before committing to a protected branch.
     pub fn check_protected_branch(&mut self) {
         self.check_protected_branch_inner(false);
@@ -1796,6 +1777,7 @@ mod tests {
             number: 7,
             title: String::new(),
             url: String::new(),
+            status: gh_rustop_github::PrStatus::Open,
             is_draft: false,
             author: None,
             author_avatar: None,

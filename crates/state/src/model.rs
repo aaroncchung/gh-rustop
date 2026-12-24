@@ -17,7 +17,7 @@ use gh_rustop_git::refs::{Branch, Head, RefLabels, Remote, Tag};
 use gh_rustop_git::stash::StashContents;
 use gh_rustop_git::status::{ChangeKind, FileChange, WorkingStatus};
 use gh_rustop_git::{ObjectId, RepoPaths};
-use gh_rustop_github::{PullRequest, Repository, User};
+use gh_rustop_github::{DraftComment, NewPullRequest, PrChoices, PrDetail, PullRequest, Repository, User};
 use gh_rustop_platform::url::{self, OpenRepoRequest};
 use gh_rustop_store::{RepoId, RepoRecord, RepoSummary, Settings};
 
@@ -412,6 +412,113 @@ pub struct PrState {
     pub base_override: Option<String>,
     /// PR numbers whose failed checks GitHub refused to re-run (R-108).
     pub rerun_denied: HashSet<u64>,
+    /// List `closed` instead of `list`.
+    pub show_closed: bool,
+    /// The closed and merged PRs that changed last; `None` until asked for.
+    pub closed: Option<Arc<Vec<PullRequest>>>,
+    pub closed_loading: bool,
+    pub closed_error: Option<String>,
+    /// The PR on screen.
+    pub view: Option<PrView>,
+    /// The PR last created here.
+    pub created: Option<u64>,
+}
+
+/// One PR's conversation, diff and unsent review.
+#[derive(Debug, Clone)]
+pub struct PrView {
+    /// Tells results for this view from ones for a view before it.
+    pub id: u64,
+    pub pr: Arc<PullRequest>,
+    pub detail: Option<Arc<PrDetail>>,
+    /// The load in flight.
+    pub loading: Option<u64>,
+    pub error: Option<String>,
+    pub(crate) mergeable_polls: u8,
+    /// The diff was asked for: read it once `detail` says what it's of.
+    pub(crate) want_files: bool,
+    pub files: Option<Arc<PrFiles>>,
+    pub files_error: Option<String>,
+    pub selected_file: Option<usize>,
+    pub diff: Option<LoadedDiff>,
+    /// Review comments that aren't on GitHub yet, kept in the database.
+    pub drafts: Arc<Vec<DraftComment>>,
+    pub choices: Option<Result<Arc<PrChoices>, String>>,
+    /// A change is on its way to GitHub.
+    pub posting: bool,
+    /// How many changes were answered, and why the last one failed.
+    pub answered: u64,
+    pub post_error: Option<String>,
+}
+
+impl PrView {
+    pub(crate) fn new(id: u64, pr: PullRequest, want_files: bool, drafts: Vec<DraftComment>) -> Self {
+        Self {
+            id,
+            pr: Arc::new(pr),
+            detail: None,
+            loading: None,
+            error: None,
+            mergeable_polls: 0,
+            want_files,
+            files: None,
+            files_error: None,
+            selected_file: None,
+            diff: None,
+            drafts: Arc::new(drafts),
+            choices: None,
+            posting: false,
+            answered: 0,
+            post_error: None,
+        }
+    }
+}
+
+/// The files a PR changes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrFiles {
+    pub base_oid: String,
+    pub head_oid: String,
+    /// What the diff is against: where the PR left its base branch.
+    pub merge_base: String,
+    pub entries: Vec<RawEntry>,
+    /// Lines added and deleted per entry; `None` for binary files.
+    pub counts: Vec<Option<(u32, u32)>>,
+}
+
+/// The Create pull request dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrForm {
+    pub owner: String,
+    pub name: String,
+    /// `branch`, or `owner:branch` from a fork.
+    pub head: String,
+    /// Branches it can merge into, the default one first.
+    pub bases: Vec<String>,
+    /// Commits that aren't pushed, so wouldn't be part of it.
+    pub unpushed: u32,
+    /// What the fields start with, then what the user sent.
+    pub draft: NewPullRequest,
+    pub busy: bool,
+    pub error: Option<String>,
+}
+
+impl PrForm {
+    /// GitHub's own page for it, merging into `base`.
+    pub fn compare_url(&self, base: &str) -> String {
+        let (owner, branch) = self.head.split_once(':').map_or((None, &*self.head), |(o, b)| (Some(o), b));
+        url::compare_url(&self.owner, &self.name, base, owner, branch)
+    }
+}
+
+impl PrState {
+    /// PR `number` of either list. The one on screen goes first: the other
+    /// may be from before the PR was closed or reopened.
+    pub fn find(&self, number: u64) -> Option<&PullRequest> {
+        let (open, closed) = (&self.list[..], self.closed.as_ref().map_or(&[][..], |l| &l[..]));
+        let (first, then) = if self.show_closed { (closed, open) } else { (open, closed) };
+        first.iter().chain(then).find(|p| p.number == number)
+    }
 }
 
 impl Default for PrState {
@@ -426,6 +533,12 @@ impl Default for PrState {
             owner_repo: None,
             base_override: None,
             rerun_denied: HashSet::new(),
+            show_closed: false,
+            closed: None,
+            closed_loading: false,
+            closed_error: None,
+            view: None,
+            created: None,
         }
     }
 }
@@ -675,6 +788,8 @@ pub enum Prompt {
     RewritePushed { then: Box<crate::Action>, branch: Option<String> },
     /// Discard would back up more than 100 MB (§9.3).
     DiscardWithoutBackup { paths: Vec<String>, bytes: u64 },
+    /// The details of a new PR (F7).
+    CreatePullRequest(Box<PrForm>),
 }
 
 /// How a branch switch or PR checkout request went right away, so a
@@ -894,6 +1009,7 @@ pub(crate) mod test_support {
             number,
             title: format!("PR {number}"),
             url: String::new(),
+            status: gh_rustop_github::PrStatus::Open,
             is_draft: false,
             author: None,
             author_avatar: None,
@@ -953,6 +1069,18 @@ mod tests {
         ("upstream", "https://github.com/Parent/Tool.git"),
         ("gh-rustop-fork-bob", "https://github.com/bob/tool.git"),
     ];
+
+    #[test]
+    fn a_pull_request_in_both_lists_is_the_one_on_screen() {
+        use gh_rustop_github::PrStatus;
+        let mut prs = super::PrState { list: vec![pr(1, None, "fix", false)].into(), ..Default::default() };
+        let mut merged = pr(1, None, "fix", false);
+        merged.status = PrStatus::Merged;
+        prs.closed = Some(vec![merged].into());
+        assert_eq!(prs.find(1).unwrap().status, PrStatus::Open);
+        prs.show_closed = true;
+        assert_eq!(prs.find(1).unwrap().status, PrStatus::Merged);
+    }
 
     // R-41: two forks with a `fix` branch each; the header shows the PR
     // from the fork the branch tracks, never the other one.

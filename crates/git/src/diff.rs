@@ -318,6 +318,33 @@ pub async fn commit_files(runner: &GitRunner, workdir: &Path, commit: &str, pare
     Ok(parse_raw(&out.stdout).0)
 }
 
+/// Lines added and deleted in each file [`commit_files`] lists, in the same
+/// order; `None` for a binary file.
+pub async fn commit_line_counts(runner: &GitRunner, workdir: &Path, commit: &str, parent: &str) -> Result<Vec<Option<(u32, u32)>>, GitError> {
+    let out = runner
+        .cmd(workdir)
+        .light()
+        .args(["diff", "--no-ext-diff", "--numstat", "-z", "-M", "--no-relative", "--ignore-submodules=none", parent, commit])
+        .run()
+        .await?;
+    Ok(parse_line_counts(&out.stdout))
+}
+
+fn parse_line_counts(bytes: &[u8]) -> Vec<Option<(u32, u32)>> {
+    let mut fields = bytes.split(|b| *b == 0);
+    let mut counts = Vec::new();
+    while let Some(field) = fields.next().filter(|f| !f.is_empty()) {
+        let mut parts = field.splitn(3, |b| *b == b'\t');
+        let mut number = || std::str::from_utf8(parts.next()?).ok()?.parse().ok();
+        counts.push(number().zip(number()));
+        // A rename leaves the path empty and puts both paths after it.
+        if parts.next().is_none_or(<[u8]>::is_empty) {
+            fields.nth(1);
+        }
+    }
+    counts
+}
+
 /// One file's diff inside a commit.
 pub async fn commit_file_diff(
     runner: &GitRunner,
@@ -776,6 +803,13 @@ pub fn invalid(msg: &str) -> GitError {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_line_counts_of_renames_and_binaries() {
+        let out = b"3\t1\ta\tb.txt\0-\t-\tpic.png\x000\t2\t\0old.txt\0new.txt\x005\t0\tz.txt\0";
+        assert_eq!(parse_line_counts(out), [Some((3, 1)), None, Some((0, 2)), Some((5, 0))]);
+        assert_eq!(parse_line_counts(b""), []);
+    }
 
     #[test]
     fn parses_raw_and_patch() {

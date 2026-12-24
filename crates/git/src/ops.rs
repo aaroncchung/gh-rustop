@@ -468,6 +468,30 @@ pub async fn delete_temp_ref(runner: &GitRunner, wd: &Path, refname: &str) -> Re
     Ok(())
 }
 
+/// Where commit `head` branched off `base`. When either isn't here, both are
+/// fetched from `remote` by ID first, which changes no ref, tag or
+/// `FETCH_HEAD`.
+pub async fn merge_base_fetching(runner: &GitRunner, wd: &Path, remote: &str, base: &str, head: &str, config: &[(String, String)]) -> Result<String, GitError> {
+    reject_option_like(remote)?;
+    if !is_full_hex_oid(base) || !is_full_hex_oid(head) {
+        return Err(GitError::new(GitErrorKind::InvalidArgument, "not a commit ID"));
+    }
+    // 1: no common commit; 128: one of them is missing.
+    let merge_base = || runner.cmd(wd).args(["merge-base", base, head]).ok_codes(&[0, 1, 128]).run();
+    let mut out = merge_base().await?;
+    if out.exit_code != 0 {
+        with_config(runner.cmd(wd), config)
+            .args(["fetch", "--no-tags", "--refmap=", "--no-write-fetch-head", "--no-recurse-submodules", "--no-prune", remote, base, head])
+            .run()
+            .await?;
+        out = merge_base().await?;
+    }
+    if out.exit_code != 0 {
+        return Err(GitError::other("These branches have no commit in common here. If this is a shallow clone, fetch its full history first."));
+    }
+    Ok(out.stdout_trimmed())
+}
+
 /// Fetches one refspec (fork PR heads, `refs/pull/<n>/head`).
 pub async fn fetch_refspec(runner: &GitRunner, wd: &Path, remote: &str, refspec: &str, config: &[(String, String)]) -> Result<(), GitError> {
     reject_option_like(remote)?;

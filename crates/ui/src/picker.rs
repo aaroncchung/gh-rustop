@@ -13,7 +13,7 @@ use gpui::*;
 use gpui_component::button::{Button, ButtonVariants};
 use gpui_component::input::{Escape as InputEscape, Input, MoveDown, MoveUp};
 use gpui_component::menu::{ContextMenuExt, PopupMenuItem};
-use gpui_component::{Sizable, h_flex, v_flex};
+use gpui_component::{Disableable, Sizable, h_flex, v_flex};
 
 use crate::app_view::{AppView, on_menu};
 use crate::dialogs::{BranchMode, Modal};
@@ -99,6 +99,12 @@ pub(crate) struct PickerCache {
 
 pub fn is_picker(m: &Modal) -> bool {
     matches!(m, Modal::Palette | Modal::RepoSwitcher | Modal::Branches(_) | Modal::CherryPickTo { .. } | Modal::CoAuthors | Modal::File(FileQuery::Files(_)))
+        || picks_many(m)
+}
+
+/// Pickers that tick any number of rows.
+fn picks_many(m: &Modal) -> bool {
+    matches!(m, Modal::CoAuthors | Modal::PrLabels | Modal::PrReviewers)
 }
 
 impl AppView {
@@ -127,6 +133,7 @@ impl AppView {
                 .repo()
                 .map(|r| r.co_author_candidates.iter().enumerate().map(|(i, a)| (i, a.name.clone(), a.email.clone(), None)).collect())
                 .unwrap_or_default(),
+            Modal::PrLabels | Modal::PrReviewers => self.pr_choices().into_iter().enumerate().map(|(i, c)| (i, c.name, String::new(), None)).collect(),
             _ => Vec::new(),
         };
         let rows = build_rows(&query, &entries);
@@ -198,6 +205,8 @@ impl AppView {
             Modal::Branches(BranchMode::Compare) => "Compare with branch".into(),
             Modal::CherryPickTo { oids } => format!("Cherry-pick {} commit(s) onto", oids.len()).into(),
             Modal::CoAuthors => "Co-authors".into(),
+            Modal::PrLabels => "Labels".into(),
+            Modal::PrReviewers => "Reviewers".into(),
             _ => SharedString::default(),
         }
     }
@@ -235,6 +244,11 @@ impl AppView {
             Modal::CoAuthors => {
                 vec![Button::new("co-done").primary().xsmall().label("Done").on_click(cx.listener(|this, _, w, cx| this.close_modal(w, cx))).into_any_element()]
             }
+            Modal::PrLabels | Modal::PrReviewers => {
+                let sending = self.pr.is_sending(&crate::pr_review::Sent::Dialog);
+                let save = Button::new("pr-picks-save").primary().xsmall().label("Save").loading(sending).disabled(self.pr_busy());
+                vec![save.on_click(cx.listener(|this, _, w, cx| this.save_pr_choices(w, cx))).into_any_element()]
+            }
             _ => Vec::new(),
         }
     }
@@ -249,7 +263,9 @@ impl AppView {
         let vp = window.viewport_size();
         let list_h = (row_h * rows.rows.len() as f32).min(px(LIST_MAX_H)).min(vp.height - px(150.)).max(row_h);
         let is_palette = self.modal == Modal::Palette;
-        let is_co = self.modal == Modal::CoAuthors;
+        let many = picks_many(&self.modal);
+        let choices = Arc::new(if self.modal.is_pr() { self.pr_choices() } else { Vec::new() });
+        let error = self.pr.error(&crate::pr_review::Sent::Dialog).filter(|_| self.modal.is_pr());
         let is_repos = self.modal == Modal::RepoSwitcher;
         let list = uniform_list(
             "picker-list",
@@ -278,7 +294,12 @@ impl AppView {
                             PickRow::Item { ix, label, detail } => {
                                 let k = rows.items.binary_search(&r).unwrap_or(0);
                                 let ix = *ix;
-                                let checked = is_co && this.co_authors.iter().any(|(n, e)| n == label.as_ref() && e == detail.as_ref());
+                                let choice = choices.get(ix);
+                                let checked = match choice {
+                                    Some(c) => this.pr.picks.contains(&c.key),
+                                    None => many && this.co_authors.iter().any(|(n, e)| n == label.as_ref() && e == detail.as_ref()),
+                                };
+                                let color = choice.and_then(|c| c.color);
                                 let row = h_flex()
                                     .id(("pick", r))
                                     .w_full()
@@ -295,7 +316,8 @@ impl AppView {
                                         this.last_confirm = None;
                                         this.modal_confirm(window, cx);
                                     }))
-                                    .when(is_co, |el| el.child(kit::tri_check(Some(checked), p)))
+                                    .when(many, |el| el.child(kit::tri_check(Some(checked), p)))
+                                    .when_some(color, |el, c| el.child(div().flex_none().size(px(10.)).rounded_full().bg(c)))
                                     .when(is_repos, |el| el.child(icon(Ico::Folder).size(px(14.)).text_color(p.faint)))
                                     .when(matches!(this.modal, Modal::Branches(_) | Modal::CherryPickTo { .. }), |el| {
                                         el.child(icon(Ico::GitBranch).size(px(14.)).text_color(p.faint))
@@ -359,6 +381,7 @@ impl AppView {
             } else {
                 list.into_any_element()
             }))
+            .when_some(error, |el, e| el.child(div().px_3().pb_2().text_size(m.small).text_color(p.bad).child(e)))
             .child(
                 h_flex()
                     .h(px(32.))
@@ -370,7 +393,7 @@ impl AppView {
                     .text_size(m.caption)
                     .text_color(p.faint)
                     .child(hint("↑↓", "move"))
-                    .child(hint("Enter", if is_co { "toggle" } else { "pick" }))
+                    .child(hint("Enter", if many { "toggle" } else { "pick" }))
                     .child(hint("Esc", "close"))
                     .child(div().flex_1())
                     .children(self.picker_actions(cx)),

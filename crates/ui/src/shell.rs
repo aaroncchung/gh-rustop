@@ -96,6 +96,7 @@ impl AppView {
             None => self.panel_override = Some(p),
         }
         self.sync_open_stash();
+        self.sync_open_pr();
         cx.notify();
     }
 
@@ -415,7 +416,7 @@ impl AppView {
         match self.panel() {
             Panel::Changes => self.render_changes_main(window, cx),
             Panel::History => self.render_history_main(window, cx),
-            Panel::PullRequests => self.render_prs_main(cx),
+            Panel::PullRequests => self.render_prs_main(window, cx),
             Panel::Graph => self.render_graph_main(window, cx),
             Panel::Branches => self.render_branches_main(cx),
             Panel::Stashes => self.render_stashes_main(window, cx),

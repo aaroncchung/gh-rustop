@@ -107,9 +107,30 @@ pub enum Modal {
     Backups,
     CoAuthors,
     Update,
+    // About the pull request on screen.
+    /// `head_oid` is the commit the user saw.
+    PrReview {
+        head_oid: String,
+    },
+    /// `head_oid` is the commit the user saw.
+    PrMerge {
+        head_oid: String,
+    },
+    /// The title and description it has now.
+    PrEdit {
+        title: String,
+        body: String,
+    },
+    PrClose,
+    PrLabels,
+    PrReviewers,
 }
 
 impl Modal {
+    pub fn is_pr(&self) -> bool {
+        matches!(self, Modal::PrReview { .. } | Modal::PrMerge { .. } | Modal::PrEdit { .. } | Modal::PrClose | Modal::PrLabels | Modal::PrReviewers)
+    }
+
     /// Modals that act on the repo selected when they opened (R-159). They
     /// close when the selection changes, and their actions are sent as
     /// [`Action::ForRepo`] so the controller drops them for any other repo.
@@ -134,6 +155,12 @@ impl Modal {
             | Modal::StashSelected { .. }
             | Modal::ConfirmAbort
             | Modal::ConfirmReset { .. }
+            | Modal::PrReview { .. }
+            | Modal::PrMerge { .. }
+            | Modal::PrEdit { .. }
+            | Modal::PrClose
+            | Modal::PrLabels
+            | Modal::PrReviewers
             | Modal::Backups => true,
             Modal::None
             | Modal::Palette
@@ -243,7 +270,22 @@ impl AppView {
         self.local_toast = None;
         let mut focus_filter = false;
         let mut focus_a = false;
+        let mut focus_body = false;
+        if m.is_pr() {
+            self.prepare_pr_modal(&m);
+        }
         match &m {
+            Modal::PrLabels | Modal::PrReviewers => focus_filter = true,
+            Modal::PrReview { .. } => {
+                let text = self.kept_review_text();
+                clear(&self.body.clone(), &text, window, cx);
+                focus_body = true;
+            }
+            Modal::PrEdit { title, body } => {
+                clear(&self.field_a.clone(), title, window, cx);
+                clear(&self.body.clone(), body, window, cx);
+                focus_a = true;
+            }
             Modal::Clone => {
                 self.send(Action::OpenCloneDialog { url: String::new() });
                 if self.state.account.user.is_some() {
@@ -331,6 +373,8 @@ impl AppView {
                 Modal::RepoSwitcher => "Find a repository",
                 Modal::CoAuthors => "Find a co-author",
                 Modal::File(_) => "Find a committed file",
+                Modal::PrLabels => "Find a label",
+                Modal::PrReviewers => "Find a person",
                 _ => "Find a branch",
             };
             self.picker_visible = 0..0;
@@ -341,6 +385,8 @@ impl AppView {
             });
         } else if focus_a {
             self.field_a.update(cx, |s, cx| s.focus(window, cx));
+        } else if focus_body {
+            self.body.update(cx, |s, cx| s.focus(window, cx));
         } else {
             self.modal_focus.focus(window);
         }
@@ -392,6 +438,9 @@ impl AppView {
         if !matches!(self.modal, Modal::None) {
             if matches!(self.modal, Modal::File(_)) {
                 self.send_modal_repo_action(Action::ReadFileHistory(None));
+            }
+            if matches!(self.modal, Modal::PrReview { .. }) {
+                self.keep_review_text(cx);
             }
             self.summary_key = None;
             self.modal = Modal::None;
@@ -780,6 +829,17 @@ impl AppView {
             Modal::ConfirmReset { oid } => self.send_modal_repo_action(Action::ResetToCommit(oid)),
             Modal::Settings | Modal::Recover | Modal::Backups | Modal::Clone | Modal::None => {}
             Modal::Update => close = false,
+            Modal::PrLabels | Modal::PrReviewers => {
+                close = false;
+                if let Some(i) = picked {
+                    self.toggle_pr_choice(i);
+                }
+            }
+            // They close once GitHub accepts the change.
+            Modal::PrReview { .. } | Modal::PrMerge { .. } | Modal::PrEdit { .. } | Modal::PrClose => {
+                close = false;
+                self.confirm_pr_modal(a, window, cx);
+            }
         }
         if close {
             self.close_local_modal(window, cx);
@@ -823,6 +883,13 @@ impl AppView {
                     s.set_masked(false, window, cx);
                 });
                 self.send_prompt(Action::AnswerAskpass { request_id, answer: Some(m) });
+            }
+            Prompt::CreatePullRequest(form) => {
+                // Stays open until GitHub accepts it.
+                if let Some(new) = self.new_pull_request(&form, cx) {
+                    self.send_prompt(Action::SubmitNewPullRequest(new));
+                }
+                return;
             }
             Prompt::PrBranchName { number, .. } => {
                 let b = self.text(&self.field_a, cx).trim().to_string();
@@ -881,6 +948,17 @@ impl AppView {
                     self.field_a.update(cx, |s, cx| {
                         s.set_masked(false, window, cx);
                         s.set_value(suggestion, window, cx);
+                        s.focus(window, cx)
+                    });
+                }
+                Some(Prompt::CreatePullRequest(form)) => {
+                    let new = form.draft;
+                    self.flag = new.draft;
+                    self.pr.base = new.base;
+                    self.body.update(cx, |s, cx| s.set_value(new.body, window, cx));
+                    self.field_a.update(cx, |s, cx| {
+                        s.set_masked(false, window, cx);
+                        s.set_value(new.title, window, cx);
                         s.focus(window, cx)
                     });
                 }
@@ -946,7 +1024,7 @@ impl AppView {
             Overlay::Prompt => {
                 let p = self.state.prompt.clone()?;
                 let (t, b, f) = self.render_prompt(&p, window, cx);
-                (t, b, f, 520.)
+                (t, b, f, if matches!(p, Prompt::CreatePullRequest(_)) { 640. } else { 520. })
             }
             Overlay::Clone => {
                 let c = self.state.clone.clone()?;
@@ -968,6 +1046,7 @@ impl AppView {
                 (t, b, f, w)
             }
         };
+        let writing = matches!(self.modal, Modal::PrEdit { .. }) || matches!(self.state.prompt, Some(Prompt::CreatePullRequest(_)));
         let p = self.palette(cx);
         let vp = window.viewport_size();
         // Room above and below: less on a small window, so a 480 px one fits.
@@ -983,7 +1062,8 @@ impl AppView {
                 .pt(gap)
                 .bg(hsla(0., 0., 0., if p.dark { 0.5 } else { 0.3 }))
                 .occlude()
-                .on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.close_modal(window, cx)))
+                // A stray click doesn't lose a description being written.
+                .when(!writing, |el| el.on_mouse_down(MouseButton::Left, cx.listener(|this, _, window, cx| this.close_modal(window, cx))))
                 // Context menus open wherever a right-click lands, covered or
                 // not. Painted first, this handles one after the dialog has,
                 // and keeps it from the rows underneath.
@@ -1041,7 +1121,7 @@ impl AppView {
         Button::new("modal-cancel").label("Cancel").on_click(cx.listener(|this, _, window, cx| this.close_modal(window, cx)))
     }
 
-    fn ok_button(&self, id: &'static str, label: impl Into<SharedString>, cx: &mut Context<Self>) -> Button {
+    pub(crate) fn ok_button(&self, id: &'static str, label: impl Into<SharedString>, cx: &mut Context<Self>) -> Button {
         Button::new(id).primary().label(label).on_click(cx.listener(|this, _, window, cx| {
             this.last_confirm = None;
             this.modal_confirm(window, cx)
@@ -1063,6 +1143,11 @@ impl AppView {
         Some(match modal {
             Modal::None | Modal::Clone => return None,
             Modal::Palette | Modal::RepoSwitcher | Modal::Branches(_) | Modal::CherryPickTo { .. } | Modal::CoAuthors => return None,
+            Modal::PrLabels | Modal::PrReviewers => return None,
+            Modal::PrReview { .. } | Modal::PrMerge { .. } | Modal::PrEdit { .. } | Modal::PrClose => {
+                let (title, body, ok) = self.render_pr_modal(cx)?;
+                (title, body, self.footer(ok, cx), true)
+            }
             Modal::File(query) => return Some(self.render_file_history(query, window, cx)),
             Modal::CreateBranch { start } => {
                 let cur = self.repo().and_then(|r| r.current_branch()).unwrap_or("HEAD").to_string();
@@ -1633,6 +1718,14 @@ impl AppView {
                 format!("Clone {}/{}?", request.owner, request.repo).into(),
                 note(format!("It will be cloned into {}.", dest.display())).into_any_element(),
                 row(vec![cancel.into_any_element(), ok("Clone", cx).into_any_element()]),
+            ),
+            Prompt::CreatePullRequest(form) => (
+                "Create a pull request".into(),
+                self.render_create_pr(form, cx),
+                row(vec![
+                    cancel.into_any_element(),
+                    ok("Create pull request", cx).loading(form.busy).disabled(self.new_pull_request(form, cx).is_none()).into_any_element(),
+                ]),
             ),
             Prompt::PrBranchName { number, .. } => (
                 format!("Check out #{number}").into(),

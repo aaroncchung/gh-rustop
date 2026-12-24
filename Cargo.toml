@@ -4,7 +4,7 @@ members = ["crates/*", "xtask"]
 default-members = ["crates/app"]
 
 [workspace.package]
-version = "0.2.31"
+version = "0.2.32"
 edition = "2024"
 license = "MIT"
 
@@ -41,6 +41,8 @@ keyring = "4"
 interprocess = "2"
 parking_lot = "0.12"
 imagesize = "0.15"
+# The version gpui-component parses Markdown with.
+markdown = "1.0"
 futures = "0.3"
 nucleo-matcher = "0.3"
 tempfile = "3"

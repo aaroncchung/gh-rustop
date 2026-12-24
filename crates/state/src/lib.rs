@@ -15,6 +15,7 @@ mod github;
 mod graph;
 mod history;
 pub mod links;
+mod pulls;
 mod repos;
 mod stashes;
 pub mod summary;
@@ -24,6 +25,7 @@ mod updater;
 pub use action::{Action, PublishOptions};
 pub use controller::{Controller, ControllerConfig};
 pub use model::*;
+pub use pulls::PrChange;
 #[cfg(feature = "bench")]
 pub use repos::STATUS_APPLIED;
 

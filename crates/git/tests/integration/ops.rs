@@ -508,6 +508,34 @@ async fn isolated_fetch_ignores_configured_refmap() {
     assert_eq!(f.git(&["for-each-ref", ops::TEMP_FETCH_PREFIX]).await.trim(), "");
 }
 
+// A PR's diff is read without checking it out: its commits are fetched by
+// ID, and nothing in the repository changes.
+#[tokio::test]
+async fn merge_base_of_commits_that_are_only_on_the_remote() {
+    let remote = Fixture::new().await;
+    remote.write("a.txt", "base\n");
+    let split = remote.commit_all("base").await;
+    remote.write("b.txt", "pr\n");
+    let pr = remote.commit_all("pr").await;
+    remote.git(&["update-ref", "refs/pull/1/head", &pr]).await;
+    remote.git(&["reset", "-q", "--hard", &split]).await;
+    remote.write("a.txt", "newer\n");
+    let main = remote.commit_all("newer").await;
+
+    let f = Fixture::new().await;
+    f.write("c.txt", "local\n");
+    f.commit_all("local").await;
+    f.git(&["remote", "add", "origin", remote.wd().to_str().unwrap()]).await;
+    let refs = f.git(&["for-each-ref"]).await;
+
+    assert_eq!(ops::merge_base_fetching(&f.runner, f.wd(), "origin", &main, &pr, &[]).await.unwrap(), split);
+    assert_eq!(f.git(&["for-each-ref"]).await, refs);
+    assert!(!f.paths.git_dir.join("FETCH_HEAD").exists(), "FETCH_HEAD was written");
+    // Once here, the remote isn't asked again.
+    f.git(&["remote", "remove", "origin"]).await;
+    assert_eq!(ops::merge_base_fetching(&f.runner, f.wd(), "origin", &main, &pr, &[]).await.unwrap(), split);
+}
+
 // R-34: `pull.rebase=merges` keeps local merge commits.
 #[tokio::test]
 async fn pull_rebase_merges_keeps_local_merge_commits() {

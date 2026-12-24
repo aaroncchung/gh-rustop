@@ -54,12 +54,12 @@ impl Colours {
     }
 }
 
-/// Highlights for the Changes, History and Stashes diffs, one slot each, so
+/// Highlights for the Changes, History, Stashes and PR diffs, one slot each, so
 /// showing a commit's file never evicts the working-tree diff's colours and
 /// the two never take turns re-highlighting each other (R-122).
 #[derive(Default)]
 pub struct SyntaxCache {
-    slots: [Slot; 3],
+    slots: [Slot; 4],
 }
 
 #[derive(Default)]
@@ -111,6 +111,7 @@ fn slot_index(src: DiffSource) -> usize {
         DiffSource::Changes => 0,
         DiffSource::History => 1,
         DiffSource::Stash => 2,
+        DiffSource::PullRequest => 3,
     }
 }
 

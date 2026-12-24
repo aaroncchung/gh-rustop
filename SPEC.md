@@ -505,7 +505,7 @@ All of these work only on commits that aren't merge commits, on the current bran
 
 - **Which GitHub repo:** if the repo is a fork with a remote for its parent (F1 adds `upstream`), PRs belong to the parent repo. Otherwise they belong to the repo `origin` points at. Repo settings can override this. Below, the **base remote** is the remote for that repo.
 - **PR list** for the current repo:
-  - open PRs, filter by author or text
+  - open PRs, or the 30 closed and merged ones that changed last; filter by author or text
   - each row shows draft status, review status and an overall CI check summary
   - fetched with **one paged GraphQL query** (100 PRs per page, following the cursor), asking for `isDraft`, `reviewDecision`, and the head commit's `statusCheckRollup`. The REST pulls list has no review or check data, so REST would need about three more calls per PR.
   - updated when the tab opens and every 5 min while it's visible and the window is focused. GraphQL has no ETags, so nothing is fetched while the tab is hidden
@@ -519,10 +519,20 @@ All of these work only on commits that aren't merge commits, on the current bran
   - A popover lists each check with its result and duration, links to its logs, and has **Re-run failed checks**:
     - GitHub Actions runs: `POST /repos/{o}/{r}/actions/runs/{id}/rerun-failed-jobs`. The run ID comes from the check suite's `workflowRun` in the same GraphQL query. This works with v1's OAuth or PAT token when the user has write access.
     - Other check suites: GitHub documents writes to the Checks API as GitHub App only, and v1 doesn't use a GitHub App. gh-rustop tries `POST /repos/{o}/{r}/check-suites/{id}/rerequest` only when the suite is `rerequestable`. On `403` or `404` it hides the button for that provider and links to its details page instead.
+- **Review a PR.** The selected PR has three tabs:
+  - **Conversation:** the description, comments, reviews and line threads in time order, and a box to comment. Markdown is rendered without loading images, and only HTTPS links can be clicked; other links show as text.
+  - **Files:** the changed files with their +/− and comment counts, over the diff from the merge base to the head, read from local Git (fetched first when missing). Threads show under their line and can be replied to and resolved. Clicking or dragging over line numbers opens a comment on them, which is either posted now or added to the review.
+  - **Checks:** the check list described above.
+  - Comments added to a review are stored on this computer until **Review…** posts them together, as a comment, an approval or a request for changes. GitHub accepts neither of the last two on your own PR.
+- **Manage a PR:**
+  - **Merge…** offers the methods the repo allows (merge commit, squash, rebase) or says why the PR can't be merged. It sends the head commit that was shown, so GitHub refuses if someone has pushed since. Deleting the remote branch afterwards is optional, keeps a backup ref (§9.3), and isn't offered while another open PR targets that branch.
+  - close, reopen, convert to draft, mark as ready
+  - edit the title, description, labels and reviewers. If the text changed on GitHub meanwhile, saving is refused.
+  - Nothing is sent again by itself when it isn't known whether GitHub received it.
 - **Create a PR:**
-  - opens `https://github.com/<o>/<r>/compare/<base>...<head>?expand=1` for the base remote's repo in the browser. When the branch is in a fork, `<head>` is `<fork-owner>:<branch>`. Branch names are URL-encoded.
-  - first publishes the branch if needed
-  - shows an in-app summary before handing off ("N commits, M files changed, against <base>")
+  - a form with the title, description, base branch and a draft option
+  - first publishes the branch if needed, and warns about commits that aren't pushed
+  - **Open on GitHub instead** opens `https://github.com/<o>/<r>/compare/<base>...<head>?expand=1` for the base remote's repo in the browser. When the branch is in a fork, `<head>` is `<fork-owner>:<branch>`. Branch names are URL-encoded.
 - **AC:**
   - A PR from a fork checks out correctly and a pull afterwards works.
   - In a fork clone with an `upstream` remote, the PR list shows the parent's PRs and checkout works.
@@ -530,6 +540,8 @@ All of these work only on commits that aren't merge commits, on the current bran
   - Re-running failed Actions jobs works with a Device Flow token and with a fine-grained PAT.
   - API rate limit hits (`403`/`429`) show a non-blocking notice and back off.
   - A deleted-fork PR checks out read-only from `refs/pull/<n>/head`.
+  - Comments added to a review survive a restart, and each is posted once.
+  - What was typed stays when GitHub refuses it.
 
 ### F8. Integrations
 
@@ -659,7 +671,7 @@ x-github-client://openRepo/<https-remote-url>[?branch=<b>][&pr=<n>][&filepath=<p
   - No client secret ships with the app and no callback scheme is needed.
 - **Fallback:** paste a fine-grained or classic personal access token, checked with `GET /user`.
 - **Scopes:** `repo`, `read:org` (organisation memberships for the clone list) and `workflow` (needed to push changes to workflow files). Desktop requests `repo`, `user` and `workflow`. gh-rustop doesn't need `user`, which includes write access to the profile.
-- **Fine-grained PAT permissions** (listed on the sign-in screen): Contents read/write, Metadata read, Pull requests read, Commit statuses read, Checks read, Actions read/write (to re-run jobs), Workflows read/write, and Administration read/write (only to publish new repos).
+- **Fine-grained PAT permissions** (listed on the sign-in screen): Contents read/write, Metadata read, Pull requests read/write (read is enough to only view them), Commit statuses read, Checks read, Actions read/write (to re-run jobs), Workflows read/write, and Administration read/write (only to publish new repos).
   - **Limits, also shown on the sign-in screen:**
     - A fine-grained PAT covers one owner (your account or one organisation), so the clone list shows only that owner's repos.
     - GitHub doesn't document fine-grained PATs for every Checks endpoint, and M3 must check whether one can create repos.

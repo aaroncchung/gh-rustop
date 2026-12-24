@@ -1,7 +1,7 @@
 //! Repo rules that used to be prose in AGENTS.md, checked mechanically.
 //!
 //! Each test scans production code (`crates/*/src`, cut at the first
-//! `#[cfg(test)] mod`) or a manifest. To break a rule on purpose, add the file
+//! `#[cfg(test)] mod`, also a `pub(crate)` one) or a manifest. To break a rule on purpose, add the file
 //! to that test's allowlist with a reason in the same commit.
 
 use std::fs;
@@ -40,7 +40,9 @@ fn prod_lines() -> Vec<(String, usize, String)> {
         let text = fs::read_to_string(&f).unwrap().replace("\r\n", "\n");
         let lines: Vec<&str> = text.lines().collect();
         let end = (0..lines.len())
-            .find(|&i| lines[i].trim() == "#[cfg(test)]" && lines.get(i + 1).is_some_and(|n| n.trim_start().starts_with("mod ")))
+            .find(|&i| {
+                lines[i].trim() == "#[cfg(test)]" && lines.get(i + 1).is_some_and(|n| n.trim_start().trim_start_matches("pub(crate) ").starts_with("mod "))
+            })
             .unwrap_or(lines.len());
         for (i, l) in lines[..end].iter().enumerate() {
             if !l.trim_start().starts_with("//") {

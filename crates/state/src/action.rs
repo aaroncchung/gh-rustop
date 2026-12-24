@@ -332,7 +332,32 @@ pub enum Action {
         repo_id: RepoId,
         remote: Option<String>,
     },
+    /// Asks for a new PR's details.
     CreatePullRequest,
+    /// Opens the PR described in the dialog.
+    SubmitNewPullRequest(gh_rustop_github::NewPullRequest),
+    /// Lists closed and merged PRs instead of open ones.
+    ShowClosedPullRequests(bool),
+    /// The PR on screen; `files` also reads its diff.
+    OpenPullRequest {
+        number: Option<u64>,
+        files: bool,
+    },
+    SelectPrFile(usize),
+    /// Adds a comment to the review being written on PR `number`, or
+    /// replaces or removes one.
+    ChangeReviewDrafts {
+        number: u64,
+        remove: Option<gh_rustop_github::DraftComment>,
+        add: Option<gh_rustop_github::DraftComment>,
+    },
+    /// Loads what the PR on screen's labels and reviewers can be set to.
+    LoadPrChoices,
+    /// Sends a change to PR `number`, while it's on screen.
+    ChangePullRequest {
+        number: u64,
+        change: crate::PrChange,
+    },
 
     // ----------------------------------------------------------- links
     OpenLink(String),

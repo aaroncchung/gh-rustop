@@ -22,6 +22,8 @@ pub struct Gutter {
     pub bar: Option<Hsla>,
     pub bg: Option<Hsla>,
     pub hover_bg: Option<Hsla>,
+    /// A `+` shown while the mouse is over it: its background and colour.
+    pub plus: Option<(Hsla, Hsla)>,
     /// The line picked by clicking or dragging over this gutter.
     pub pick: Option<(usize, DragPoint)>,
 }
@@ -50,6 +52,26 @@ pub struct DiffRow {
     pub muted: Hsla,
     pub blank: Hsla,
     pub divider: Hsla,
+    /// How far it's scrolled sideways, and how wide it is if that's more
+    /// than there's room for. A `uniform_list` does this itself.
+    pub scroll_x: Pixels,
+    pub min_width: Pixels,
+}
+
+impl DiffRow {
+    fn shape(&self, style: &TextStyle, window: &Window) -> (Vec<CellText>, Pixels) {
+        let text: Vec<CellText> = self.cells.iter().map(|c| c.as_ref().map(|c| c.shape(self.faint, self.muted, style, window)).unwrap_or_default()).collect();
+        let widths = self.cells.iter().zip(&text).filter_map(|(c, t)| Some(c.as_ref()?.width(t, window)));
+        let widest = widths.fold(px(0.), Pixels::max);
+        // Two halves are as wide as the wider one, plus the divider.
+        let width = if self.cells.len() == 2 { widest * 2. + px(1.) } else { widest };
+        (text, width)
+    }
+
+    /// The width that shows all of its text in `style`.
+    pub fn content_width(&self, style: &TextStyle, window: &Window) -> Pixels {
+        self.shape(style, window).1
+    }
 }
 
 /// A cell's shaped text.
@@ -155,11 +177,7 @@ impl Element for DiffRow {
         _: &mut App,
     ) -> (LayoutId, Self::RequestLayoutState) {
         let style = window.text_style();
-        let text: Vec<CellText> = self.cells.iter().map(|c| c.as_ref().map(|c| c.shape(self.faint, self.muted, &style, window)).unwrap_or_default()).collect();
-        let widths = self.cells.iter().zip(&text).filter_map(|(c, t)| Some(c.as_ref()?.width(t, window)));
-        let widest = widths.fold(px(0.), Pixels::max);
-        // Two halves are as wide as the wider one, plus the divider.
-        let content_w = if self.cells.len() == 2 { widest * 2. + px(1.) } else { widest };
+        let (text, content_w) = self.shape(&style, window);
         let height = self.height;
         let layout = Style { size: size(relative(1.).into(), height.into()), ..Default::default() };
         let id = window.request_measured_layout(layout, move |known, _, _, _| size(known.width.unwrap_or(content_w), height));
@@ -175,6 +193,7 @@ impl Element for DiffRow {
         window: &mut Window,
         _: &mut App,
     ) -> Self::PrepaintState {
+        let bounds = Bounds::new(bounds.origin - point(self.scroll_x, px(0.)), size(bounds.size.width.max(self.min_width), bounds.size.height));
         let half = (bounds.size.width - px(1.)) * 0.5;
         let split = self.cells.len() == 2;
         let cells = self.cells.iter().enumerate().map(|(i, cell)| {
@@ -239,6 +258,15 @@ impl Element for DiffRow {
                 for (i, number) in text.numbers.iter().enumerate() {
                     let right = snap(BAR_W + NUMBER_W * i, window) + snap(NUMBER_W - pad(window), window);
                     line(number, right - number.as_ref().map(|n| n.width).unwrap_or_default(), window, cx);
+                }
+                if let Some((bg, color)) = cell.gutter.plus.filter(|_| hovered) {
+                    let side = snap(px(14.), window);
+                    let at = point(area.left() + snap(gutter_w, window) - side - px(2.), area.top() + snap((area.size.height - side) * 0.5, window));
+                    let mid = at + point(side * 0.5, side * 0.5);
+                    window.paint_quad(fill(Bounds::new(at, size(side, side)), bg).corner_radii(px(3.)));
+                    for (w, h) in [(px(8.), px(1.5)), (px(1.5), px(8.))] {
+                        window.paint_quad(fill(Bounds::new(mid - point(w * 0.5, h * 0.5), size(w, h)), color));
+                    }
                 }
                 line(&text.marker, snap(gutter_w, window) + snap(window.rem_size() * 0.25, window), window, cx);
                 let x = gutter_w + cell.indent;

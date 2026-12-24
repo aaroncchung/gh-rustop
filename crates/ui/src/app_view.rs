@@ -68,6 +68,7 @@ pub struct AppView {
     /// Branches or Stashes, shown over the controller's tab until it changes.
     pub panel_override: Option<crate::shell::Panel>,
     pub selected_pr: Option<u64>,
+    pub(crate) pr: crate::pr_review::PrUi,
     pub selected_branch: Option<String>,
     pub selected_stash: Option<String>,
     /// The stash last asked for with `OpenStash`.
@@ -176,6 +177,7 @@ impl AppView {
         let field_b = input(window, cx, "");
         let field_c = input(window, cx, "");
         let body = cx.new(|cx| InputState::new(window, cx).multi_line(true).auto_grow(4, 14));
+        let pr = crate::pr_review::PrUi::new(window, cx);
 
         let mut subs = Vec::new();
         subs.push(cx.observe_self(|this, cx| this.panes.notify(cx)));
@@ -315,6 +317,7 @@ impl AppView {
             tabs_status: None,
             panel_override: None,
             selected_pr: None,
+            pr,
             selected_branch: None,
             selected_stash: None,
             opened_stash: None,
@@ -406,6 +409,7 @@ impl AppView {
             self.selected_branch = None;
             self.selected_stash = None;
             self.opened_stash = None;
+            self.pr.asked = None;
             self.graph_jump = None;
             Self::set_input_if_changed(&self.graph_search.clone(), String::new(), window, cx);
             self.collapsed.clear();
@@ -535,7 +539,8 @@ impl AppView {
             // Keep the diff's syntax colours current, freeing slots when diffs close.
             let changes_diff = r.diff.clone();
             let mut diff_still_live = false;
-            for src in [crate::diff::DiffSource::Changes, crate::diff::DiffSource::History, crate::diff::DiffSource::Stash] {
+            use crate::diff::DiffSource;
+            for src in [DiffSource::Changes, DiffSource::History, DiffSource::Stash, DiffSource::PullRequest] {
                 if let Some(d) = self.diff_for(src) {
                     self.syntax.request(src, &d.path, &d.diff, cx);
                     diff_still_live |= self.diff_cache.is_for(&d.diff);
@@ -554,6 +559,7 @@ impl AppView {
         }
         self.auto_select_file();
         self.sync_open_stash();
+        self.sync_pr_state(old.repo.as_ref().is_some_and(|r| r.prs.view.is_some()), window, cx);
         self.sync_tabs();
         self.schedule_busy_spinner(cx);
         self.sync_diff_state(window, cx);
@@ -934,7 +940,7 @@ impl Render for AppView {
             // In the main pane, so it doesn't depend on the sidebar.
             || ((shown != Panel::Graph || self.repo().is_none_or(|r| r.graph.is_none())) && self.graph_search.read(cx).focus_handle(cx).is_focused(window));
         let hidden_list_focused = !has_list && self.list_focus.is_focused(window);
-        if hidden_input_focused || hidden_list_focused || (!has_diff && self.diff_focus.is_focused(window)) {
+        if hidden_input_focused || hidden_list_focused || self.hidden_pr_input_focused(window, cx) || (!has_diff && self.diff_focus.is_focused(window)) {
             self.focus.focus(window);
         }
         let p = self.palette(cx);
