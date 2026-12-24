@@ -750,6 +750,12 @@ impl AppView {
                     .primary()
                     .small()
                     .w_full()
+                    // Stretch the button's inner label box to its width, so a long branch name can't spill out.
+                    .flex_col()
+                    .map(|mut b| {
+                        b.style().align_items = Some(gpui::AlignItems::Stretch);
+                        b
+                    })
                     .child(label)
                     .disabled(!can_commit || (self.amend && unborn))
                     .on_click(cx.listener(|this, _, _, cx| this.do_commit(cx))),
