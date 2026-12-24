@@ -182,7 +182,7 @@ impl AppView {
         let body = self.body.read(cx).value().trim().to_string();
         let change = match self.modal.clone() {
             Modal::PrReview { head_oid } if self.review_ready(&d, &head_oid, cx) => PrChange::Review { head_oid, verdict: self.pr.verdict, body },
-            Modal::PrMerge { head_oid } if merge_blocker(&d).is_none() => {
+            Modal::PrMerge { head_oid } if merge_blocker(&d).is_none() && head_oid == d.head_oid => {
                 let Some(method) = d.merge_methods.get(self.pr.method).copied() else { return };
                 PrChange::Merge { head_oid, method, delete_branch: self.flag && !d.is_cross_repository }
             }
@@ -214,7 +214,7 @@ impl AppView {
                         div()
                             .text_size(m.small)
                             .text_color(p.warn)
-                            .child("New commits were pushed since you opened this. Close it and look at them before you approve."),
+                            .child("There are newer commits than the ones you saw. Close this and look at them before you approve."),
                     )
                 });
                 (format!("Review #{}", d.number).into(), body, self.ok_button("ok", "Submit review", cx).disabled(!ready))
@@ -242,7 +242,7 @@ impl AppView {
                                 div()
                                     .text_size(m.small)
                                     .text_color(p.warn)
-                                    .child("New commits were pushed since you opened this. Close it and look at them first."),
+                                    .child("There are newer commits than the ones you saw. Close this and look at them first."),
                             )
                         })
                         .when(d.deletes_branch && !d.is_cross_repository, |el| el.child(note(format!("GitHub deletes {} afterwards.", d.head_ref))))
