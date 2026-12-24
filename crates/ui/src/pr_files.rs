@@ -89,6 +89,14 @@ fn diff_items(text: &DiffText, rows: usize, row_of: impl Fn(usize) -> usize, ext
     out
 }
 
+/// Where the box for `c` goes in the diff of `path` at `head`: under its line,
+/// or on top (`Some(None)`) when new commits replaced the version it's about,
+/// so what's typed doesn't disappear. `listed`: the PR still changes its file.
+fn box_place(c: &DraftComment, path: &str, head: &str, listed: bool) -> Option<Option<(PrSide, u32)>> {
+    let current = c.head_oid == head;
+    (c.path == path || !current && !listed).then(|| current.then_some((c.side, c.line)))
+}
+
 /// The side and lines a drag in the gutter covers. A comment is about one
 /// side of one hunk.
 fn comment_range(text: &DiffText, split: Option<&[SplitRow]>, anchor: DragPoint, last: DragPoint) -> Option<(PrSide, u32, u32)> {
@@ -205,24 +213,25 @@ impl AppView {
 
     /// Builds the rows again when something they show changed.
     fn sync_diff_items(&mut self, ld: &LoadedDiff, text: &DiffText, cx: &App) {
-        let Some((detail, drafts)) = self.pr_view().and_then(|v| Some((v.detail.clone()?, v.drafts.clone()))) else { return };
+        let Some((detail, drafts, files)) = self.pr_view().and_then(|v| Some((v.detail.clone()?, v.drafts.clone(), v.files.clone()?))) else { return };
         let key = ItemsKey { diff: ld.diff.clone(), split: self.diff_split, detail, drafts, writing: self.pr.writing.clone() };
         if self.pr.diff_key.as_ref().is_some_and(|k| k.is(&key)) {
             return;
         }
-        let head = self.pr_diff_head().unwrap_or_default().to_string();
-        let here = |c: &DraftComment| c.path == ld.path && c.head_oid == head;
+        let here = |c: &DraftComment| c.path == ld.path && c.head_oid == files.head_oid;
+        let box_at = |c: &DraftComment| box_place(c, &ld.path, &files.head_oid, files.entries.iter().any(|e| entry_path(e) == c.path));
         let mut extra: Vec<(Option<(PrSide, u32)>, DiffItem)> = Vec::new();
         for t in key.detail.threads.iter().filter(|t| t.path == ld.path && !t.outdated) {
             let writing = key.writing.as_ref() == Some(&Target::Reply(t.id.clone()));
             extra.push((thread_line(t), DiffItem::Thread { id: t.id.clone(), writing }));
         }
-        for c in key.drafts.iter().filter(|c| here(c)) {
+        for c in key.drafts.iter() {
             let writing = key.writing.as_ref() == Some(&Target::Draft(c.clone()));
-            extra.push((Some((c.side, c.line)), DiffItem::Draft { draft: c.clone(), writing }));
+            let at = if writing { box_at(c) } else { here(c).then_some(Some((c.side, c.line))) };
+            extra.extend(at.map(|at| (at, DiffItem::Draft { draft: c.clone(), writing })));
         }
-        if let Some(Target::Lines(c)) = key.writing.as_ref().filter(|t| matches!(t, Target::Lines(c) if here(c))) {
-            extra.push((Some((c.side, c.line)), DiffItem::Write));
+        if let Some(Target::Lines(c)) = &key.writing {
+            extra.extend(box_at(c).map(|at| (at, DiffItem::Write)));
         }
         let items = if key.split {
             diff_items(text, self.diff_cache.split.len(), |i| self.diff_cache.row_of(i), extra)
@@ -317,13 +326,15 @@ impl AppView {
         let m = self.metrics();
         let Some(detail) = self.pr_view().and_then(|v| v.detail.clone()) else { return div().into_any_element() };
         let card = || v_flex().w_full().p_2().gap_2().rounded(p.radius).border_1().border_color(p.accent.opacity(0.6)).bg(p.s1).text_size(m.body);
+        let head = self.pr_diff_head().unwrap_or_default().to_string();
         let about = |c: &DraftComment, what: &'static str| {
             let lines = match c.start_line {
                 Some(a) => format!("lines {a} to {}", c.line),
                 None => format!("line {}", c.line),
             };
             let old = if c.side == PrSide::Old { " before the change" } else { "" };
-            div().flex_1().text_size(m.small).text_color(p.muted).child(format!("{what} {lines}{old}"))
+            let version = if c.head_oid == head { String::new() } else { format!(" of {}, as it was before the latest commits", c.path) };
+            div().flex_1().text_size(m.small).text_color(p.muted).child(format!("{what} {lines}{old}{version}"))
         };
         match item {
             DiffItem::Row(_) => div().into_any_element(),
@@ -427,7 +438,7 @@ impl AppView {
 
 #[cfg(test)]
 mod tests {
-    use super::{DiffItem, PrSide, comment_range, diff_items};
+    use super::{DiffItem, DraftComment, PrSide, box_place, comment_range, diff_items};
     use crate::diff::{DragPoint, Side};
     use gh_rustop_state::git::diff::parse_hunks;
 
@@ -453,6 +464,17 @@ mod tests {
         // Split rows pair -a with +A, so there's one less.
         let split = diff_items(&text, 7, |i| if i < 4 { i } else { [2, 4, 5, 6][i - 4] }, extra);
         assert_eq!(split[5..8], [DiffItem::Row(3), item("old"), item("old2")]);
+    }
+
+    #[::core::prelude::v1::test]
+    fn a_box_stays_when_new_commits_arrive() {
+        let c = DraftComment { path: "a".into(), side: PrSide::New, start_line: None, line: 4, body: String::new(), head_oid: "old".into() };
+        assert_eq!(box_place(&c, "a", "old", true), Some(Some((PrSide::New, 4))));
+        assert_eq!(box_place(&c, "b", "old", true), None);
+        assert_eq!(box_place(&c, "a", "new", true), Some(None));
+        // Still in the PR: it's in that file's diff.
+        assert_eq!(box_place(&c, "b", "new", true), None);
+        assert_eq!(box_place(&c, "b", "new", false), Some(None));
     }
 
     #[::core::prelude::v1::test]
