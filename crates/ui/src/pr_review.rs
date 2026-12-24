@@ -15,6 +15,7 @@ use gpui_component::text::{TextView, TextViewStyle};
 use gpui_component::{ActiveTheme, Disableable, Sizable, h_flex, v_flex};
 
 use crate::app_view::AppView;
+use crate::dialogs::Modal;
 use crate::kit::{self, Ico};
 use crate::pr_files::{DiffItem, ItemsKey};
 use crate::pr_markdown::safe_markdown;
@@ -129,6 +130,8 @@ pub struct PrUi {
     /// The change waiting for an answer: the view it was sent from, and how
     /// many answers that had.
     sending: Option<(Sent, u64, u64)>,
+    /// The dialog that was open when it was sent. Another may be by now.
+    sent_from: Modal,
     pub failed: Option<(Sent, String)>,
     timeline: Rows<TimelineRow>,
     timeline_key: Option<(Arc<PrDetail>, Option<Target>)>,
@@ -170,6 +173,7 @@ impl PrUi {
             texts: HashMap::new(),
             was_writing: HashMap::new(),
             sending: None,
+            sent_from: Modal::None,
             failed: None,
             timeline: Rows::new(),
             timeline_key: None,
@@ -351,6 +355,7 @@ impl AppView {
         self.selected_pr = Some(number);
         self.pr.failed = None;
         self.pr.sending = Some((from, id, answered));
+        self.pr.sent_from = self.modal.clone();
         self.send_for_repo(repo_id, Action::ChangePullRequest { number, change });
         cx.notify();
     }
@@ -378,12 +383,14 @@ impl AppView {
                 Self::set_input_if_changed(&self.pr.comment.clone(), String::new(), window, cx);
             }
             Sent::Text(t) => self.close_editor(&t, window, cx),
-            Sent::Dialog if self.modal.is_pr() => {
-                if matches!(self.modal, crate::dialogs::Modal::PrReview { .. }) {
+            Sent::Dialog if matches!(self.pr.sent_from, Modal::PrReview { .. }) => {
+                self.pr.keep(Target::Review, String::new());
+                if matches!(self.modal, Modal::PrReview { .. }) {
                     self.body.update(cx, |s, cx| s.set_value("", window, cx));
+                    self.close_local_modal(window, cx);
                 }
-                self.close_local_modal(window, cx);
             }
+            Sent::Dialog if self.modal == self.pr.sent_from => self.close_local_modal(window, cx),
             Sent::Dialog | Sent::Button => {}
         }
     }

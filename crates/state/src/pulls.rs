@@ -516,7 +516,8 @@ impl Engine {
     pub fn show_closed_pull_requests(&mut self, closed: bool) {
         let Some(r) = self.repo_mut() else { return };
         r.prs.show_closed = closed;
-        if closed && r.prs.closed.is_none() {
+        // Every time: one may have been merged or closed since.
+        if closed {
             self.load_closed_pull_requests();
         }
     }

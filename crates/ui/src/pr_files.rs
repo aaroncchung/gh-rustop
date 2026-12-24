@@ -258,9 +258,11 @@ impl AppView {
         for t in key.detail.threads.iter() {
             let writing = key.writing.as_ref() == Some(&Target::Reply(t.id.clone()));
             let here = t.path == ld.path;
+            // Their lines are those of the newest commit, which may still be loading.
+            let current = here && key.detail.head_oid == files.head_oid;
             // One being replied to stays, on top, like the boxes below.
-            if here && !t.outdated || writing && (here || !is_listed(&files, &t.path)) {
-                extra.push((thread_line(t).filter(|_| here), DiffItem::Thread { id: t.id.clone(), writing }));
+            if current && !t.outdated || writing && (here || !is_listed(&files, &t.path)) {
+                extra.push((thread_line(t).filter(|_| current), DiffItem::Thread { id: t.id.clone(), writing }));
             }
         }
         for c in key.drafts.iter() {
