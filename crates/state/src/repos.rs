@@ -54,7 +54,6 @@ impl RepoState {
             draft: (String::new(), String::new()),
             last_fetch: None,
             fetch_failures: 0,
-            staged_notice_shown: false,
             protected_branch: None,
             is_github: false,
             format_problem: None,
@@ -742,7 +741,6 @@ impl Engine {
         other: Option<String>,
         head: Option<Head>,
     ) {
-        let staged_elsewhere = status.has_staged() && op.is_none();
         let nothing_in_progress = op.is_none();
         let Some(r) = self.state.repo.as_deref_mut() else { return };
         let head_changed = head.as_ref().and_then(|h| h.oid()) != r.head.as_ref().and_then(|h| h.oid())
@@ -796,19 +794,8 @@ impl Engine {
                 fingerprint,
             }
         });
-        let show_staged_notice = staged_elsewhere && !r.staged_notice_shown;
-        if show_staged_notice {
-            r.staged_notice_shown = true;
-        }
         let selected = r.selected_file.clone();
         let repo_id = r.id;
-        if show_staged_notice {
-            let key = "staged_notice";
-            if self.store.answer(repo_id, key).ok().flatten().is_none() {
-                let _ = self.store.set_answer(repo_id, key, Some("1"));
-                self.notice("gh-rustop commits what's checked. Changes you staged elsewhere stay staged but aren't included unless they're checked.", vec![]);
-            }
-        }
         // Reload the open diff (selection survives only while unchanged).
         if self.state.tab == Tab::Changes {
             if let Some(p) = selected {

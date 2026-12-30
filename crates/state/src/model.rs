@@ -586,8 +586,6 @@ pub struct RepoState {
     pub draft: (String, String),
     pub last_fetch: Option<Instant>,
     pub fetch_failures: u32,
-    /// "gh-rustop commits what's checked" was shown for this repo.
-    pub staged_notice_shown: bool,
     pub protected_branch: Option<bool>,
     pub is_github: bool,
     pub format_problem: Option<String>,

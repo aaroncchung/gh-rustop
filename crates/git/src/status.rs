@@ -93,11 +93,6 @@ impl WorkingStatus {
     pub fn is_dirty(&self) -> bool {
         !self.files.is_empty()
     }
-
-    /// Paths whose index differs from HEAD (staged elsewhere, §5.5).
-    pub fn has_staged(&self) -> bool {
-        self.files.iter().any(|f| f.staged && f.kind != ChangeKind::Conflicted)
-    }
 }
 
 pub async fn status(runner: &GitRunner, workdir: &Path) -> Result<WorkingStatus, GitError> {

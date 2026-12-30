@@ -527,7 +527,6 @@ impl AppView {
         let unresolved = conflict.map(|c| !c.marked_resolved && c.resolution != gh_rustop_state::git::conflict::Resolution::MarkersGone);
         let show_tip = self.overlay() == crate::dialogs::Overlay::None;
         let tip_path = path.clone();
-        let staged = f.staged;
         let row = kit::list_row(("file-row", i), selected, p, m)
             .pl(Self::indent(depth) + if flat { px(0.) } else { px(18.) })
             .on_click(cx.listener(move |this, ev: &ClickEvent, window, _| {
@@ -558,7 +557,7 @@ impl AppView {
                     .truncate()
                     .when(show_tip, |el| {
                         el.tooltip(move |w, cx| {
-                            let text = if staged { format!("{tip_path}\n{kind_name} · staged elsewhere") } else { format!("{tip_path}\n{kind_name}") };
+                            let text = format!("{tip_path}\n{kind_name}");
                             gpui_component::tooltip::Tooltip::new(text).build(w, cx)
                         })
                     })

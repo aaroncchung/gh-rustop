@@ -268,8 +268,6 @@ On commit, gh-rustop builds the commit in a **temporary index** (`GIT_INDEX_FILE
 
 The operation queue (§5.3) stops gh-rustop's own operations from overlapping. A Git command run in another tool in the short gap between steps 5 and 6 can't be prevented (any Git client has the same limit), but step 6's parent check detects a commit made in that gap.
 
-If the user staged things in another tool, gh-rustop tells them once per repo: "gh-rustop commits what's checked. Changes you staged elsewhere stay staged but aren't included unless they're checked."
-
 Status (§5.4) lists a file if HEAD, the index or the working tree differ, but diffs compare HEAD with the working tree. So a file can be listed with an empty diff: it was staged in another tool and the working copy was then changed back to match HEAD. Its diff says "Nothing to commit: this file only differs in the staging area" and its checkbox is disabled.
 
 ### 5.6 Refreshing and watching for changes
